@@ -4,13 +4,24 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [1.2.3] — Unreleased
+## [1.2.3] — 2026-11-28
+
+**Published as the `v1.2.3` tag and GitHub Release, and on `main`.** The repair
+was reviewed at `8ee50d33c943af58c4b361b1794c694284ed0d31` (`8ee50d3`). Internal
+identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2`, verification evidence `2`.
 
 - Keep detailed Reviewer verification evidence behind digest-bound references
   and retain inline check outcomes within the dispatch byte budget.
 - Keep observing live Implementers through periods without new activity and
   show the last recorded activity while waiting for their report.
 - Report the live server's public product version in deterministic status.
+
+**Verification:** twelve independent focused checks passed at `8ee50d3`. The
+exact wrapped Reviewer request dropped from **131,124 to 42,230 bytes** against a
+**130,048-byte** limit, with zero model launches in replay. The quiet-worker
+simulation completed with one dispatch and zero interrupts. No tests were rerun
+for publication. A live coordinator trial remains open.
 
 ## [1.2.2] — 2026-11-28
 
@@ -840,7 +851,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.2...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.3...main
+[1.2.3]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.3
 [1.2.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.2
 [1.2.1]: docs/release-evidence/verified-parallel-orchestration/README.md
 [1.2.0]: docs/release-evidence/v1.2.0/README.md

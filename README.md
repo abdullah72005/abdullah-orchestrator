@@ -7,7 +7,7 @@
 <p align="center"><strong>Strong-model decisions. Cost-conscious execution. Independent verification. One controlling conversation.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.2"><img alt="Release v1.2.2" src="https://img.shields.io/badge/release-v1.2.2-2f6f4e"></a>
+  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.3"><img alt="Release v1.2.3" src="https://img.shields.io/badge/release-v1.2.3-2f6f4e"></a>
   <a href="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab"></a>
   <a href="#requirements"><img alt="Runtime: standard library only" src="https://img.shields.io/badge/runtime-stdlib%20only-4b5563"></a>
@@ -141,21 +141,21 @@ application permissions. It never launches inference.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.2.2
+git checkout v1.2.3
 python3 scripts/install_wsl.py --register-codex
 ```
 
-v1.2.2 is published as the
-[`v1.2.2` release](https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.2)
+v1.2.3 is published as the
+[`v1.2.3` release](https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.3)
 and on `main`. Install from the tag for a reproducible release, or from `main`
 for the latest state. If you install from `main`, record `git rev-parse HEAD` so
 you can return to the exact commit you validated.
 
 The previous tagged release remains
-[`v1.0.0`](https://github.com/abdullah72005/abdullah-orchestrator/tree/v1.0.0).
-The v1.2.2 changes, approval and evidence are in
-[CHANGELOG.md](CHANGELOG.md#122--2026-11-28); historical v1.2.1 Batch 01
-evidence remains in
+[`v1.2.2`](https://github.com/abdullah72005/abdullah-orchestrator/tree/v1.2.2).
+The v1.2.3 changes, review and evidence are in
+[CHANGELOG.md](CHANGELOG.md#123--2026-11-28); historical v1.2.2 notes and the
+v1.2.1 Batch 01 evidence remain in the same changelog and in
 [docs/release-evidence/verified-parallel-orchestration/](docs/release-evidence/verified-parallel-orchestration/README.md).
 
 The installer is idempotent and refuses to overwrite unrelated skills or
@@ -864,6 +864,15 @@ part of this v1.2.0 list.
 
 ## Tested behavior
 
+**v1.2.3 repair (offline, no model calls):** the reviewed repair is
+`8ee50d33c943af58c4b361b1794c694284ed0d31` (`8ee50d3`). Twelve independent
+focused checks passed at that revision. The exact wrapped Reviewer request
+dropped from **131,124 to 42,230 bytes** against a **130,048-byte** limit, with
+zero model launches in replay. The quiet-worker simulation completed with one
+dispatch and zero interrupts. No tests were rerun for this publication; the
+results belong to the reviewed repair commit. A live coordinator trial remains
+open.
+
 **v1.2.2 release (offline, no model calls):** the code was Architect-approved at
 `b6b01eafa8f976b30ef16bb78ea7c1d564b68926` (`b6b01ea`). The earlier full
 discovery belongs to `7ec3d4a`: **1,399 tests, 10 skipped, OK** in 2,474.80 s on
@@ -1005,7 +1014,7 @@ Reporting: [SECURITY.md](SECURITY.md).
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom → cause → exact recovery command |
 | [docs/versioning.md](docs/versioning.md) | Public release vs supervisor, schema and contract versions |
 | [docs/validation.md](docs/validation.md) | Test evidence, E2E milestone, explicit non-claims |
-| [CHANGELOG.md](CHANGELOG.md) | v1.2.2 changes, approval, evidence and historical release notes |
+| [CHANGELOG.md](CHANGELOG.md) | v1.2.3 changes, review, evidence and historical release notes |
 | [docs/release-evidence/verified-parallel-orchestration/](docs/release-evidence/verified-parallel-orchestration/README.md) | v1.2.1 Batch 01 acceptance evidence and measurements (historical) |
 | [docs/release-evidence/live-progress/](docs/release-evidence/live-progress/README.md) | Follow-up live-progress evidence, desktop fixture and operator steps |
 | [docs/security-model.md](docs/security-model.md) | Trust boundaries, permissions, limitations |
@@ -1016,13 +1025,20 @@ Reporting: [SECURITY.md](SECURITY.md).
 ## Project status
 
 > [!IMPORTANT]
-> **Project status — v1.2.2 released.** Codex + OpenCode V2 is
+> **Project status — v1.2.3 released.** Codex + OpenCode V2 is
 > the primary route; Codex + OpenCode Go end-to-end execution and
 > interrupted-run recovery are demonstrated. OpenCode V1 remains experimental.
 > Claude Code has passed installed-CLI registration and a headless
 > fixture-backed planning stage, and the Windows Codex desktop with a WSL agent
 > completed planning and implementation through the disposable supervisor.
-> The v1.2.2 code was Architect-approved at `b6b01ea`.
+> The v1.2.3 repair was reviewed at `8ee50d3`.
+> **v1.2.3** bounds Reviewer handoffs within the dispatch byte budget and keeps
+> live Implementers observed through quiet periods. Twelve independent focused
+> checks passed; the wrapped Reviewer request is 42,230 bytes against a
+> 130,048-byte limit, with zero model launches in replay, and the quiet-worker
+> simulation completed with one dispatch and zero interrupts. A live coordinator
+> trial remains open.
+> The prior v1.2.2 code was Architect-approved at `b6b01ea`.
 > **v1.2.2** adds opt-in Antigravity, automatic plan progression with in-chat
 > consultation, model controls, compact Reviewer packets, attempt-aware
 > progress, and an opt-in bounded parallel test runner capped at two workers and

@@ -410,6 +410,24 @@ The Architect verdict was **CONDITIONAL PASS**: authenticated candidate host
 validation remains open. Fixture results and local supervisor checks are not
 authenticated host or provider-settlement evidence.
 
+### v1.2.3 publication (2026-11-28)
+
+The v1.2.3 repair was reviewed at
+`8ee50d33c943af58c4b361b1794c694284ed0d31` (`8ee50d3`) and released as the
+`v1.2.3` tag and GitHub Release; it is also on `main`. Public product version is
+`1.2.3`; supervisor `3.1.0`, state/config schema `3`, worker report contract `2`
+and verification evidence `2` are unchanged.
+
+| Check | Result |
+|---|---|
+| Independent focused checks at `8ee50d3` | **12 checks, OK** |
+| Wrapped Reviewer request at `8ee50d3` | **131,124 → 42,230 bytes** against the **130,048-byte** limit; zero model launches in replay |
+| Quiet-worker simulation at `8ee50d3` | **one dispatch, zero interrupts** |
+| `orchestrator.py version` at publication | product `1.2.3`; supervisor `3.1.0`; state schema `3`; config schema `3`; report contract `2` |
+
+No tests were rerun for this publication; the results above belong to the
+reviewed repair commit. Live coordinator behavior still needs a trial.
+
 ### v1.2.2 publication (2026-11-28)
 
 The v1.2.2 code was Architect-approved at
