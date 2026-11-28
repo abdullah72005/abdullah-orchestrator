@@ -6,7 +6,7 @@ what each one controls.
 
 | Identifier | Current value | Where it lives | What breaks if you change it |
 |---|---|---|---|
-| **Public product version** | `1.2.2` | Git tag / GitHub release / `PRODUCT_VERSION` / `orchestrator.py version` | Nothing at runtime. It names the published release. |
+| **Public product version** | `1.2.3` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
 | **Supervisor protocol version** | `3.1.0` | `SUPERVISOR_VERSION`; pinned in `runtime.supervisor_version` | A pin mismatch refuses to run; saved runs record it and report `supervisor_changed`. |
 | **State schema version** | `3` | `state.json` → `schema_version` | Older state needs an explicit, backup-first `migrate-run`; newer state is refused. |
 | **Config schema version** | `3` | `config.json` → `schema_version` | A newer config schema is refused rather than silently reinterpreted. |
@@ -24,13 +24,16 @@ python3 scripts/orchestrator.py version
 ```json
 {
   "product": "abdullah-orchestrator",
-  "product_version": "1.2.2",
+  "product_version": "1.2.3",
   "supervisor_version": "3.1.0",
   "state_schema_version": 3,
   "config_schema_version": 3,
   "report_contract_version": 2
 }
 ```
+
+For a connected MCP server, read `product_version` from that server's
+`orchestrator_status` response.
 
 ## Why the public version starts at 1.0.0
 

@@ -18,6 +18,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 from test_v120_release_workflow import ReleaseFixture
@@ -328,47 +329,16 @@ class ReviewerPacketProofTests(ReleaseFixture):
                      verification=state.get("verification"))
         orc.save(scratch, state)
         orc.atomic_json(scratch / "control.json", {"action": "run"})
-        route = orc.model_route(self.cfg, state.get("host") or "codex",
-                                "reviewer", project=self.linked)
-
-        class StopBeforeSpawn(BaseException):
-            pass
-
-        seen = {"rendered": None, "spawn": False}
-        real_render = orc.render_prompt
-
-        def capture_render(kind, context, **kwargs):
-            seen["rendered"] = real_render(kind, context, **kwargs)
-            return seen["rendered"]
-
-        def stop(cmd, cwd, env, *args, **kwargs):
-            seen["spawn"] = True
-            seen["cmd"] = cmd
-            seen["env"] = env
-            seen["transport"] = orc.transport_space_error(
-                cmd, env, prompt=cmd[-1], lease_fds=2)
-            raise StopBeforeSpawn()
-
-        with patch.object(orc, "cached_job_report", return_value=None), \
-                patch.object(orc, "cached_recovered_job_report",
-                             return_value=None), \
-                patch.object(orc, "route_preflight", return_value={
-                    "ok": True, "reasons": [], "authorization": {},
-                    "route_sha256": orc.route_authorization_sha(route)}), \
-                patch.object(orc, "_opencode_validated_dialect",
-                             return_value={"dialect": "v2", "identity": {}}), \
-                patch.object(orc, "_opencode_launch_context", return_value={
-                    "context": {"dialect": "v2"}, "env": {}}), \
-                patch.object(orc, "_route_identity_recheck", return_value=None), \
-                patch.object(orc, "render_prompt", side_effect=capture_render), \
-                patch.object(orc, "_spawn_guarded", side_effect=stop):
-            with self.assertRaises(StopBeforeSpawn):
+        with self._review_spawn_boundary(state) as spawn:
+            with self.assertRaises(self.StopBeforeReviewerSpawn):
                 orc.advance(scratch, state, self.cfg)
-        self.assertTrue(seen["spawn"])
+        spawn.assert_called_once()
+        cmd, _cwd, env = spawn.call_args.args[:3]
         self.assertFalse(state.get("review"))
         self.assertEqual(state.get("phase"), "review")
-        self.assertIsNone(seen["transport"], seen["transport"])
-        prompt = seen["rendered"]
+        prompt = cmd[-1]
+        self.assertIsNone(orc.transport_space_error(
+            cmd, env, prompt=prompt, lease_fds=2))
         body = prompt.split("Task and evidence:\n", 1)[1].rsplit(
             "\n\nReply with ONE valid JSON object", 1)[0]
         data = json.loads(body)
@@ -377,7 +347,7 @@ class ReviewerPacketProofTests(ReleaseFixture):
         self.assertNotIn("files", data["delta_index"])
         self.assertEqual(data["review_evidence"]["projection_sha256"],
                          projection["projection_sha256"])
-        self.assertEqual(seen["cmd"][:3], ["opencode", "run", "--auto"])
+        self.assertEqual(cmd[:3], ["opencode", "run", "--auto"])
         dispatch = list((scratch / "jobs").glob("*/dispatch.json"))
         self.assertTrue(dispatch)
         packet = json.loads(dispatch[0].read_bytes())["review_packet"]
@@ -570,6 +540,148 @@ class ReviewerPacketProofTests(ReleaseFixture):
                          before["control"])
         self.assertEqual((combined / orc.JOURNAL_FILE).read_bytes(),
                          before["journal"])
+
+    def test_larger_review_packet_reaches_spawn_with_bound_evidence(self):
+        state = json.loads(json.dumps(self.state))
+        run = self.linked_run
+        state.update(verification=None, check_progress=None,
+                     batch_deltas=[],
+                     batch_delta_chain=[], writer_source_boundaries={},
+                     goal=("Keep the exact Reviewer evidence requirement and its Unicode Ω. "
+                           * 1400))
+        checks = [["git", "diff", "--check"], ["git", "status", "--short"],
+                  ["git", "ls-files"], ["git", "rev-parse", "HEAD"],
+                  ["git", "diff", "--stat"], ["git", "diff", "--name-only"],
+                  ["git", "log", "-1", "--format=%H"]]
+        batch = state["plan"]["batches"][0]
+        batch["checks"] = checks
+        state["plan_version"] = orc.content_hash(state["plan"])
+        state["plan_authority"]["approval"]["plan_version"] = state["plan_version"]
+        orc.atomic_json(run / "control.json", {"action": "run"})
+        orc.save(run, state)
+        job_id = "large-review-writer"
+        (run / "jobs" / job_id).mkdir(parents=True)
+        boundary = orc.capture_batch_boundary(
+            self.linked, run, job_id, batch_index=0,
+            plan_version=state["plan_version"], previous_job_id=None)
+        files = self.linked / ("representative_review_sources_" + "x" * 60)
+        files.mkdir()
+        for index in range(60):
+            (files / f"reviewed_change_{index:03d}.py").write_text(
+                f"value = {index}\n", encoding="utf-8")
+        record = orc._record_batch_delta(
+            run, state, self.linked, job_id, boundary,
+            orc.source_snapshot(self.linked), phase="completion")
+        self.assertTrue(record["complete"], record)
+        orc.save(run, state)
+        verification = orc.run_checks(run, state, self.cfg, self.linked, batch)
+        self.assertTrue(verification["passed"], verification)
+
+        with self._review_spawn_boundary(state) as spawn:
+            with self.assertRaises(self.StopBeforeReviewerSpawn):
+                orc.advance(run, state, self.cfg)
+        spawn.assert_called_once()
+        cmd, _cwd, env = spawn.call_args.args[:3]
+        prompt = cmd[-1]
+        wrapped_size = len(prompt.encode("utf-8"))
+        self.assertLessEqual(wrapped_size, orc._arg_string_limit() - 1024)
+        self.assertIsNone(orc.transport_space_error(
+            cmd, env, prompt=prompt, lease_fds=2))
+        data = json.loads(prompt.split("Task and evidence:\n", 1)[1].rsplit(
+            "\n\nReply with ONE valid JSON object", 1)[0])
+        self.assertEqual(data["requirements"], orc.user_requirements(state))
+        self.assertEqual(data["batch"]["acceptance"], batch["acceptance"])
+        self.assertEqual(data["invariants"], state["plan"]["invariants"])
+        self.assertEqual(orc._context_source_summary(data["source"]), data["source"])
+        self.assertEqual([(item["argv"], item["returncode"])
+                          for item in data["verification"]["commands"]],
+                         [(check, 0) for check in checks])
+        self.assertTrue(data["verification"]["passed"])
+
+        evidence = data["review_evidence"]
+        root = Path(evidence["root"])
+        manifest_text = orc.read_review_projection(
+            self.linked, f"{root.name}/manifest.json")
+        self.assertEqual(_sha256_bytes(manifest_text.encode("utf-8")),
+                         evidence["manifest_sha256"])
+        manifest = json.loads(manifest_text)
+        self.assertEqual(evidence["projection_sha256"],
+                         manifest["projection_sha256"])
+        self.assertEqual(data["verification"]["verification_sha256"],
+                         manifest["verification_sha256"])
+        self.assertEqual(data["verification"]["candidate_hash"],
+                         manifest["candidate_hash"])
+        self.assertNotIn("files", evidence)
+        self.assertGreater(len(manifest["files"]), 65)
+        log_count = hunk_count = 0
+        for path, item in manifest["files"].items():
+            contents = orc.read_review_projection(
+                self.linked, f"{root.name}/{path}").encode("utf-8")
+            self.assertEqual(_sha256_bytes(contents), item["sha256"], path)
+            self.assertEqual(len(contents), item["bytes"], path)
+            log_count += path.startswith("verification/logs/")
+            hunk_count += path.endswith(".patch")
+        self.assertEqual(log_count, len(checks))
+        self.assertGreater(hunk_count, 51)
+        self.assertEqual(data["verification"]["projection_record"],
+                         "verification/record.json")
+        for item in data["verification"]["commands"]:
+            artifact = manifest["files"][item["projection_log"]]
+            self.assertTrue(item["projection_log_complete"])
+            self.assertEqual(artifact["sha256"], item["log_sha256"])
+            self.assertEqual(artifact["bytes"], item["log_bytes"])
+        self.assertIn("verification/record.json", prompt)
+        self.assertIn("verification/logs/", prompt)
+
+    def test_missing_or_mismatched_record_keeps_inline_verification_proof(self):
+        package, projection = self._admit()
+        record = "verification/record.json"
+        for replacement in (None, {"sha256": "0" * 64, "bytes": 1}):
+            with self.subTest(replacement=replacement):
+                files = dict(projection["files"])
+                if replacement is None:
+                    files.pop(record)
+                else:
+                    files[record] = replacement
+                evidence = orc._review_verification_handoff(package, files)
+                self.assertIsNone(evidence["projection_record"])
+                for key in ("commands", "provenance", "candidate", "after"):
+                    self.assertEqual(evidence[key], package[key])
+                self.assertIn("Use inline verification", evidence["detail_retrieval"])
+
+    class StopBeforeReviewerSpawn(BaseException):
+        pass
+
+    @contextmanager
+    def _review_spawn_boundary(self, state):
+        route = orc.model_route(self.cfg, state.get("host") or "codex",
+                                "reviewer", project=self.linked)
+        with patch.object(orc, "route_preflight", return_value={
+                "ok": True, "reasons": [], "authorization": {},
+                "route_sha256": orc.route_authorization_sha(route)}), \
+                patch.object(orc, "_opencode_validated_dialect",
+                             return_value={"dialect": "v2", "identity": {}}), \
+                patch.object(orc, "_opencode_launch_context", return_value={
+                    "context": {"dialect": "v2"}, "env": {}}), \
+                patch.object(orc, "_route_identity_recheck", return_value=None), \
+                patch.object(orc, "_spawn_guarded",
+                             side_effect=self.StopBeforeReviewerSpawn) as spawn:
+            yield spawn
+
+    def test_review_refuses_when_verbatim_requirements_exceed_transport(self):
+        state = json.loads(json.dumps(self.state))
+        state["goal"] = "Ω" * orc._arg_string_limit()
+        run = self.root / "mandatory-overflow"
+        run.mkdir()
+        orc.atomic_json(run / "control.json", {"action": "run"})
+        orc.save(run, state)
+        with self._review_spawn_boundary(state) as spawn:
+            with self.assertRaisesRegex(RuntimeError, "mandatory handoff context"):
+                orc.advance(run, state, self.cfg)
+        spawn.assert_not_called()
+        self.assertEqual(state["preflight_rejection"]["reason_code"],
+                         "transport_too_large")
+        self.assertFalse(state.get("active_job"))
 
     def test_corrupted_reference_refuses_before_spawn(self):
         package, projection = self._admit()

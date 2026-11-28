@@ -4,6 +4,14 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.3] — Unreleased
+
+- Keep detailed Reviewer verification evidence behind digest-bound references
+  and retain inline check outcomes within the dispatch byte budget.
+- Keep observing live Implementers through periods without new activity and
+  show the last recorded activity while waiting for their report.
+- Report the live server's public product version in deterministic status.
+
 ## [1.2.2] — 2026-11-28
 
 **Published as the `v1.2.2` tag and GitHub Release, and on `main`.** Adds opt-in

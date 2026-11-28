@@ -7,7 +7,7 @@ description: Run or resume Abdullah's durable, quota-aware software engineering 
 
 One interactive conversation is the coordinator. The visible model (Luna Medium in Codex) talks to the user and invokes a bundled Python MCP supervisor. The supervisor owns execution state, process lifecycle, checkpoints, verification and recovery; a separate strong Architect (Sol High in Codex) makes consequential decisions. The **original** `abdullah-architect` and `abdullah-implementer` remain untouched.
 
-Public product version **1.2.2**. The internal supervisor protocol remains
+Public product version **1.2.3**. The internal supervisor protocol remains
 `3.1.0`, state/config schema `3`, and report contract `2`; a public tag never
 renumbers them. `python3 scripts/orchestrator.py version` prints all identifiers.
 See `docs/versioning.md` for upgrade and compatibility policy.
@@ -280,6 +280,14 @@ a writer through `orchestrator_stage` or `orchestrator_resume`.
 
 ## Interruption, questions and amendment
 
+Silence alone never authorizes an interrupt or retry. A quiet heartbeat, elapsed
+time marker, or absence of new edits is informational. When the supervisor
+reports an active Implementer, continue observing the same attempt within its
+configured deadline. Report that the Implementer is active and waiting for its
+report. Give the age of the last observed activity when available, and call it
+an edit only when there is a timestamped edit observation. Honor explicit user
+stops, confirmed failures, and the supervisor's configured deadline.
+
 If a foreground tool call is still running, the user must use the host's cancel/interrupt action (for example Esc in Codex). A queued chat message cannot preempt an already-running tool. The MCP server receives the host cancellation notification and performs the same verified stop; it then returns the safe state.
 
 At any point the user may interrupt and ask:
@@ -298,9 +306,14 @@ If work was active when the interruption happened:
 
 1. Call `orchestrator_interrupt` with a short reason (unless the host already cancelled the tool call).
 2. Report the returned termination status. Never claim a worker stopped unless the result says `stopped: true`.
-3. Call `orchestrator_recap` with `detail: "quick"`.
+3. Call `orchestrator_recap` with `detail: "quick"`. If no final report arrived, say so.
+   Preserve partial edits and report zero changed files only when checkout evidence supports it.
 
-Never blindly repeat previously completed work after an interruption. A verified stop leaves the run `paused`; use `orchestrator_resume` before the next stage. If termination is uncertain, call `orchestrator_reconcile` and do not launch a duplicate worker until it succeeds.
+A verified stop leaves the run `paused`. If termination is uncertain, call
+`orchestrator_reconcile` and wait for it to verify termination before starting
+another writer. Before retrying, inspect the existing checkout diff and account
+for prior work, including partial edits. Use `orchestrator_resume` before the
+next stage and carry forward previously completed work.
 
 If the user changes requirements:
 

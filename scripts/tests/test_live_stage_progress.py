@@ -1339,7 +1339,7 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertIn("check 2/2", orc.stage_progress_message(snapshot))
 
     def test_running_is_claimed_only_with_launch_evidence(self):
-        self.synthetic_start()
+        self.synthetic_start(role="implementer", agent_label="Implementer")
         jobdir = self.folder / "jobs" / "impl-x"
         self._rewrite(
             status="running", phase="implement",
@@ -1355,7 +1355,8 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertEqual(launch["state"], "running")
         self.assertTrue(launch["model_active"])
         self.assertEqual(launch["actor"], "worker")
-        self.assertEqual(launch["statement"], "worker active")
+        self.assertIn("Implementer active", launch["statement"])
+        self.assertIn("waiting for report", launch["statement"])
 
     def test_consultation_block_names_the_user_as_next_actor(self):
         self.synthetic_start()
@@ -1398,7 +1399,7 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertIn("actor: operator", text)
 
     def test_stale_transport_rejection_does_not_mask_a_new_running_job(self):
-        self.synthetic_start()
+        self.synthetic_start(role="implementer", agent_label="Implementer")
         jobdir = self.folder / "jobs" / "impl-new"
         jobdir.mkdir(parents=True)
         orc.atomic_json(jobdir / "execution.json", {"status": "running"})
@@ -1416,7 +1417,8 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertTrue(launch["model_active"])
         self.assertNotIn("zero launches", launch["statement"])
         text = "\n".join(orc._viewer_lines(state, self.snapshot()))
-        self.assertIn("worker active", text)
+        self.assertIn("Implementer active", text)
+        self.assertIn("waiting for report", text)
         self.assertNotIn("transport_too_large", text)
 
     def test_admitted_retry_without_a_job_shows_pending_dispatch(self):

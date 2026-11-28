@@ -234,6 +234,11 @@ class RetrySessionReconciliationTests(unittest.TestCase):
         orc.save(self.rundir, self.state)
         with self.assertRaisesRegex(RuntimeError, "reconcile"):
             orc.modify_locked(self.rundir, self.state, "test-run00", "resume")
+        with patch.object(orc, "call_model") as dispatch:
+            blocked = orc.stage_run("test-run00")
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["next_action"], "orchestrator_reconcile")
+        dispatch.assert_not_called()
 
 
 def _install_fake_clis(root: Path, mode: str = "normal"):
@@ -273,6 +278,14 @@ else:
         p.write_text(p.read_text() + '# implemented\\n')
         if os.environ.get('FAKE_SLEEP'):
             time.sleep(30)
+        release_path = os.environ.get('FAKE_IMPLEMENTER_RELEASE')
+        if release_path:
+            print(json.dumps({'type':'reasoning','sessionID':'fake-session'}), flush=True)
+            until = time.monotonic() + 30
+            while not pathlib.Path(release_path).exists():
+                if time.monotonic() >= until:
+                    sys.exit(7)
+                time.sleep(0.02)
     report = {'contract_version':2, 'status':'complete', 'summary':role, 'findings':[],
               'evidence':['app.py:1'], 'files':['app.py'], 'tests':['focused'],
               'unknowns':[], 'blocker':''} if role == 'reviewer' else {
@@ -348,6 +361,81 @@ class InteractiveWorkflowTests(unittest.TestCase):
                                 "review", "accept"])
         self.assertEqual(self.history.read_text().splitlines(),
                          ["plan", "explorer", "implementer", "reviewer", "decision"])
+
+    def test_coordinator_skill_keeps_a_quiet_attempt_running(self):
+        skill = " ".join((SRC.parent.parent / "SKILL.md").read_text(
+            encoding="utf-8").split())
+        self.assertIn("Silence alone never authorizes an interrupt or retry.", skill)
+        self.assertIn("continue observing the same attempt within its configured deadline", skill)
+        self.assertIn("If no final report arrived, say so.", skill)
+        self.assertIn("report zero changed files only when checkout evidence supports it", skill)
+        self.assertIn("inspect the existing checkout diff and account for prior work", skill)
+
+    def test_live_quiet_implementer_finishes_the_same_attempt_once(self):
+        self._start()
+        self._stage()  # plan
+        folder, _ = orc.load(self.state["id"])
+        release = self.root / "release-implementer"
+        results = []
+        thread = threading.Thread(target=lambda: results.append(self._stage()))
+        with patch.dict(os.environ, {"FAKE_IMPLEMENTER_RELEASE": str(release)}):
+            thread.start()
+            try:
+                _wait_for(lambda: orc.status_run(self.state["id"])["stage_progress"]
+                          .get("activity", "").endswith("worker reasoning"))
+                status = orc.status_run(self.state["id"])
+                initial = status["stage_progress"]
+                self.assertTrue(initial["active"])
+                self.assertTrue(initial["launch"]["model_active"])
+                attempt = initial["attempt_id"]
+                self.assertIsNotNone(attempt)
+                elapsed = 46 * 60
+                real_age = orc._event_age_seconds
+                observer = threading.get_ident()
+
+                def observer_offset():
+                    return elapsed if threading.get_ident() == observer else 0
+
+                def activity_age(at):
+                    age = real_age(at)
+                    return None if age is None else age + observer_offset()
+
+                with patch.object(orc, "time", wraps=time) as clock, \
+                        patch.object(orc, "_event_age_seconds", side_effect=activity_age):
+                    clock.monotonic.side_effect = lambda: time.monotonic() + observer_offset()
+                    quiet = orc.status_run(self.state["id"])["stage_progress"]
+                self.assertEqual(quiet["attempt_id"], attempt)
+                self.assertTrue(quiet["active"])
+                self.assertTrue(quiet["launch"]["model_active"])
+                self.assertTrue(quiet["long_running"])
+                self.assertTrue(quiet["informational_only"])
+                self.assertEqual(quiet["next_action"], "orchestrator_status")
+                statement = quiet["launch"]["statement"]
+                self.assertIn("Implementer active", statement)
+                self.assertIn("last supervisor activity 46 minutes ago", statement)
+                self.assertIn("waiting for report", statement)
+                self.assertEqual(quiet["activity"], "last worker stream event: worker reasoning")
+                message = orc.stage_progress_message(quiet)
+                self.assertIn(statement, message)
+                self.assertNotIn("no new progress", message)
+                self.assertTrue(thread.is_alive())
+                self.assertEqual(status["product_version"], "1.2.3")
+            finally:
+                release.touch()
+                thread.join(timeout=20)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["ok"], results[0])
+        self.assertEqual(results[0]["next_phase"], "verify")
+        completed = orc.status_run(self.state["id"])["stage_progress"]
+        self.assertEqual(completed["attempt_id"], attempt)
+        self.assertFalse(completed["active"])
+        self.assertEqual(completed["outcome"], "complete")
+        self.assertEqual(self.history.read_text().splitlines().count("implementer"), 1)
+        events = [json.loads(line) for line in (folder / orc.JOURNAL_FILE)
+                  .read_text().splitlines()]
+        self.assertFalse([event for event in events
+                          if event["event"] == "interrupt_requested"])
 
     def test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate(self):
         self._start()
