@@ -74,27 +74,50 @@ remain human or consultation gates.
 
 ### Status line (additive, `orchestrator_status`)
 `status_line` is deterministic, read-only and bounded. It is built from the
-current attempt snapshot, its captured `stage_start.route`, launch evidence and
-the existing safe task view; it never recomputes the active actor from a mutable
-pin and never displays the pending-stage preview as the active actor.
+current attempt snapshot, the route persisted on the attempt's matching
+dispatched job (falling back to its captured `stage_start.route`), launch
+evidence and the existing safe task view; it never recomputes the active actor
+from a mutable pin and never displays the pending-stage preview as the active
+actor.
 
 - `header`: short actor/role, provider and exact model, effort, batch and
-  lifecycle with elapsed time. A worker uses the attempt-bound route (including
-  an approved fallback marker); a Supervisor check shows the safe check ordinal
-  (`check 1/2`) and the elapsed time from that check's recorded start, with no
-  model or effort.
-- `detail`: brief task, last observed activity when useful, and what comes next.
-  An Implementer correction uses the bounded `state.correction` task. Raw check
-  argv, worker output and private reasoning never enter either line.
+  lifecycle with elapsed time. A worker uses the matching job's route when it
+  exists (including an approved fallback marker), otherwise the captured attempt
+  route and its recorded approval attribution. A Supervisor check shows the
+  safe check ordinal (`check 1/2`) and the elapsed time from that check's
+  recorded start, with no model or effort. A queued verification projection is
+  named `Supervisor` with no model or effort.
+- `detail`: brief task, last observed activity when useful, the recorded
+  ownership/verification blocker when a projection is blocked, and what comes
+  next. An Implementer correction uses the bounded `state.correction` task. Raw
+  check argv, worker output and private reasoning never enter either line.
 - `lifecycle`: `queued`, `preparing`, `launching`, `running`, `verifying`,
-  `finished`, the recorded paused/blocked/uncertain state, or `complete`. A
-  finished stage can still have an active run.
+  `finished`, `blocked`, the recorded paused/blocked/uncertain state,
+  `cancelled`, or `complete`. A finished stage can still have an active run;
+  cancellation is never presented as successful completion.
 - `revision`: a semantic fingerprint of run/attempt, actor, stage, lifecycle,
   model/effort, batch, task, next action and check ordinal. Identical quiet polls
   keep the same revision even while elapsed time ticks; elapsed-only changes are
   presentation, not a new milestone.
 - Applicable but unavailable values are stated explicitly (`model unavailable`,
-  `effort unavailable`, `elapsed unavailable`).
+  `effort unavailable`, `elapsed unavailable`). A Supervisor/Operator
+  projection omits model and effort because they do not apply.
+
+### Continuation and ownership evidence
+`next_action`, `next.action`, `progression.next_action` and
+`recovery_classification.next_action` describe one decision from the same
+evidence. A foreground attempt owner or a proven-live job/check implies
+observation (`orchestrator_status`). A proven-stopped job with durable
+`execution.json`, `report.json` and `completion.json` implies
+`orchestrator_stage`, whose recovery gate consumes the finished attempt without
+a second worker. A proven-stopped job or check without completion evidence
+implies `orchestrator_reconcile`; the reconcile gate still refuses a live or
+unproven identity and reports exactly which inspection the operator must
+perform. Quiet activity alone never proves a stop.
+
+Structured supervisor actions are returned complete in stage and status
+payloads, including operator confirmation templates. Only display text (the
+status line and compact progress message) is length-bounded.
 
 ## Recap contract (MCP `orchestrator_recap`)
 `{"ok":true,"run_id":"...","detail":"quick|developer","current":true|false,"text":"...","next_action":"...","facts":{...}}`
@@ -107,7 +130,7 @@ pin and never displays the pending-stage preview as the active actor.
 ## Interruption and reconciliation contract
 `orchestrator_interrupt` returns the persisted reason, the interruption record and termination results (`stopped`, remaining PIDs, method). Only `stopped:true` authorizes a duplicate retry. A verified stop leaves a resumable `paused` state; otherwise the run is `uncertain` and requires `orchestrator_reconcile`.
 
-`orchestrator_reconcile` succeeds only when the recorded session/process tree is proven stopped. It clears `active_job`/`active_check`, records the reconciled attempt, and disarms any stale `retry_session` unless it belongs to the exact reconciled rate-limited attempt. A session must never be reused merely because it was saved.
+`orchestrator_reconcile` succeeds only when the recorded session/process tree is proven stopped. It clears `active_job`/`active_check`, records the reconciled attempt, and disarms any stale `retry_session` unless it belongs to the exact reconciled rate-limited attempt. A session must never be reused merely because it was saved. A `running` record with a recorded target may be reconciled only through the same containment proof, so the action reported by status is accepted for a proven-stopped target; a live or unproven identity still fails closed.
 
 Every guarded dispatch writes a durable `launch.json` before the child starts. If no launch identity was persisted, normal reconciliation refuses to guess; the operator may inspect the exact environment and use `reconcile RUN_ID --launch-missing --evidence '<inspection>'`, which records an audited resolution and does not execute a model.
 

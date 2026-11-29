@@ -23978,7 +23978,15 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
     if action == "reconcile":
         if _finish_no_exec_refusal(state, folder, folder):
             return True
-        if state["status"] != "uncertain" and not (retry_verification and state["status"] == "running"):
+        # A running record with a recorded target is reconciled only after the
+        # containment inspection below proves the exact process/session stopped;
+        # the uncertain-state requirement is relaxed solely to let the chat use
+        # the action that the read-only status reports for a proven-stopped
+        # target.  A live or unproven identity still fails closed.
+        reconcile_target = (state.get("active_job") or state.get("active_check"))
+        if state["status"] != "uncertain" and not (
+                state["status"] == "running"
+                and (retry_verification or reconcile_target)):
             raise RuntimeError("Run is not in uncertain state")
         lane_targets = _uncertain_parallel_lane_ids(state)
         if (not state.get("active_job") and not state.get("active_check")
@@ -24932,6 +24940,26 @@ def _verification_commands(state):
     return (evidence or {}).get("commands", [])
 
 
+def _ownership_liveness(job):
+    """Read-only liveness evidence for a saved job or check record.
+
+    ``alive`` is True only for a proven live process/session, False only when
+    every recorded identity is proven stopped, and None when the record has no
+    trustworthy identity (for example PID reuse or a bare legacy record).
+    """
+    if not isinstance(job, dict) or not job:
+        return {"alive": None, "reason": "missing_record", "processes": []}
+    try:
+        liveness = job_liveness(job)
+    except (OSError, TypeError, ValueError):
+        return {"alive": None, "reason": "unreadable_identity", "processes": []}
+    if liveness.get("alive") is True and liveness.get("reason") == "unverified_pid":
+        # A PID without its start time can be reused; observation stays safe,
+        # but it is never proof of a live owned attempt.
+        return {**liveness, "alive": None, "reason": "unverified_pid"}
+    return liveness
+
+
 def _check_process_alive(check):
     """Return True only when the persisted check identity is proven alive.
 
@@ -24940,14 +24968,19 @@ def _check_process_alive(check):
     is the owner evidence used here; an absent, reused or stopped identity is
     not live.
     """
-    if not isinstance(check, dict) or not check:
+    return _ownership_liveness(check).get("alive") is True
+
+
+def _finished_dispatch_evidence(job):
+    """Read-only: a stopped dispatch left the artifacts recovery consumes."""
+    if not isinstance(job, dict) or not job.get("path"):
         return False
     try:
-        liveness = job_liveness(check)
-    except (OSError, TypeError, ValueError):
+        base = Path(job["path"])
+    except (TypeError, ValueError):
         return False
-    return (liveness.get("alive") is True
-            and liveness.get("reason") != "unverified_pid")
+    return all((base / name).is_file()
+               for name in ("execution.json", "report.json", "completion.json"))
 
 
 def next_action_for(state, *, attempt_owner=None):
@@ -24966,20 +24999,39 @@ def next_action_for(state, *, attempt_owner=None):
     if check:
         if uncertain:
             return "orchestrator_reconcile"
-        # A live, owned check is progress to observe.  Only unresolved
-        # ownership needs operator reconciliation.  An active stage owner is
+        # A live, owned check is progress to observe.  Only unresolved or
+        # stopped ownership needs reconciliation.  An active stage owner is
         # sufficient; otherwise the persisted check identity must prove that
         # this check is still the live owner.
-        if attempt_owner == "active" or _check_process_alive(check):
+        if attempt_owner == "active":
             return "orchestrator_status"
+        liveness = _ownership_liveness(check)
+        if liveness.get("alive") is True:
+            return "orchestrator_status"
+        # A proven-stopped check is reconcilable; an unproven one needs the
+        # operator's inspection, which the reconcile gate states exactly.
         return "orchestrator_reconcile"
     if job and job.get("status") in {"running", "dispatched", "queued",
                                      "uncertain"}:
         if uncertain:
             return "orchestrator_reconcile"
-        # A running job, or a queued/dispatched job whose owning attempt is
-        # still alive, is observed rather than redispatched.
-        if job.get("status") == "running" or attempt_owner == "active":
+        # A supervisor-owned foreground attempt is observed, never
+        # redispatched, even before its job exists or while its report is
+        # being collected.
+        if attempt_owner == "active":
+            return "orchestrator_status"
+        liveness = _ownership_liveness(job)
+        if liveness.get("alive") is True:
+            return "orchestrator_status"
+        if liveness.get("alive") is False:
+            # A stopped dispatch with durable completion can be consumed by
+            # the next stage call; without it, reconcile before retry.
+            if _finished_dispatch_evidence(job):
+                return "orchestrator_stage"
+            return "orchestrator_reconcile"
+        # No trustworthy identity: observation never duplicates a dispatch,
+        # and a bare running record keeps the established conservative view.
+        if job.get("status") == "running":
             return "orchestrator_status"
         return "orchestrator_reconcile"
     if attempt_owner == "active" and state.get("status") == "running":
@@ -25019,7 +25071,7 @@ def batch_identifier(state):
             "index": index, "total": total}
 
 
-def next_stage_preview(state, *, attempt_owner=None, started=None):
+def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
     batch = batch_identifier(state)
     if state.get("status") in FINAL_STATES:
         return {"action": "none", "phase": state.get("phase"), "agent": None,
@@ -25038,9 +25090,7 @@ def next_stage_preview(state, *, attempt_owner=None, started=None):
         # never the pending phase's route or the mutable pin.
         stage = started.get("stage") or state.get("phase")
         role = started.get("role")
-        route = started.get("route") if isinstance(started.get("route"), dict) else {}
-        effective = (route.get("effective")
-                     if isinstance(route.get("effective"), dict) else {})
+        route = _attempt_route(started, job)
         return {
             "action": "orchestrator_status",
             "phase": stage,
@@ -25057,12 +25107,10 @@ def next_stage_preview(state, *, attempt_owner=None, started=None):
             "started_at_utc": started.get("started_at_utc"),
             "started_at_offset": started.get("started_at_offset"),
             "role": role,
-            "model": route.get("model") or effective.get("model"),
-            "effort": route.get("effort") or effective.get("effort"),
-            "provider": (route.get("worker_provider") or route.get("provider")
-                         or effective.get("worker_provider")
-                         or effective.get("provider")),
-            "billing": route.get("billing") or effective.get("billing"),
+            "model": route.get("model"),
+            "effort": route.get("effort"),
+            "provider": route.get("worker_provider") or route.get("provider"),
+            "billing": route.get("billing"),
             "route_source": route.get("route_source"),
             "config_route_differs": route.get("differs_from_configured"),
             "expected_phase": state.get("phase")}
@@ -25078,7 +25126,8 @@ def next_stage_preview(state, *, attempt_owner=None, started=None):
     route = effective_route(state, role)
     resolved = route.get("effective") or {}
     return {"action": "orchestrator_stage", "phase": stage, "agent": role,
-            "agent_label": agent_label(state, role), "task": stage_task(state, stage),
+            "agent_label": agent_label(state, role),
+            "task": _safe_stage_task(state, stage),
             "expected": stage_expected(stage), "batch": batch,
             "started_at": local_stamp(), "started_at_utc": now(),
             "started_at_offset": local_now().utcoffset().total_seconds() if local_now().utcoffset() else 0,
@@ -25117,6 +25166,20 @@ def _boot_identity():
     except OSError:
         return None
     return value or None
+
+
+def _supervisor_action_text(value):
+    """Control-safe, untruncated structured action for stage/status payloads.
+
+    Display surfaces bound their own text; a continuation such as an operator
+    confirmation template must arrive complete so the chat can echo it.
+    """
+    if value is None:
+        return None
+    text = _CONTROL_ESCAPE.sub(" ", str(value))
+    text = "".join(" " if (ord(char) < 32 or 127 <= ord(char) <= 159) else char
+                   for char in text)
+    return " ".join(text.split()) or None
 
 
 def _safe_progress_text(value, limit=200):
@@ -25422,18 +25485,50 @@ def _stage_activity(state, started, ended, records, ownership, folder):
     return "preparing the stage"
 
 
-def _attempt_route(started):
+def _attempt_route(started, job=None):
+    """Effective route for an attempt, preferring the dispatched job's route.
+
+    ``stage_start.route`` captures the selection before one-shot authorization
+    is consumed, while the supervisor persists the route it actually dispatched
+    on the job.  A matching job route is the authoritative evidence for a live
+    or finished fallback; the captured attempt route stays the fallback when no
+    job route applies, and its approved-fallback attribution is retained.
+    """
+    started = started if isinstance(started, dict) else {}
     route = started.get("route") if isinstance(started.get("route"), dict) else {}
     effective = route.get("effective") if isinstance(route.get("effective"), dict) else {}
-    return {"provider": route.get("provider") or effective.get("provider"),
-            "worker_provider": (route.get("worker_provider")
-                                or effective.get("worker_provider")),
-            "model": route.get("model") or effective.get("model"),
-            "effort": route.get("effort") or effective.get("effort"),
-            "billing": route.get("billing") or effective.get("billing"),
-            "route_source": route.get("route_source") or route.get("source"),
-            "differs_from_configured": bool(
-                route.get("differs_from_configured"))}
+    captured = {"provider": route.get("provider") or effective.get("provider"),
+                "worker_provider": (route.get("worker_provider")
+                                    or effective.get("worker_provider")),
+                "model": route.get("model") or effective.get("model"),
+                "effort": route.get("effort") or effective.get("effort"),
+                "billing": route.get("billing") or effective.get("billing"),
+                "route_source": route.get("route_source") or route.get("source"),
+                "differs_from_configured": bool(
+                    route.get("differs_from_configured"))}
+    job_route = (job.get("route")
+                 if isinstance(job, dict) and isinstance(job.get("route"), dict)
+                 else {})
+    if not job_route:
+        return captured
+    fallback = bool(job_route.get("fallback"))
+    job_provider = job_route.get("provider")
+    route_source = captured["route_source"]
+    if fallback and route_source not in {"approved_fallback",
+                                        "approved_worker_fallback"}:
+        route_source = "approved_fallback"
+    return {
+        "provider": job_provider or captured["provider"],
+        "worker_provider": (job_route.get("worker_provider")
+                            or (job_provider if job_provider else None)
+                            or captured["worker_provider"]),
+        "model": job_route.get("model") or captured["model"],
+        "effort": job_route.get("effort") or captured["effort"],
+        "billing": job_route.get("billing") or captured["billing"],
+        "route_source": route_source,
+        "differs_from_configured": (captured["differs_from_configured"]
+                                    or fallback)}
+
 
 
 def _event_age_seconds(value):
@@ -25665,6 +25760,26 @@ def _rejection_is_current(state, *, started=None, ended=None, job=None,
     return False
 
 
+def _stopped_dispatch_view(job, state, launched, reason=None):
+    """Read-only view for a dispatch whose recorded process is proven stopped."""
+    if _finished_dispatch_evidence(job):
+        return {"state": "finished", "actor": "nobody",
+                "actor_label": _LAUNCH_ACTOR_LABELS["nobody"],
+                "worker_started": launched, "model_active": False,
+                "next_action": "orchestrator_stage",
+                "statement": ("no model is active · worker stopped · "
+                              "durable completion is ready to recover")}
+    reason = reason or _safe_progress_text(state.get("pause_reason"), 240)
+    return {"state": "blocked", "actor": "operator",
+            "actor_label": _LAUNCH_ACTOR_LABELS["operator"],
+            "worker_started": launched, "model_active": False,
+            "blocked_by": {"code": "worker_stopped", "reason": reason},
+            "next_action": "orchestrator_reconcile",
+            "statement": ("worker process is not running · attempt "
+                          "ownership is stale · no model is active"
+                          + (" · " + reason if reason else ""))}
+
+
 def launch_view(state, *, started=None, ended=None, job=None, records=None,
                 attempt_owner=None):
     """Durable statement of whether this attempt's model actually launched.
@@ -25711,7 +25826,10 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
                                        + (" · " + reason if reason else ""))})
             return view
         if attempt_owner != "active" and not _check_process_alive(check):
-            reason = _safe_progress_text(state.get("pause_reason"), 240)
+            reason = _safe_progress_text(
+                check.get("error") or state.get("pause_reason")
+                or "; ".join(str(item) for item in check.get("interrupt_gate") or []),
+                240)
             view.update({"state": "blocked", "actor": "operator",
                          "actor_label": _LAUNCH_ACTOR_LABELS["operator"],
                          "next_action": "orchestrator_reconcile",
@@ -25737,12 +25855,29 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
     if job and ended is None and job_status in {
             "running", "dispatched", "queued", "failed", "blocked", "uncertain"}:
         if job_status == "running" and launched:
-            view.update({"state": "running", "actor": "worker",
-                         "actor_label": _LAUNCH_ACTOR_LABELS["worker"],
-                         "worker_started": True, "model_active": True,
-                         "statement": "worker active"})
+            liveness = _ownership_liveness(job)
+            if attempt_owner == "active" or liveness.get("alive") is True:
+                view.update({"state": "running", "actor": "worker",
+                             "actor_label": _LAUNCH_ACTOR_LABELS["worker"],
+                             "worker_started": True, "model_active": True,
+                             "statement": "worker active"})
+                return view
+            if liveness.get("alive") is False:
+                view.update(_stopped_dispatch_view(job, state, True, job_reason))
+                return view
+            # No trustworthy identity: keep the conservative launch view.
+            view.update({"state": "launching", "actor": "supervisor",
+                         "actor_label": _LAUNCH_ACTOR_LABELS["supervisor"],
+                         "worker_started": launched,
+                         "statement": "worker launch is not proven · model not active"})
             return view
         if job_status in {"dispatched", "queued"} or job_status == "running":
+            if attempt_owner != "active":
+                liveness = _ownership_liveness(job)
+                if liveness.get("alive") is False:
+                    view.update(_stopped_dispatch_view(
+                        job, state, launched, job_reason))
+                    return view
             view.update({"state": "launching", "actor": "supervisor",
                          "actor_label": _LAUNCH_ACTOR_LABELS["supervisor"],
                          "worker_started": launched,
@@ -25921,6 +26056,15 @@ def stage_snapshot(folder, state):
     active = bool(started) and ended is None and ownership == "active" \
         and state.get("status") == "running"
     attempt_owner = "active" if active else "stale"
+    job_liveness = (_ownership_liveness(attempt_job)
+                    if isinstance(attempt_job, dict) and attempt_job else None)
+    recovery_ready = bool(
+        ended is None and not active and attempt_job and job_liveness
+        and job_liveness.get("alive") is False
+        and _finished_dispatch_evidence(attempt_job))
+    stopped_owner = bool(
+        ended is None and not active and attempt_job and job_liveness
+        and job_liveness.get("alive") is False and not recovery_ready)
     if ended is None and started and not active and ownership == "active":
         # Paused, cancelled or finished runs stop ticking even with a live owner.
         ownership = "stale"
@@ -25939,12 +26083,12 @@ def stage_snapshot(folder, state):
             elapsed_source = "live"
         else:
             elapsed_source = "unknown"
-    route = _attempt_route(started or {})
+    route = _attempt_route(started or {}, attempt_job)
     batch = (started or {}).get("batch")
     if not isinstance(batch, dict):
         batch = batch_identifier(state)
     next_preview = next_stage_preview(state, attempt_owner=attempt_owner,
-                                      started=started)
+                                      started=started, job=attempt_job)
     next_phase = next_preview.get("phase")
     current_action = next_action_for(state, attempt_owner=attempt_owner)
     outcome = (ended or {}).get("outcome")
@@ -26010,7 +26154,11 @@ def stage_snapshot(folder, state):
             and elapsed >= PROGRESS_LONG_RUNNING_SECONDS else None),
         "informational_only": True,
         "outcome": _safe_progress_text(outcome, 40),
-        "next_action": _safe_progress_text(current_action, 80),
+        # Structured supervisor actions stay complete for stage/status
+        # consumers; display surfaces apply their own length bound.
+        "next_action": _supervisor_action_text(current_action),
+        "recovery_ready": recovery_ready,
+        "stopped_owner": stopped_owner,
         "next_preview": next_preview,
         "next": {"phase": next_phase,
                  "agent_label": _safe_progress_text(next_preview.get("agent_label"), 60),
@@ -26150,6 +26298,8 @@ def _lifecycle_text(lifecycle, seconds):
         return "Queued"
     if lifecycle == "complete":
         return "Complete"
+    if lifecycle == "cancelled":
+        return "Cancelled"
     if lifecycle in {"running", "verifying", "preparing", "launching"}:
         phrase = _elapsed_phrase(seconds)
         return (f"{lifecycle.title()} for {phrase}" if phrase
@@ -26226,6 +26376,13 @@ def status_line(snapshot, state=None):
     task = _safe_progress_text(snapshot.get("task"), 200)
     activity = _safe_progress_text(snapshot.get("activity"), 120)
     finished = bool(snapshot.get("available")) and not active
+    recovery_ready = bool(snapshot.get("recovery_ready"))
+    stopped_owner = bool(snapshot.get("stopped_owner"))
+    blocked = launch.get("blocked_by") or {}
+    blocked_reason = _safe_progress_text(
+        blocked.get("reason") or blocked.get("code"), 200)
+    next_stage = next_preview.get("phase")
+    next_role = next_preview.get("role")
     ordinal = total = None
     check_elapsed = None
     if check:
@@ -26234,7 +26391,11 @@ def status_line(snapshot, state=None):
         check_elapsed = _event_age_seconds(check.get("started_at"))
     lifecycle = "unknown"
     actor = "Coordinator"
-    if status in FINAL_STATES:
+    if status == "cancelled":
+        # Cancellation is never presented as successful completion.
+        lifecycle, actor = "cancelled", "Run"
+        elapsed, model, effort, provider, route_source = None, None, None, None, None
+    elif status == "complete":
         lifecycle, actor = "complete", "Complete"
     elif status == "running" and launch.get("state") == "verification":
         lifecycle, actor = "verifying", "Supervisor"
@@ -26249,9 +26410,18 @@ def status_line(snapshot, state=None):
             lifecycle = "launching"
         else:
             lifecycle = "preparing"
+    elif recovery_ready and status == "running":
+        # The dispatch stopped after writing durable completion; the next stage
+        # call recovers it.  This is a finished attempt, not "unknown".
+        lifecycle, actor = "finished", _actor_label(role) or "Worker"
+    elif stopped_owner and status == "running":
+        lifecycle, actor = "blocked", "Operator"
     elif (finished and status == "running"
           and snapshot.get("ownership") == "complete"):
         lifecycle, actor = "finished", _actor_label(role) or "Worker"
+    elif (finished and status == "running" and launch.get("state") == "blocked"):
+        # A stale check/projection names its blocker instead of "Unknown".
+        lifecycle, actor = "blocked", "Operator"
     elif finished and status == "running":
         # A retained attempt without proven ownership is not claimed finished.
         lifecycle, actor = "unknown", "Coordinator"
@@ -26266,20 +26436,34 @@ def status_line(snapshot, state=None):
         # Between stages: the next queued stage is the current projection, but
         # it is never presented as an active actor.
         lifecycle = "queued"
-        actor = _actor_label(next_preview.get("role")) or "Coordinator"
-        model = next_preview.get("model")
-        effort = next_preview.get("effort")
-        provider = next_preview.get("provider")
-        route_source = next_preview.get("route_source")
+        actor = (_actor_label(next_role) or "Coordinator")
+        if next_stage == "verify":
+            # A queued supervisor check has no worker route and must use the
+            # safe verification task view, never raw check argv.
+            actor = "Supervisor"
+            model = effort = provider = route_source = None
+            task = _safe_stage_task(state, "verify", next_preview.get("task"))
+        else:
+            model = next_preview.get("model")
+            effort = next_preview.get("effort")
+            provider = next_preview.get("provider")
+            route_source = next_preview.get("route_source")
+            task = _safe_stage_task(state, next_stage, next_preview.get("task"))
         batch = (next_preview.get("batch") or {}).get("label") or batch
-        task = _safe_progress_text(next_preview.get("task"), 200)
         activity = None
         elapsed = None
+    check_projection = lifecycle == "verifying" or (
+        lifecycle == "queued" and next_stage == "verify")
+    operator_projection = actor == "Operator" and lifecycle == "blocked"
     header_parts = [actor]
     if lifecycle == "verifying":
         header_parts.append(
             f"check {ordinal}/{total}" if ordinal and total
             else "verification check")
+    elif check_projection or operator_projection or lifecycle == "cancelled":
+        # Model and effort do not apply to a supervisor check, an operator
+        # handoff or a cancelled run.
+        pass
     else:
         display_model = _display_model(model)
         if display_model:
@@ -26294,14 +26478,23 @@ def status_line(snapshot, state=None):
     header = " · ".join(part for part in header_parts if part)
     if route_source in {"approved_fallback", "approved_worker_fallback"}:
         header += " · approved fallback"
-    next_phrase = _status_next_phrase(snapshot, lifecycle, next_preview,
-                                      correction)
+    if lifecycle == "cancelled":
+        next_phrase = "no further action (run cancelled)"
+    elif recovery_ready:
+        next_phrase = "recovery of the finished attempt"
+    elif stopped_owner:
+        next_phrase = "reconciliation of the stopped attempt"
+    else:
+        next_phrase = _status_next_phrase(snapshot, lifecycle, next_preview,
+                                          correction)
     detail_parts = []
     if task:
         detail_parts.append(("Last: " if lifecycle == "finished" else "")
                             + task.rstrip(".") + ".")
     if activity and lifecycle in {"running", "launching", "preparing"}:
         detail_parts.append("Last observed activity: " + activity.rstrip(".") + ".")
+    if lifecycle == "blocked" and blocked_reason:
+        detail_parts.append("Blocked: " + blocked_reason.rstrip(".") + ".")
     detail_parts.append("Next: " + next_phrase + ".")
     detail = " ".join(detail_parts)
     semantic = {
@@ -28679,7 +28872,12 @@ def grant_check_exception(run_id, argv, *, reason, authorized_by,
 
 
 def recovery_classification(state, *, attempt_owner=None):
-    """Bounded classification of what may happen next, and by whom."""
+    """Bounded classification of what may happen next, and by whom.
+
+    The classification follows the same ownership/liveness evidence as
+    :func:`next_action_for`, so the read-only status view never advertises one
+    action while recovery advertises another.
+    """
     status = state.get("status")
     job = state.get("active_job") or {}
     check = state.get("active_check") or {}
@@ -28692,20 +28890,54 @@ def recovery_classification(state, *, attempt_owner=None):
                 "next_action": "orchestrator_reconcile",
                 "reason": "An uncertain attempt must be proven stopped before retry"}
     if check:
-        return {"class": "monitor", "bounded": True,
-                "next_action": "orchestrator_status",
-                "reason": "A verification check owns the run; observe it"}
+        if attempt_owner == "active" or _check_process_alive(check):
+            return {"class": "monitor", "bounded": True,
+                    "next_action": "orchestrator_status",
+                    "reason": "A verification check owns the run; observe it"}
+        liveness = _ownership_liveness(check)
+        if liveness.get("alive") is False:
+            return {"class": "reconcile", "bounded": True,
+                    "next_action": "orchestrator_reconcile",
+                    "reason": ("The recorded verification check is proven stopped; "
+                               "reconcile it before retry")}
+        return {"class": "reconcile", "bounded": True,
+                "next_action": "orchestrator_reconcile",
+                "reason": ("The verification check's ownership is unproven; the "
+                           "operator must inspect it before reconciliation")}
     if job and job.get("status") in {"running", "dispatched", "queued"}:
-        if (attempt_owner is not None and attempt_owner != "active"
-                and job.get("status") != "running"):
+        if job.get("status") != "running" and attempt_owner != "active" \
+                and attempt_owner is not None:
             # A queued/dispatched job with no live owning attempt is not proof
             # of progress; match next_action_for and reconcile it.
             return {"class": "reconcile", "bounded": True,
                     "next_action": "orchestrator_reconcile",
                     "reason": "A queued dispatch has no proven live owner; reconcile before retry"}
-        return {"class": "monitor", "bounded": True,
-                "next_action": "orchestrator_status",
-                "reason": "A stage is running; keep observing instead of dispatching again"}
+        if attempt_owner == "active":
+            return {"class": "monitor", "bounded": True,
+                    "next_action": "orchestrator_status",
+                    "reason": "A foreground attempt owns the dispatch; observe it"}
+        liveness = _ownership_liveness(job)
+        if liveness.get("alive") is True:
+            return {"class": "monitor", "bounded": True,
+                    "next_action": "orchestrator_status",
+                    "reason": "A stage is running; keep observing instead of dispatching again"}
+        if liveness.get("alive") is False:
+            if _finished_dispatch_evidence(job):
+                return {"class": "advance", "bounded": True,
+                        "next_action": "orchestrator_stage",
+                        "reason": ("A stopped dispatch left durable completion; the "
+                                   "next stage call recovers it")}
+            return {"class": "reconcile", "bounded": True,
+                    "next_action": "orchestrator_reconcile",
+                    "reason": ("The recorded dispatch is proven stopped without "
+                               "completion evidence; reconcile it before retry")}
+        if job.get("status") == "running":
+            return {"class": "monitor", "bounded": True,
+                    "next_action": "orchestrator_status",
+                    "reason": "A stage is running; keep observing instead of dispatching again"}
+        return {"class": "reconcile", "bounded": True,
+                "next_action": "orchestrator_reconcile",
+                "reason": "A queued dispatch has no proven live owner; reconcile before retry"}
     if attempt_owner == "active" and status == "running":
         return {"class": "monitor", "bounded": True,
                 "next_action": "orchestrator_status",

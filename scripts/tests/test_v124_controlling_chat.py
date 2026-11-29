@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from test_interactive_recovery import _wait_for
 from test_live_stage_progress import ProgressFixture, _append, _check_identity, _records
-from test_orchestrator import ControlTests, SRC, orc
+from test_orchestrator import (ControlTests, SRC, dead_process_identity, orc)
 CORRECTION = "Correct the toy result to use the approved value"
 _UNSET = object()
 
@@ -137,6 +137,16 @@ class StatusContractTests(ProgressFixture):
         state.update(updates)
         path.write_text(json.dumps(state))
         return state
+
+    def _mcp_json(self, name, arguments):
+        response = orc.mcp_handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+        payload = json.loads(response["result"]["content"][0]["text"])
+        return payload, bool(response["result"].get("isError"))
+
+    def _state(self):
+        return orc.load(self.run_id)[1]
 
     def _attempt(self, *, stage="implement", role="implementer",
                  attempt="attempt-1", started_ago=120.0, route=None,
@@ -425,6 +435,285 @@ class StatusContractTests(ProgressFixture):
         self.assertEqual(ticked["revision"], first["status_line"]["revision"])
         self.assertNotEqual(ticked["header"], first["status_line"]["header"])
 
+    # -- correction round 1: recovery, ownership and display boundaries --
+
+    def test_expired_check_status_and_recovery_share_one_accepted_decision(self):
+        commands = [["python3", "-m", "unittest", "--dead-check-sentinel"]]
+        dead = dead_process_identity()
+        self._attempt(stage="verify", role=None, agent_label="Supervisor",
+                      attempt="attempt-check", boot_id="another-boot",
+                      monotonic_started=1.0,
+                      task="Run supervisor verification: ...")
+        self._rewrite(
+            status="running", phase="verify", plan=self.PLAN,
+            active_job=None,
+            active_check={"id": "check-1", "argv": commands[0],
+                          "pid": dead["pid"], "pid_start": None,
+                          "pgid": dead["pgid"], "sid": dead["sid"]},
+            check_progress={"identity": {"argv": commands},
+                            "evidence": {"commands": [{"argv": commands[0]}]}})
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        line = status["status_line"]
+        # One current decision, accepted by the MCP reconcile tool.
+        self.assertEqual(status["next_action"], "orchestrator_reconcile")
+        self.assertEqual(status["next"]["action"], "orchestrator_reconcile")
+        self.assertEqual(status["progression"]["next_action"],
+                         "orchestrator_reconcile")
+        self.assertEqual(status["recovery_classification"]["class"], "reconcile")
+        self.assertEqual(status["recovery_classification"]["next_action"],
+                         "orchestrator_reconcile")
+        self.assertEqual(status["launch"]["state"], "blocked")
+        self.assertEqual(status["launch"]["blocked_by"]["code"],
+                         "verification_ownership_unproven")
+        self.assertEqual(line["lifecycle"], "blocked")
+        self.assertEqual(line["actor"], "Operator")
+        self.assertIn("Blocked", line["header"])
+        self.assertIn("Blocked: verification_ownership_unproven", line["detail"])
+        self.assertNotIn("Unknown", line["text"])
+        self.assertNotIn("--dead-check-sentinel", line["text"])
+        reconciled, reconcile_failed = self._mcp_json(
+            "orchestrator_reconcile", {"run_id": self.run_id})
+        self.assertFalse(reconcile_failed, reconciled)
+        self.assertEqual(reconciled["status"], "paused")
+        state = self._state()
+        self.assertEqual(state["status"], "paused")
+        self.assertIsNone(state.get("active_check"))
+
+    def test_stopped_worker_is_reconciled_not_observed(self):
+        dead = dead_process_identity()
+        jobdir = self.folder / "jobs" / "job-dead"
+        jobdir.mkdir(parents=True)
+        orc.atomic_json(jobdir / "execution.json", {"status": "running"})
+        self._attempt(attempt="attempt-dead", boot_id="another-boot",
+                      monotonic_started=1.0)
+        self._rewrite(
+            status="running", phase="implement", plan=self.PLAN,
+            correction=CORRECTION, active_check=None,
+            active_job={"id": "job-dead", "kind": "implementer",
+                        "role": "implementer", "status": "running",
+                        "path": str(jobdir), "pid": dead["pid"],
+                        "pgid": dead["pgid"], "sid": dead["sid"]})
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        line = status["status_line"]
+        self.assertEqual(status["next_action"], "orchestrator_reconcile")
+        self.assertEqual(status["next"]["action"], "orchestrator_reconcile")
+        self.assertEqual(status["recovery_classification"]["class"], "reconcile")
+        self.assertEqual(status["launch"]["state"], "blocked")
+        self.assertFalse(status["launch"]["model_active"])
+        self.assertEqual(status["launch"]["blocked_by"]["code"], "worker_stopped")
+        self.assertIn("worker process is not running",
+                      status["launch"]["statement"])
+        self.assertEqual(line["lifecycle"], "blocked")
+        self.assertEqual(line["actor"], "Operator")
+        self.assertIn("Blocked", line["header"])
+        self.assertIn("Blocked: worker_stopped", line["detail"])
+        self.assertNotIn("Unknown", line["text"])
+        self.assertIn("reconciliation of the stopped attempt", line["detail"])
+        reconciled, reconcile_failed = self._mcp_json(
+            "orchestrator_reconcile", {"run_id": self.run_id})
+        self.assertFalse(reconcile_failed, reconciled)
+        state = self._state()
+        self.assertEqual(state["status"], "paused")
+        self.assertIsNone(state.get("active_job"))
+
+    def test_live_quiet_worker_is_observed_without_a_redispatch(self):
+        identity = _check_identity()
+        jobdir = self.folder / "jobs" / "job-live"
+        jobdir.mkdir(parents=True)
+        orc.atomic_json(jobdir / "execution.json", {"status": "running"})
+        self._attempt(attempt="attempt-live")
+        self._rewrite(
+            status="running", phase="implement", plan=self.PLAN,
+            correction=CORRECTION, active_check=None,
+            active_job={"id": "job-live", "kind": "implementer",
+                        "role": "implementer", "status": "running",
+                        "path": str(jobdir), **identity})
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        line = status["status_line"]
+        self.assertEqual(status["next_action"], "orchestrator_status")
+        self.assertEqual(status["recovery_classification"]["class"], "monitor")
+        self.assertEqual(status["launch"]["state"], "running")
+        self.assertTrue(status["launch"]["model_active"])
+        self.assertEqual(line["lifecycle"], "running")
+        self.assertEqual(line["actor"], "Implementer")
+        self.assertNotIn("Blocked", line["header"])
+        self.assertIn("Next: supervisor verification after this report.",
+                      line["detail"])
+
+    def test_stopped_worker_with_durable_completion_is_recoverable(self):
+        dead = dead_process_identity()
+        jobdir = self.folder / "jobs" / "job-complete"
+        jobdir.mkdir(parents=True)
+        for name, payload in {
+                "execution.json": {"status": "complete", "returncode": 0},
+                "report.json": {"contract_version": 2, "status": "complete"},
+                "completion.json": {"final_snapshot": {}}}.items():
+            orc.atomic_json(jobdir / name, payload)
+        self._attempt(attempt="attempt-complete", boot_id="another-boot",
+                      monotonic_started=1.0)
+        self._rewrite(
+            status="running", phase="implement", plan=self.PLAN,
+            correction=CORRECTION, active_check=None,
+            active_job={"id": "job-complete", "kind": "implementer",
+                        "role": "implementer", "status": "running",
+                        "path": str(jobdir), "pid": dead["pid"],
+                        "pgid": dead["pgid"], "sid": dead["sid"]})
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        line = status["status_line"]
+        self.assertTrue(status["stage_progress"]["recovery_ready"])
+        self.assertEqual(status["next_action"], "orchestrator_stage")
+        self.assertEqual(status["recovery_classification"]["class"], "advance")
+        self.assertEqual(status["launch"]["state"], "finished")
+        self.assertEqual(line["lifecycle"], "finished")
+        self.assertEqual(line["actor"], "Implementer")
+        self.assertNotIn("Unknown", line["text"])
+        self.assertIn("recovery of the finished attempt", line["detail"])
+
+    def test_fallback_authorization_action_is_complete_in_status_and_stage(self):
+        state = self._rewrite(status="needs_fallback_approval",
+                              phase="implement", plan=self.PLAN,
+                              pause_reason="the primary route failed")
+        run_id = state["id"]
+        expected = (f"operator: approve-fallback {run_id} --role <role> "
+                    f"--confirm approve-fallback:{run_id}")
+        self.assertGreater(len(expected), 80)
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        self.assertEqual(status["next_action"], expected)
+        self.assertEqual(status["next"]["action"], expected)
+        self.assertEqual(status["progression"]["next_action"], expected)
+        self.assertEqual(status["stage_progress"]["next_action"], expected)
+        self.assertEqual(status["recovery_classification"]["next_action"],
+                         "operator:approve-fallback")
+        stage = orc.stage_run(self.run_id)
+        self.assertFalse(stage["ok"])
+        self.assertEqual(stage["next_action"], expected)
+        self.assertEqual(stage["next"]["action"], expected)
+        # Only the display text is bounded.
+        self.assertLessEqual(len(status["status_line"]["text"]),
+                             220 + 1 + 320)
+
+    def test_live_fallback_job_route_overrides_the_pre_dispatch_selection(self):
+        identity = _check_identity()
+        jobdir = self.folder / "jobs" / "job-fallback"
+        jobdir.mkdir(parents=True)
+        orc.atomic_json(jobdir / "execution.json", {"status": "running"})
+        self._attempt(attempt="attempt-fallback")
+        state = self._rewrite(
+            status="running", phase="implement", plan=self.PLAN,
+            correction=CORRECTION, active_check=None,
+            active_job={"id": "job-fallback", "kind": "implementer",
+                        "role": "implementer", "status": "running",
+                        "path": str(jobdir), **identity,
+                        "route": {"provider": "codex",
+                                  "model": "gpt-fixture-exact",
+                                  "effort": "medium",
+                                  "billing": "subscription",
+                                  "fallback": True}})
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        line = status["status_line"]
+        self.assertEqual(status["next_action"], "orchestrator_status")
+        self.assertEqual(status["stage_progress"]["model"], "gpt-fixture-exact")
+        self.assertEqual(status["stage_progress"]["effort"], "medium")
+        self.assertEqual(line["model"], "gpt-fixture-exact")
+        self.assertEqual(line["model_display"], "GPT Fixture Exact")
+        self.assertEqual(line["provider_label"], "Codex")
+        self.assertEqual(line["effort"], "medium")
+        self.assertIn("Codex / GPT Fixture Exact · Medium", line["header"])
+        self.assertIn("approved fallback", line["header"])
+        self.assertEqual(status["next"]["model"], "gpt-fixture-exact")
+        self.assertEqual(status["next"]["effort"], "medium")
+        # The mutable configured pin is never substituted or rewritten.
+        self.assertEqual(state["model_routes"]["implementer"]["model"],
+                         "opencode-go/deepseek-v4.1-flash")
+
+    def test_attempt_fallback_attribution_survives_a_job_route_without_marker(self):
+        identity = _check_identity()
+        jobdir = self.folder / "jobs" / "job-worker-fallback"
+        jobdir.mkdir(parents=True)
+        orc.atomic_json(jobdir / "execution.json", {"status": "running"})
+        self._attempt(
+            attempt="attempt-worker-fallback",
+            route={"provider": "opencode",
+                   "worker_provider": "opencode-go",
+                   "model": "opencode-go/deepseek-v4.1-flash",
+                   "effort": "high", "billing": "go",
+                   "route_source": "approved_worker_fallback",
+                   "differs_from_configured": True,
+                   "effective": {}})
+        self._rewrite(
+            status="running", phase="implement", plan=self.PLAN,
+            correction=CORRECTION, active_check=None,
+            active_job={"id": "job-worker-fallback", "kind": "implementer",
+                        "role": "implementer", "status": "running",
+                        "path": str(jobdir), **identity,
+                        "route": {"provider": "codex",
+                                  "model": "gpt-fixture-exact",
+                                  "effort": "medium",
+                                  "billing": "subscription"}})
+        line = self._mcp_json("orchestrator_status",
+                         {"run_id": self.run_id})[0]["status_line"]
+        self.assertEqual(line["model"], "gpt-fixture-exact")
+        self.assertEqual(line["effort"], "medium")
+        self.assertIn("approved fallback", line["header"])
+
+    def test_queued_verification_hides_argv_and_names_the_supervisor(self):
+        sentinel = "--ARGV-SENTINEL-2f9c"
+        self._rewrite(
+            status="running", phase="verify",
+            plan={"batches": [{"title": "toy value", "goal": "change app",
+                               "checks": [["python3", "-m", "unittest",
+                                           sentinel]]}]},
+            active_job=None, active_check=None)
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        line = status["status_line"]
+        self.assertEqual(line["lifecycle"], "queued")
+        self.assertEqual(line["actor"], "Supervisor")
+        self.assertIsNone(line["model"])
+        self.assertIsNone(line["effort"])
+        self.assertIn("Supervisor", line["header"])
+        self.assertIn("Queued", line["header"])
+        self.assertNotIn("model unavailable", line["header"])
+        self.assertNotIn("effort unavailable", line["header"])
+        self.assertIn("verification", line["detail"].lower())
+        self.assertNotIn(sentinel, json.dumps(status["status_line"]))
+        self.assertNotIn(sentinel, json.dumps(status["next"]))
+        self.assertNotIn(sentinel, json.dumps(
+            status["stage_progress"]["next_preview"]))
+        # The raw structured check data stays available to its existing
+        # consumers; only the chat projection is sanitized.
+        self.assertIn(sentinel, json.dumps(self._state()["plan"]))
+
+    def test_cancelled_run_is_not_reported_as_complete(self):
+        self._attempt()
+        self._end(outcome="cancelled", next_action="none")
+        self._rewrite(status="cancelled", phase="implement", plan=self.PLAN,
+                      active_job=None, active_check=None)
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        line = status["status_line"]
+        self.assertEqual(status["next_action"], "none")
+        self.assertEqual(line["lifecycle"], "cancelled")
+        self.assertEqual(line["actor"], "Run")
+        self.assertIn("Cancelled", line["header"])
+        self.assertNotIn("Complete", line["header"])
+        self.assertIn("run cancelled", line["detail"])
+        self.assertEqual(line["run_status"], "cancelled")
+
 
 class ControllingChatLifecycleTests(unittest.TestCase):
     """One disposable run: review, correction, fresh review, acceptance."""
@@ -692,6 +981,109 @@ class ControllingChatLifecycleTests(unittest.TestCase):
             "attached_revision": observed_line["revision"],
             "check_header": observed_check["header"],
             "check_elapsed_seconds": observed_check["elapsed_seconds"],
+        }, sort_keys=True))
+
+    def test_scripted_client_follows_the_continuation_through_a_held_correction(self):
+        """A client (not the rendered host) chooses each step from the response.
+
+        The driver never prescribes the stage order and never receives a user
+        message; it observes the held correction in the same turn and then
+        resumes only from the returned continuation.
+        """
+        seen = []
+        while True:
+            payload = self._mcp("orchestrator_stage", {"run_id": self.run_id})
+            self.assertTrue(payload["ok"], payload)
+            seen.append(payload)
+            if (payload["stage"] == "accept"
+                    and payload["report"]["verdict"] == "changes_required"):
+                break
+            self.assertEqual(payload["next_action"], "orchestrator_stage")
+            self.assertEqual(payload["next"]["action"], "orchestrator_stage")
+        self.assertEqual([item["stage"] for item in seen],
+                         ["plan", "implement", "verify", "review", "accept"])
+        self.assertEqual(payload["next"]["phase"], "implement")
+        self.assertEqual(payload["next_action"], "orchestrator_stage")
+
+        release = self.root / "release-scripted-correction"
+        results = []
+        with patch.dict(os.environ,
+                        {"FAKE_CORRECTION_RELEASE": str(release)}):
+            thread = threading.Thread(target=lambda: results.append(
+                self._mcp("orchestrator_stage", {"run_id": self.run_id})))
+            thread.start()
+            try:
+                _wait_for(lambda: orc.status_run(self.run_id)["stage_progress"]
+                          .get("activity", "").endswith("worker reasoning"))
+                attached = self._mcp("orchestrator_status",
+                                     {"run_id": self.run_id})
+                line = attached["status_line"]
+                self.assertEqual(attached["next_action"], "orchestrator_status")
+                self.assertEqual(line["actor"], "Implementer")
+                self.assertEqual(line["lifecycle"], "running")
+                self.assertIn(CORRECTION, line["task"])
+                self.assertGreater(line["elapsed_seconds"], 0)
+                # Same turn: the chat takes another read-only observation (or
+                # the owned tool result) before the user would ever need to
+                # speak.  No stage is dispatched during observation.
+                first_attempt = attached["stage_progress"]["attempt_id"]
+                observed_again = self._mcp("orchestrator_status",
+                                           {"run_id": self.run_id})
+                self.assertEqual(observed_again["stage_progress"]["attempt_id"],
+                                 first_attempt)
+                self.assertEqual(observed_again["next_action"],
+                                 "orchestrator_status")
+                self.assertEqual(len(self._starts("implement")), 2)
+            finally:
+                release.touch()
+                thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 1)
+        corrected = results[0]
+        self.assertTrue(corrected["ok"], corrected)
+        self.assertEqual(corrected["stage"], "implement")
+        self.assertEqual(corrected["next_action"], "orchestrator_stage")
+        seen.append(corrected)
+
+        # Only the returned continuation drives the remaining steps.
+        while corrected["next_action"] != "none":
+            self.assertEqual(corrected["next_action"], "orchestrator_stage")
+            corrected = self._mcp("orchestrator_stage",
+                                  {"run_id": self.run_id})
+            self.assertTrue(corrected["ok"], corrected)
+            seen.append(corrected)
+        self.assertEqual([item["stage"] for item in seen],
+                         ["plan", "implement", "verify", "review", "accept",
+                          "implement", "verify", "review", "accept"])
+
+        state = self._state()
+        self.assertEqual(state["status"], "complete")
+        self.assertEqual(state["corrections"], 1)
+        self.assertEqual(state["final_verdict"]["verdict"], "approved")
+        implement_starts = self._starts("implement")
+        review_starts = self._starts("review")
+        self.assertEqual(len(implement_starts), 2)
+        self.assertEqual(len(self._jobs("implementer")), 2)
+        self.assertEqual(len(review_starts), 2)
+        self.assertEqual(len(self._jobs("reviewer")), 2)
+        self.assertNotEqual(self._jobs("reviewer")[0]["id"],
+                            self._jobs("reviewer")[1]["id"])
+        print("V124_SCRIPTED_EVIDENCE " + json.dumps({
+            "run_id": self.run_id,
+            "stage_sequence": [item["stage"] for item in seen],
+            "continuation_actions": [item["next_action"] for item in seen],
+            "implementer_jobs": [job["id"] for job in self._jobs("implementer")],
+            "reviewer_jobs": [job["id"] for job in self._jobs("reviewer")],
+            "corrections": state["corrections"],
+            "final_verdict": state["final_verdict"]["verdict"],
+            "attached_header": line["header"],
+            "attached_model": line["model"],
+            "attached_effort": line["effort"],
+            "attached_batch": line["batch"],
+            "attached_task": line["task"],
+            "attached_elapsed_seconds": line["elapsed_seconds"],
+            "attached_revision": line["revision"],
+            "user_continuation_messages": 0,
         }, sort_keys=True))
 
     def test_version_cli_and_skill_report_the_public_release(self):
