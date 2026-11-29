@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import threading
@@ -147,6 +148,59 @@ class StatusContractTests(ProgressFixture):
 
     def _state(self):
         return orc.load(self.run_id)[1]
+
+    def _stdio(self):
+        """A real stdio MCP server over the fixture state root."""
+        env = os.environ.copy()
+        env["ABDULLAH_STATE_DIR"] = str(self.runs)
+        proc = subprocess.Popen(
+            [sys.executable, str(SRC), "mcp"], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+
+        def stop():
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        self.addCleanup(stop)
+
+        def send(value):
+            proc.stdin.write(json.dumps(value) + "\n")
+            proc.stdin.flush()
+
+        def recv(timeout=30):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                ready, _, _ = select.select([proc.stdout], [], [], 0.1)
+                if ready:
+                    line = proc.stdout.readline()
+                    if line:
+                        try:
+                            return json.loads(line)
+                        except ValueError as exc:
+                            raise AssertionError(
+                                f"non-JSON MCP stdout line: {line!r}") from exc
+            raise AssertionError("MCP stdio response timeout")
+
+        send({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+              "params": {}})
+        recv()
+        return send, recv
+
+    def _mcp_payload(self, response):
+        return (json.loads(response["result"]["content"][0]["text"]),
+                bool(response["result"].get("isError")))
 
     def _attempt(self, *, stage="implement", role="implementer",
                  attempt="attempt-1", started_ago=120.0, route=None,
@@ -776,6 +830,86 @@ class StatusContractTests(ProgressFixture):
         self.assertEqual(recovered_state["phase"], "verify")
         after = history.read_text() if history.exists() else ""
         self.assertEqual(after, before)
+
+    def _malformed_correction(self, identity=None):
+        jobdir = self.folder / "jobs" / "job-malformed"
+        jobdir.mkdir(parents=True, exist_ok=True)
+        report = {"contract_version": 2, "status": "complete",
+                  "summary": "corrected toy value", "files": ["app.py"],
+                  "tests": ["focused"], "evidence": ["app.py:1"],
+                  "unknowns": [], "blocker": ""}
+        # Wrong shape: a non-object execution record.  The artifacts around it
+        # are otherwise complete, so only the typed execution boundary rejects it.
+        (jobdir / "execution.json").write_text("[]\n", encoding="utf-8")
+        orc.atomic_json(jobdir / "report.json", report)
+        orc.atomic_json(jobdir / "completion.json",
+                        {"final_snapshot": orc.source_snapshot(self.project)})
+        return self._rewrite(
+            status="running", phase="implement", plan=self.PLAN,
+            correction=CORRECTION, active_check=None,
+            active_job={"id": "job-malformed", "kind": "implementer",
+                        "role": "implementer", "status": "running",
+                        "path": str(jobdir), "created_at": orc.now(),
+                        **(identity or dead_process_identity())})
+
+    def test_malformed_execution_record_reconciles_via_stdio(self):
+        self._malformed_correction()
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        # A wrong-shaped record is not recoverable, so status and recovery
+        # agree on the reconciliation action instead of the stage call.
+        self.assertFalse(status["stage_progress"]["recovery_ready"])
+        self.assertEqual(status["next_action"], "orchestrator_reconcile")
+        self.assertEqual(status["recovery_classification"]["class"], "reconcile")
+
+        # The real stdio handler must answer, not raise AttributeError and hang.
+        send, recv = self._stdio()
+        send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "orchestrator_reconcile",
+                         "arguments": {"run_id": self.run_id}}})
+        payload, reconcile_failed = self._mcp_payload(recv())
+        self.assertFalse(reconcile_failed, payload)
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(payload["status"], "paused")
+        self.assertEqual(payload["next_action"], "orchestrator_resume")
+        state = self._state()
+        self.assertIsNone(state.get("active_job"))
+        self.assertEqual(state["status"], "paused")
+        self.assertTrue(any(job.get("id") == "job-malformed"
+                            and job.get("status") == "reconciled_incomplete"
+                            for job in state.get("failed_jobs", [])))
+
+    def test_malformed_execution_record_keeps_a_proven_live_job(self):
+        self._malformed_correction(identity=_check_identity())
+        status, failed = self._mcp_json("orchestrator_status",
+                                   {"run_id": self.run_id})
+        self.assertFalse(failed, status)
+        self.assertEqual(status["next_action"], "orchestrator_status")
+
+        send, recv = self._stdio()
+        send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "orchestrator_reconcile",
+                         "arguments": {"run_id": self.run_id}}})
+        payload, reconcile_failed = self._mcp_payload(recv())
+        self.assertTrue(reconcile_failed, payload)
+        self.assertIn("alive", payload["error"])
+        state = self._state()
+        self.assertEqual(state["status"], "running")
+        self.assertEqual(state["active_job"]["id"], "job-malformed")
+        self.assertFalse(any(job.get("id") == "job-malformed"
+                             for job in state.get("failed_jobs", [])))
+
+    def test_malformed_execution_record_stage_recovery_is_bounded(self):
+        self._malformed_correction()
+        result = self.stage()
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["next_action"], "orchestrator_reconcile")
+        self.assertIn("not proven stopped", result["error"])
+        self.assertIn("reconciliation", result["pause_reason"])
+        state = self._state()
+        self.assertEqual(state["status"], "uncertain")
+        self.assertEqual(state["active_job"]["id"], "job-malformed")
 
     def test_live_job_without_a_journal_marker_reports_its_saved_evidence(self):
         identity = _check_identity()

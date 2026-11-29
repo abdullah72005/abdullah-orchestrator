@@ -299,6 +299,22 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def read_execution_record(path: Path):
+    """Typed read at the dispatch execution-artifact boundary.
+
+    Only a JSON object can describe a dispatch execution.  A malformed,
+    unreadable or non-object record (array, scalar, null) is unusable, so
+    status, reconciliation and normal recovery all treat it as ``None``
+    instead of raising or disagreeing about whether the attempt is
+    recoverable.
+    """
+    try:
+        record = read_json(Path(path))
+    except (OSError, ValueError, TypeError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
 def _split_model_id(full, label):
     if not isinstance(full, str) or not full.strip():
         raise ValueError(f"{label}: model must be a nonempty provider/model string")
@@ -14798,7 +14814,9 @@ def recover_report(run_id, job_id, apply=False, repair_unescaped=False,
     launch_file = jpath / "launch.json"
     if not execution_file.is_file() or not launch_file.is_file():
         raise RuntimeError("Recorded execution or launch identity is missing")
-    execution = read_json(execution_file)
+    execution = read_execution_record(execution_file)
+    if execution is None:
+        raise RuntimeError("Recorded execution record is malformed or not an object")
     launch = read_json(launch_file)
     if execution.get("returncode") != 0:
         raise RuntimeError(
@@ -21506,7 +21524,11 @@ def recover_finished_dispatch(run_dir, state):
     completed = path / "execution.json"
     if not completed.exists():
         return False
-    execution = read_json(completed)
+    execution = read_execution_record(completed)
+    if execution is None:
+        # A malformed or non-object record cannot prove a completed attempt.
+        # Leave the job for the caller's structured paused/uncertain disposition.
+        return False
     # An execution record alone is not proof that the process tree stopped.
     # Merge the identity captured at dispatch (or at completion) before gating.
     recorded_identity = execution.get("identity") or execution.get("process") or {}
@@ -23835,6 +23857,10 @@ def modify(run_id, action, role=None, retry_verification=False,
         folder, state = load(run_id)
         launch = modify_locked(folder, state, run_id, action, role, retry_verification,
                                launch_missing=launch_missing, evidence=evidence)
+    if action == "reconcile":
+        # CLI-facing confirmation only; MCP calls reconcile_run directly so the
+        # JSON-RPC stdout stream stays protocol-clean.
+        print("Reconciled. Check candidate source and resume when safe.")
     if launch:
         detach(run_id)
 
@@ -24164,7 +24190,6 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         journal_event(folder, state, "reconciled", job=reconciled_job.get("id"),
                       retry_session=state.get("retry_session"),
                       lanes=lane_targets)
-        print("Reconciled. Check candidate source and resume when safe.")
 
 
 def explore(args):
@@ -24989,8 +25014,12 @@ def _finished_dispatch_evidence(job):
         base = Path(job["path"])
     except (TypeError, ValueError):
         return False
-    return all((base / name).is_file()
-               for name in ("execution.json", "report.json", "completion.json"))
+    if not all((base / name).is_file()
+               for name in ("execution.json", "report.json", "completion.json")):
+        return False
+    # File presence is not enough: a malformed or non-object execution record
+    # cannot support recovery, and status must not advertise the stage call.
+    return read_execution_record(base / "execution.json") is not None
 
 
 def _finished_dispatch_recovery_ready(run_dir, state):
@@ -25013,8 +25042,10 @@ def _finished_dispatch_recovery_ready(run_dir, state):
     execution_file = path / "execution.json"
     if not execution_file.is_file():
         return False
+    execution = read_execution_record(execution_file)
+    if execution is None:
+        return False
     try:
-        execution = read_json(execution_file)
         recorded = execution.get("identity") or execution.get("process") or {}
         if isinstance(recorded, dict) and recorded.get("pid"):
             for key in ("pid", "pid_start", "pgid", "sid"):
