@@ -1038,6 +1038,10 @@ Reporting: [SECURITY.md](SECURITY.md).
 > 130,048-byte limit, with zero model launches in replay, and the quiet-worker
 > simulation completed with one dispatch and zero interrupts. A live coordinator
 > trial remains open.
+> **v1.2.4 (in review, untagged)** keeps the controlling chat in one turn through
+> routine stages and a bounded correction, and adds one current continuation
+> action plus a bounded `status_line` to deterministic status. Internal protocol,
+> schema and evidence identifiers are unchanged.
 > The prior v1.2.2 code was Architect-approved at `b6b01ea`.
 > **v1.2.2** adds opt-in Antigravity, automatic plan progression with in-chat
 > consultation, model controls, compact Reviewer packets, attempt-aware

@@ -4,6 +4,32 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.4] — Unreleased
+
+**Implementation batch complete; not tagged, pushed or published.** Public
+product version is `1.2.4`. Internal identifiers are unchanged: supervisor
+protocol `3.1.0`, state/config schema `3`, worker report contract `2`,
+verification evidence `2`.
+
+- Keep one controlling chat in the same turn through routine stages, including
+  a bounded Architect correction, and hand back only on a terminal run, an
+  explicit stop or a concrete blocker requiring the user.
+- Align `orchestrator_status`, stage and resume on one current continuation
+  action: a proven live admission before job creation, a queued/dispatched job
+  with a live attempt, a running model and a live supervisor check are observed
+  rather than redispatched. Explicit uncertainty still requires reconciliation.
+- Add a bounded `status_line` with the actor, provider and exact model, effort,
+  batch, lifecycle and elapsed time, the current task (including the recorded
+  Implementer correction), last observed activity and next step. It is additive
+  and read-only; a semantic `revision` lets a quiet identical poll stay silent.
+- Document stage outcome versus run status and the status-line contract in
+  `references/contracts.md`.
+
+**Verification:** focused v1.2.4 status tests plus a disposable single-batch MCP
+run (Reviewer → Architect `changes_required` → held Implementer correction →
+fresh verification → fresh Reviewer → Architect approval). Evidence and any
+remaining rendered-chat limitation are recorded in the implementation handoff.
+
 ## [1.2.3] — 2026-11-28
 
 **Published as the `v1.2.3` tag and GitHub Release, and on `main`.** The repair
