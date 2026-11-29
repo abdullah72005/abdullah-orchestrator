@@ -4,10 +4,11 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [1.2.4] — Unreleased
+## [1.2.4] — 2026-11-29
 
-**Implementation batch complete; not tagged, pushed or published.** Public
-product version is `1.2.4`. Internal identifiers are unchanged: supervisor
+**Published as the `v1.2.4` tag and GitHub Release, and on `main`.** The repair
+was Architect-approved at `c8ecb1f3e640bc42028395504963bcf6f9816ce8` (`c8ecb1f`).
+Public product version is `1.2.4`. Internal identifiers are unchanged: supervisor
 protocol `3.1.0`, state/config schema `3`, worker report contract `2`,
 verification evidence `2`.
 
@@ -877,7 +878,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.3...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
+[1.2.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4
 [1.2.3]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.3
 [1.2.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.2
 [1.2.1]: docs/release-evidence/verified-parallel-orchestration/README.md
