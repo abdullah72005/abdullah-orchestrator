@@ -1445,8 +1445,17 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertIn("pending dispatch", launch["statement"])
         self.assertNotIn("zero launches", launch["statement"])
         self.assertNotIn("transport_too_large", launch["statement"])
-        self.assertEqual(snapshot["next_action"], "orchestrator_stage")
-        self.assertEqual(launch["next_action"], "orchestrator_stage")
+        # A proven live admission is observation, never a second stage call.
+        self.assertEqual(snapshot["next_action"], "orchestrator_status")
+        self.assertEqual(launch["next_action"], "orchestrator_status")
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["next_action"], "orchestrator_status")
+        self.assertEqual(status["next"]["action"], "orchestrator_status")
+        self.assertEqual(status["progression"]["next_action"],
+                         "orchestrator_status")
+        self.assertEqual(status["recovery_classification"]["class"], "monitor")
+        self.assertEqual(status["recovery_classification"]["next_action"],
+                         "orchestrator_status")
         text = "\n".join(orc._viewer_lines(state, snapshot))
         self.assertIn("pending dispatch", text)
         self.assertNotIn("transport_too_large", text)

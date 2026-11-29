@@ -120,7 +120,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.2.3"
+PRODUCT_VERSION = "1.2.4"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -24443,6 +24443,14 @@ def stage_task(state, stage):
     if stage == "explore":
         return f"Required investigation before implementation: {goal}"
     if stage == "implement":
+        correction = _safe_progress_text(state.get("correction"), 160)
+        if correction:
+            # The bounded Architect correction, not the generic batch goal, is
+            # what this attempt is doing.  The safe task view is shared by the
+            # launch announcement, dispatch metadata and an attach snapshot.
+            title = (batch or {}).get("title") or "batch"
+            return (f"Correct batch {state.get('batch_index', 0) + 1}: "
+                    f"{title} — {correction}")
         return (f"Implement batch {state.get('batch_index', 0) + 1}: "
                 f"{batch.get('title', '')} — {batch.get('goal', '')}") if batch else f"Implement: {goal}"
     if stage == "verify":
@@ -24943,24 +24951,41 @@ def _check_process_alive(check):
 
 
 def next_action_for(state, *, attempt_owner=None):
+    """One current continuation action shared by stage, status and recovery.
+
+    ``attempt_owner`` is the journal-matched ownership already computed by
+    :func:`stage_snapshot` (``active``, ``stale`` or ``unknown``).  A proven
+    live admission is observation, never a second dispatch: the foreground call
+    that owns the attempt is still running.
+    """
     check = state.get("active_check")
     job = state.get("active_job") or {}
+    uncertain = (state.get("status") == "uncertain"
+                 or (check and check.get("status") == "uncertain")
+                 or job.get("status") == "uncertain")
     if check:
+        if uncertain:
+            return "orchestrator_reconcile"
         # A live, owned check is progress to observe.  Only unresolved
         # ownership needs operator reconciliation.  An active stage owner is
         # sufficient; otherwise the persisted check identity must prove that
         # this check is still the live owner.
-        if (check.get("status") == "uncertain"
-                or state.get("status") == "uncertain"):
-            return "orchestrator_reconcile"
         if attempt_owner == "active" or _check_process_alive(check):
             return "orchestrator_status"
         return "orchestrator_reconcile"
-    if job and job.get("status") in {"running", "dispatched", "uncertain"}:
-        if job.get("status") == "running":
-            # A stage may be live in another tool call; do not launch a duplicate.
+    if job and job.get("status") in {"running", "dispatched", "queued",
+                                     "uncertain"}:
+        if uncertain:
+            return "orchestrator_reconcile"
+        # A running job, or a queued/dispatched job whose owning attempt is
+        # still alive, is observed rather than redispatched.
+        if job.get("status") == "running" or attempt_owner == "active":
             return "orchestrator_status"
         return "orchestrator_reconcile"
+    if attempt_owner == "active" and state.get("status") == "running":
+        # A newly admitted attempt has not created its job yet.  Its live
+        # owner is the foreground stage call, so the run is being observed.
+        return "orchestrator_status"
     status = state.get("status")
     if status in {"complete", "cancelled"}:
         return "none"
@@ -24994,7 +25019,7 @@ def batch_identifier(state):
             "index": index, "total": total}
 
 
-def next_stage_preview(state):
+def next_stage_preview(state, *, attempt_owner=None, started=None):
     batch = batch_identifier(state)
     if state.get("status") in FINAL_STATES:
         return {"action": "none", "phase": state.get("phase"), "agent": None,
@@ -25008,8 +25033,42 @@ def next_stage_preview(state):
                 "expected": "An explicit operator resolution, not another stage.",
                 "batch": batch, "started_at": None, "role": None,
                 "model": None, "effort": None}
+    if attempt_owner == "active" and isinstance(started, dict) and started:
+        # A foreground call owns this attempt.  Report the captured attempt,
+        # never the pending phase's route or the mutable pin.
+        stage = started.get("stage") or state.get("phase")
+        role = started.get("role")
+        route = started.get("route") if isinstance(started.get("route"), dict) else {}
+        effective = (route.get("effective")
+                     if isinstance(route.get("effective"), dict) else {})
+        return {
+            "action": "orchestrator_status",
+            "phase": stage,
+            "agent": role,
+            "agent_label": (started.get("agent_label")
+                            or agent_label(state, role)),
+            "task": _safe_stage_task(
+                state, stage,
+                started.get("progress_task") or started.get("task")),
+            "expected": _safe_progress_text(
+                started.get("expected") or stage_expected(stage), 200),
+            "batch": started.get("batch") or batch,
+            "started_at": started.get("started_at"),
+            "started_at_utc": started.get("started_at_utc"),
+            "started_at_offset": started.get("started_at_offset"),
+            "role": role,
+            "model": route.get("model") or effective.get("model"),
+            "effort": route.get("effort") or effective.get("effort"),
+            "provider": (route.get("worker_provider") or route.get("provider")
+                         or effective.get("worker_provider")
+                         or effective.get("provider")),
+            "billing": route.get("billing") or effective.get("billing"),
+            "route_source": route.get("route_source"),
+            "config_route_differs": route.get("differs_from_configured"),
+            "expected_phase": state.get("phase")}
     if state.get("status") in PAUSED_STATES or state.get("active_job") or state.get("active_check"):
-        return {"action": next_action_for(state), "phase": state.get("phase"),
+        return {"action": next_action_for(state, attempt_owner=attempt_owner),
+                "phase": state.get("phase"),
                 "agent": None, "agent_label": "Paused",
                 "task": state.get("pause_reason") or "Resume or reconcile the run.",
                 "expected": "A safe, verified next state.", "batch": batch,
@@ -25024,7 +25083,8 @@ def next_stage_preview(state):
             "started_at": local_stamp(), "started_at_utc": now(),
             "started_at_offset": local_now().utcoffset().total_seconds() if local_now().utcoffset() else 0,
             "role": role, "model": resolved.get("model"),
-            "effort": resolved.get("effort"), "provider": resolved.get("provider"),
+            "effort": resolved.get("effort"),
+            "provider": resolved.get("worker_provider") or resolved.get("provider"),
             "billing": resolved.get("billing"),
             "route_configured": route.get("configured"),
             "route_effective": route.get("effective"),
@@ -25077,6 +25137,10 @@ def _safe_stage_task(state, stage, recorded=None):
     if stage == "verify":
         # Check argv is present in the real stage task; always replace it.
         return _VERIFICATION_TASK
+    if stage == "implement" and state.get("correction"):
+        # At attach time the durable correction, not a stale generic recorded
+        # task, describes what this Implementer attempt is doing.
+        return _safe_progress_text(stage_task(state, stage))
     if recorded:
         return _safe_progress_text(recorded)
     try:
@@ -25362,9 +25426,14 @@ def _attempt_route(started):
     route = started.get("route") if isinstance(started.get("route"), dict) else {}
     effective = route.get("effective") if isinstance(route.get("effective"), dict) else {}
     return {"provider": route.get("provider") or effective.get("provider"),
+            "worker_provider": (route.get("worker_provider")
+                                or effective.get("worker_provider")),
             "model": route.get("model") or effective.get("model"),
             "effort": route.get("effort") or effective.get("effort"),
-            "billing": route.get("billing") or effective.get("billing")}
+            "billing": route.get("billing") or effective.get("billing"),
+            "route_source": route.get("route_source") or route.get("source"),
+            "differs_from_configured": bool(
+                route.get("differs_from_configured"))}
 
 
 def _event_age_seconds(value):
@@ -25408,6 +25477,55 @@ _LAUNCH_ACTOR_LABELS = {
     "coordinator": "coordinator",
     "nobody": "nobody is active",
     "unknown": "ownership unknown",
+}
+
+_ROLE_ACTORS = {
+    "architect": "Architect",
+    "explorer": "Explorer",
+    "implementer": "Implementer",
+    "reviewer": "Reviewer",
+}
+
+_PROVIDER_DISPLAY = {
+    "opencode-go": "OpenCode Go",
+    "opencode": "OpenCode",
+    "codex": "Codex",
+    "claude": "Claude",
+    "anthropic": "Claude",
+    "antigravity": "Antigravity",
+    "local": "Local",
+    "supervisor": "Supervisor",
+}
+
+_MODEL_TOKEN_DISPLAY = {
+    "gpt": "GPT",
+    "deepseek": "DeepSeek",
+    "claude": "Claude",
+    "opencode": "OpenCode",
+    "sol": "Sol",
+    "opus": "Opus",
+}
+
+_STAGE_LABELS = {
+    "plan": "planning",
+    "explore": "exploration",
+    "implement": "implementation",
+    "verify": "supervisor verification",
+    "review": "fresh independent review",
+    "accept": "Architect acceptance",
+    "diagnose": "strong diagnosis",
+    "integrate": "feature integration",
+}
+
+_FOLLOWING_LABELS = {
+    "plan": "batch implementation",
+    "explore": "planning",
+    "implement": "supervisor verification after this report",
+    "verify": "the verification result",
+    "review": "Architect acceptance",
+    "accept": "the final verdict",
+    "integrate": "final acceptance",
+    "diagnose": "the bounded correction",
 }
 
 
@@ -25664,7 +25782,7 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
         view.update({"state": "launching", "actor": "supervisor",
                      "actor_label": _LAUNCH_ACTOR_LABELS["supervisor"],
                      "worker_started": False, "model_active": False,
-                     "next_action": "orchestrator_stage",
+                     "next_action": "orchestrator_status",
                      "statement": "pending dispatch · model not active yet"})
         return view
     if status == "awaiting_plan_approval":
@@ -25825,8 +25943,10 @@ def stage_snapshot(folder, state):
     batch = (started or {}).get("batch")
     if not isinstance(batch, dict):
         batch = batch_identifier(state)
-    next_preview = next_stage_preview(state)
+    next_preview = next_stage_preview(state, attempt_owner=attempt_owner,
+                                      started=started)
     next_phase = next_preview.get("phase")
+    current_action = next_action_for(state, attempt_owner=attempt_owner)
     outcome = (ended or {}).get("outcome")
     launch = launch_view(state, started=started, ended=ended, job=attempt_job,
                          records=records, attempt_owner=attempt_owner)
@@ -25853,6 +25973,7 @@ def stage_snapshot(folder, state):
         "attempt_id": (started or {}).get("attempt"),
         "attempt_monotonic_started": (started or {}).get("monotonic_started"),
         "active": active,
+        "attempt_owner": attempt_owner,
         "owner": owner,
         "ownership": ("complete" if ended is not None else ownership),
         "stage": stage,
@@ -25860,7 +25981,9 @@ def stage_snapshot(folder, state):
         "role": role,
         "agent_label": (started or {}).get("agent_label") or agent_label(state, role),
         "provider": route.get("provider"), "model": route.get("model"),
+        "worker_provider": route.get("worker_provider"),
         "effort": route.get("effort"), "billing": route.get("billing"),
+        "route_source": route.get("route_source"),
         "batch": batch,
         "task": _safe_stage_task(state, stage, (started or {}).get("progress_task")
                                  or (started or {}).get("task")),
@@ -25887,9 +26010,8 @@ def stage_snapshot(folder, state):
             and elapsed >= PROGRESS_LONG_RUNNING_SECONDS else None),
         "informational_only": True,
         "outcome": _safe_progress_text(outcome, 40),
-        "next_action": _safe_progress_text(
-            (ended or {}).get("next_action")
-            or next_action_for(state, attempt_owner=attempt_owner), 80),
+        "next_action": _safe_progress_text(current_action, 80),
+        "next_preview": next_preview,
         "next": {"phase": next_phase,
                  "agent_label": _safe_progress_text(next_preview.get("agent_label"), 60),
                  "task": _safe_stage_task(state, next_phase,
@@ -25991,6 +26113,230 @@ def stage_progress_message(snapshot):
 
 
 
+def _display_provider(value):
+    text = str(value or "").strip()
+    return _PROVIDER_DISPLAY.get(text.lower(), text or None)
+
+
+def _display_model(model):
+    """Deterministic, readable model name; the exact id stays in ``model``."""
+    tail = str(model or "").split("/")[-1]
+    words = []
+    for part in re.split(r"[-_]", tail):
+        if not part:
+            continue
+        words.append(_MODEL_TOKEN_DISPLAY.get(part.lower(),
+                                              part[:1].upper() + part[1:]))
+    return " ".join(words) or None
+
+
+def _elapsed_phrase(seconds):
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return None
+    if value < 60:
+        return f"{max(1, int(value))}s"
+    if value < 3600:
+        return f"{int(value // 60)}m"
+    hours, minutes = int(value // 3600), int((value % 3600) // 60)
+    return f"{hours}h" + (f" {minutes}m" if minutes else "")
+
+
+def _lifecycle_text(lifecycle, seconds):
+    if lifecycle == "queued":
+        return "Queued"
+    if lifecycle == "complete":
+        return "Complete"
+    if lifecycle in {"running", "verifying", "preparing", "launching"}:
+        phrase = _elapsed_phrase(seconds)
+        return (f"{lifecycle.title()} for {phrase}" if phrase
+                else f"{lifecycle.title()} · elapsed unavailable")
+    if lifecycle == "finished":
+        phrase = _elapsed_phrase(seconds)
+        return f"Finished in {phrase}" if phrase else "Finished · elapsed unavailable"
+    return {
+        "paused": "Paused",
+        "blocked": "Blocked",
+        "uncertain": "Uncertain",
+        "rate_limited": "Rate limited",
+        "awaiting_plan_approval": "Awaiting your answer",
+        "needs_fallback_approval": "Awaiting fallback authorization",
+    }.get(lifecycle, str(lifecycle or "unknown").replace("_", " ").title())
+
+
+def _actor_label(role):
+    return _ROLE_ACTORS.get(role, (role or "").title() or None)
+
+
+def _status_next_phrase(snapshot, lifecycle, next_preview, correction=None):
+    action = snapshot.get("next_action")
+    if action in {None, "none"}:
+        return "none"
+    if action == "orchestrator_status":
+        if lifecycle == "verifying":
+            return "the verification result"
+        return _FOLLOWING_LABELS.get(snapshot.get("stage")) or "this stage's result"
+    if action == "orchestrator_reconcile":
+        return "reconciliation of the uncertain attempt"
+    if action == "orchestrator_resume":
+        return "resume of the paused run"
+    if action == "orchestrator_consult":
+        return "your plan consultation answer"
+    if action == "orchestrator_runs":
+        return "checkout ownership resolution"
+    if str(action).startswith("operator:"):
+        return "operator authorization"
+    if action == "orchestrator_stage":
+        stage = next_preview.get("phase")
+        if stage == "implement" and correction:
+            return "the bounded Implementer correction"
+        return _STAGE_LABELS.get(stage) or "the next stage"
+    return str(action)
+
+
+def status_line(snapshot, state=None):
+    """Bounded, deterministic status header/detail for commentary.
+
+    Built from the attempt snapshot and launch evidence only.  Raw check argv,
+    worker output and private reasoning never enter it.  ``revision`` changes
+    only on a semantic run/attempt/actor/stage/lifecycle/check change, so a
+    quiet poll of an unchanged stage can be suppressed.
+    """
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    state = state if isinstance(state, dict) else {}
+    status = snapshot.get("status") or state.get("status")
+    launch = snapshot.get("launch") or {}
+    check = (state.get("active_check")
+             if isinstance(state.get("active_check"), dict) else {})
+    job = state.get("active_job") if isinstance(state.get("active_job"), dict) else {}
+    role = snapshot.get("role")
+    stage = snapshot.get("stage")
+    active = bool(snapshot.get("active"))
+    next_preview = snapshot.get("next_preview") or {}
+    batch = (snapshot.get("batch") or {}).get("label")
+    correction = _safe_progress_text(state.get("correction"), 160)
+    model = snapshot.get("model")
+    effort = snapshot.get("effort")
+    provider = snapshot.get("worker_provider") or snapshot.get("provider")
+    route_source = snapshot.get("route_source")
+    elapsed = snapshot.get("elapsed_seconds")
+    task = _safe_progress_text(snapshot.get("task"), 200)
+    activity = _safe_progress_text(snapshot.get("activity"), 120)
+    finished = bool(snapshot.get("available")) and not active
+    ordinal = total = None
+    check_elapsed = None
+    if check:
+        progress = _verification_check_ordinal(state)
+        ordinal, total = progress.get("ordinal"), progress.get("total")
+        check_elapsed = _event_age_seconds(check.get("started_at"))
+    lifecycle = "unknown"
+    actor = "Coordinator"
+    if status in FINAL_STATES:
+        lifecycle, actor = "complete", "Complete"
+    elif status == "running" and launch.get("state") == "verification":
+        lifecycle, actor = "verifying", "Supervisor"
+        elapsed, model, effort, provider = check_elapsed, None, None, None
+    elif active:
+        actor = _actor_label(role) or "Worker"
+        if launch.get("state") == "running":
+            lifecycle = "running"
+        elif launch.get("state") == "blocked":
+            lifecycle = "blocked"
+        elif job.get("status") in {"dispatched", "queued"}:
+            lifecycle = "launching"
+        else:
+            lifecycle = "preparing"
+    elif (finished and status == "running"
+          and snapshot.get("ownership") == "complete"):
+        lifecycle, actor = "finished", _actor_label(role) or "Worker"
+    elif finished and status == "running":
+        # A retained attempt without proven ownership is not claimed finished.
+        lifecycle, actor = "unknown", "Coordinator"
+    elif status in PAUSED_STATES:
+        launch_actor = launch.get("actor")
+        actor = ({"user": "User", "operator": "Operator",
+                  "worker": _actor_label(role), "supervisor": "Supervisor",
+                  "nobody": "Complete", "coordinator": "Coordinator"}.get(launch_actor)
+                 or _actor_label(role) or "Coordinator")
+        lifecycle = status
+    else:
+        # Between stages: the next queued stage is the current projection, but
+        # it is never presented as an active actor.
+        lifecycle = "queued"
+        actor = _actor_label(next_preview.get("role")) or "Coordinator"
+        model = next_preview.get("model")
+        effort = next_preview.get("effort")
+        provider = next_preview.get("provider")
+        route_source = next_preview.get("route_source")
+        batch = (next_preview.get("batch") or {}).get("label") or batch
+        task = _safe_progress_text(next_preview.get("task"), 200)
+        activity = None
+        elapsed = None
+    header_parts = [actor]
+    if lifecycle == "verifying":
+        header_parts.append(
+            f"check {ordinal}/{total}" if ordinal and total
+            else "verification check")
+    else:
+        display_model = _display_model(model)
+        if display_model:
+            route_text = (f"{_display_provider(provider)} / {display_model}"
+                          if _display_provider(provider) else display_model)
+            header_parts.append(route_text)
+        else:
+            header_parts.append("model unavailable")
+        header_parts.append(effort.title() if effort else "effort unavailable")
+    header_parts.append(batch or "batch unavailable")
+    header_parts.append(_lifecycle_text(lifecycle, elapsed))
+    header = " · ".join(part for part in header_parts if part)
+    if route_source in {"approved_fallback", "approved_worker_fallback"}:
+        header += " · approved fallback"
+    next_phrase = _status_next_phrase(snapshot, lifecycle, next_preview,
+                                      correction)
+    detail_parts = []
+    if task:
+        detail_parts.append(("Last: " if lifecycle == "finished" else "")
+                            + task.rstrip(".") + ".")
+    if activity and lifecycle in {"running", "launching", "preparing"}:
+        detail_parts.append("Last observed activity: " + activity.rstrip(".") + ".")
+    detail_parts.append("Next: " + next_phrase + ".")
+    detail = " ".join(detail_parts)
+    semantic = {
+        "run_id": snapshot.get("run_id") or state.get("id"),
+        "attempt": snapshot.get("attempt_id"), "status": status,
+        "stage": stage, "phase": snapshot.get("phase"), "role": role,
+        "actor": actor, "lifecycle": lifecycle, "model": model,
+        "effort": effort, "batch": batch, "task": task,
+        "next_action": snapshot.get("next_action"),
+        "check_ordinal": ordinal, "check_total": total,
+    }
+    revision = hashlib.sha256(
+        json.dumps(semantic, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    return {
+        "available": True,
+        "revision": revision,
+        "text": _safe_progress_text(header, 220) + "\n"
+                + _safe_progress_text(detail, 320),
+        "header": _safe_progress_text(header, 220),
+        "detail": _safe_progress_text(detail, 320),
+        "actor": actor, "role": role,
+        "provider": provider, "provider_label": _display_provider(provider),
+        "model": model, "model_display": _display_model(model),
+        "effort": effort, "batch": batch, "lifecycle": lifecycle,
+        "elapsed_seconds": (round(float(elapsed), 1)
+                            if isinstance(elapsed, (int, float)) else None),
+        "task": task, "activity": activity, "next": next_phrase,
+        "next_action": snapshot.get("next_action"),
+        "route_source": route_source, "run_status": status,
+        "attempt_id": snapshot.get("attempt_id"),
+        "check": ({"ordinal": ordinal, "total": total} if check else None),
+    }
+
+
 def stage_payload(folder, state, stage, role, task, expected, elapsed, error=None,
                   *, started=None):
     status = state.get("status")
@@ -26000,9 +26346,11 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
     progress = f"{'✓' if error is None else '⚠'} {label} | {summary} | {elapsed:.1f}s"
     outcome = stage_outcome(status, error)
     batch = started.get("batch") or batch_identifier(state)
-    next_preview = next_stage_preview(state)
-    route = started.get("route") or route_report(state, role, stage=stage)
     live_progress = stage_snapshot(folder, state)
+    attempt_owner = live_progress.get("attempt_owner")
+    next_preview = (live_progress.get("next_preview")
+                    or next_stage_preview(state, attempt_owner=attempt_owner))
+    route = started.get("route") or route_report(state, role, stage=stage)
     return {"ok": error is None, "run_id": state.get("id"), "stage": stage,
             "agent": role, "agent_label": label,
             "agent_label_next": next_preview.get("agent_label"),
@@ -26024,7 +26372,9 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
             "report": compact_report(stage_report(state, stage, folder)),
             "plan_view": plan_view(state, folder) if stage == "plan" else None,
             "error": error, "pause_reason": state.get("pause_reason"),
-            "progress_line": progress, "next_action": next_action_for(state),
+            "progress_line": progress,
+            "next_action": (live_progress.get("next_action")
+                            or next_action_for(state, attempt_owner=attempt_owner)),
             "launch": live_progress.get("launch"),
             "progress": {
                 "milestone": live_progress.get("milestone"),
@@ -26040,8 +26390,9 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
             "next_phase": next_preview.get("phase"),
             "recovery": (state.get("review_recovery")
                          if state.get("verification") is None else None),
-            "recovery_classification": recovery_classification(state),
-            "progression": progression_view(state),
+            "recovery_classification": recovery_classification(
+                state, attempt_owner=attempt_owner),
+            "progression": progression_view(state, attempt_owner=attempt_owner),
             "consultation": consultation_view(state),
             "execution_environment": execution_environment(
                 state.get("project")),
@@ -26401,6 +26752,11 @@ def status_run(run_id):
     conflict = checkout_conflict(state) if state.get("status") not in FINAL_STATES else None
     started_event, ended_event = _last_stage_markers(folder)
     progress = stage_snapshot(folder, state)
+    attempt_owner = progress.get("attempt_owner")
+    next_preview = (progress.get("next_preview")
+                    or next_stage_preview(state, attempt_owner=attempt_owner))
+    continuation = (progress.get("next_action")
+                    or next_action_for(state, attempt_owner=attempt_owner))
     return {
         "ok": True, "run_id": run_id,
         "status": "checkout_conflict" if conflict else state.get("status"),
@@ -26411,6 +26767,7 @@ def status_run(run_id):
         "host": state.get("host"), "route": route_report(state),
         "stage_progress": progress,
         "launch": progress.get("launch"),
+        "status_line": status_line(progress, state),
         "last_stage": ({"stage": started_event.get("stage"),
                         "agent_label": started_event.get("agent_label"),
                         "started_at": started_event.get("started_at"),
@@ -26449,11 +26806,12 @@ def status_run(run_id):
         "amendments": state.get("amendments", [])[-3:],
         "interruptions": state.get("interruptions", [])[-3:],
         "checkout_conflict": conflict,
-        "next_action": next_action_for(state), "next": next_stage_preview(state),
+        "next_action": continuation, "next": next_preview,
         "updated_at": state.get("updated_at"), "run_dir": str(folder),
         "progress_line": _progress_line(state),
-        "recovery_classification": recovery_classification(state),
-        "progression": progression_view(state),
+        "recovery_classification": recovery_classification(
+            state, attempt_owner=attempt_owner),
+        "progression": progression_view(state, attempt_owner=attempt_owner),
         "consultation": consultation_view(state),
         "execution_environment": execution_environment(state.get("project")),
         "check_exceptions": [
@@ -28320,25 +28678,38 @@ def grant_check_exception(run_id, argv, *, reason, authorized_by,
                      "deployment, credential or external-access action.")}
 
 
-def recovery_classification(state):
+def recovery_classification(state, *, attempt_owner=None):
     """Bounded classification of what may happen next, and by whom."""
     status = state.get("status")
     job = state.get("active_job") or {}
+    check = state.get("active_check") or {}
     if status in FINAL_STATES:
         return {"class": "none", "bounded": True, "next_action": "none",
                 "reason": "The run reached a final state"}
-    if state.get("active_check"):
-        return {"class": "monitor", "bounded": True,
-                "next_action": "orchestrator_status",
-                "reason": "A verification check owns the run; observe it"}
-    if job and job.get("status") in {"running", "dispatched"}:
-        return {"class": "monitor", "bounded": True,
-                "next_action": "orchestrator_status",
-                "reason": "A stage is running; keep observing instead of dispatching again"}
-    if status == "uncertain" or (job and job.get("status") == "uncertain"):
+    if (status == "uncertain" or job.get("status") == "uncertain"
+            or check.get("status") == "uncertain"):
         return {"class": "reconcile", "bounded": True,
                 "next_action": "orchestrator_reconcile",
                 "reason": "An uncertain attempt must be proven stopped before retry"}
+    if check:
+        return {"class": "monitor", "bounded": True,
+                "next_action": "orchestrator_status",
+                "reason": "A verification check owns the run; observe it"}
+    if job and job.get("status") in {"running", "dispatched", "queued"}:
+        if (attempt_owner is not None and attempt_owner != "active"
+                and job.get("status") != "running"):
+            # A queued/dispatched job with no live owning attempt is not proof
+            # of progress; match next_action_for and reconcile it.
+            return {"class": "reconcile", "bounded": True,
+                    "next_action": "orchestrator_reconcile",
+                    "reason": "A queued dispatch has no proven live owner; reconcile before retry"}
+        return {"class": "monitor", "bounded": True,
+                "next_action": "orchestrator_status",
+                "reason": "A stage is running; keep observing instead of dispatching again"}
+    if attempt_owner == "active" and status == "running":
+        return {"class": "monitor", "bounded": True,
+                "next_action": "orchestrator_status",
+                "reason": "A foreground stage attempt is live; observe it instead of dispatching again"}
     if status == "awaiting_plan_approval":
         return {"class": "consultation", "bounded": True,
                 "next_action": "orchestrator_consult",
@@ -28365,13 +28736,13 @@ def recovery_classification(state):
             "reason": "No intervention is required; continue automatically"}
 
 
-def progression_view(state):
+def progression_view(state, *, attempt_owner=None):
     """Automatic progression is supervisor policy, not coordinator consent."""
     return {"automatic": True,
             "consultation_required": bool(state.get("plan_approval")),
             "approval_never_required_for": ["complexity", "risk", "writer count"],
-            "recovery": recovery_classification(state),
-            "next_action": next_action_for(state)}
+            "recovery": recovery_classification(state, attempt_owner=attempt_owner),
+            "next_action": next_action_for(state, attempt_owner=attempt_owner)}
 
 
 MCP_TOOLS = [
@@ -28433,12 +28804,23 @@ MCP_TOOLS = [
          "skip_doctor": {"type": "boolean", "default": False}},
          ["project", "goal", "host"])},
     {"name": "orchestrator_stage", "description":
-     "Run exactly ONE workflow stage in the foreground. The host displays its native "
-     "running indicator. Announce the agent, task and expected output before calling. "
-     "Returns a structured result plus the next stage. Do not wrap several stages in one call.",
+     "Run exactly ONE workflow stage attempt in the foreground. The host displays its "
+     "native running indicator. Announce the agent, task and expected output before calling. "
+     "Returns a structured result plus the one current continuation. `outcome` describes "
+     "this attempt and is distinct from the run's overall `status`; a complete attempt "
+     "may leave the run running with a queued next stage. Honor `next_action` and the "
+     "existing stop/authorization gates before the next call, and continue routine "
+     "corrections, verification, review and acceptance in the same turn. Do not wrap "
+     "several stages in one call, and never dispatch a second stage while a live attempt "
+     "is being observed.",
      "inputSchema": _schema({"run_id": {"type": "string"}}, ["run_id"])},
     {"name": "orchestrator_status", "description":
-     "Deterministic compact status and next action. Makes no model calls.",
+     "Deterministic compact status with ONE current next_action/next continuation, a "
+     "bounded status_line (actor, provider/model, effort, batch, lifecycle, elapsed, "
+     "task, activity, next) and active job/check. Makes no model calls. Post the status "
+     "line on the first read after attach/resume and when its revision changes; identical "
+     "polls of a quiet stage are not repeated. `next_action=orchestrator_status` means "
+     "observe the live attempt, not dispatch another stage.",
      "inputSchema": _schema({"run_id": {"type": "string"}}, ["run_id"])},
     {"name": "orchestrator_recap", "description":
      "Deterministic engineering recap from persisted reports, journal, diffs and test "

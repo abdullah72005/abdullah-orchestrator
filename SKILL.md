@@ -7,7 +7,7 @@ description: Run or resume Abdullah's durable, quota-aware software engineering 
 
 One interactive conversation is the coordinator. The visible model (Luna Medium in Codex) talks to the user and invokes a bundled Python MCP supervisor. The supervisor owns execution state, process lifecycle, checkpoints, verification and recovery; a separate strong Architect (Sol High in Codex) makes consequential decisions. The **original** `abdullah-architect` and `abdullah-implementer` remain untouched.
 
-Public product version **1.2.3**. The internal supervisor protocol remains
+Public product version **1.2.4**. The internal supervisor protocol remains
 `3.1.0`, state/config schema `3`, and report contract `2`; a public tag never
 renumbers them. `python3 scripts/orchestrator.py version` prints all identifiers.
 See `docs/versioning.md` for upgrade and compatibility policy.
@@ -26,6 +26,37 @@ conversation.
 - When the call returns, the coordinator sends one short chat line with the outcome, measured stage time from `elapsed_seconds`, and next action.
 - Every transition names the acting worker or says nobody is active, the current task or outcome, measured elapsed time and the concrete next step. A pending or preflight state says the model has not launched. Verification says no model is active and gives the current safe check ordinal, never check argv. A blocked result states whether the worker launched, the durable reason code, and who acts next; a prelaunch refusal reads as zero launches with an actionable next step.
 - The coordinator proceeds to the next stage within the same conversation without asking the user to continue. Valid plans progress automatically unless the user explicitly requested a consultation.
+
+### The controlling turn
+
+`orchestrator_stage` runs exactly one attempt. Its `outcome` describes that
+attempt; the run's overall `status` is a different value. A complete attempt can
+leave the run `running` with a queued next stage, and an Architect
+`changes_required` ends the acceptance attempt successfully while the run moves
+to a bounded correction. After every stage result, honor the supervisor's
+current action and the existing stop and authorization gates before choosing the
+next tool call.
+
+For an Architect `changes_required` verdict with a runnable bounded correction:
+
+1. Report the verdict and its exact reason in commentary.
+2. Call `orchestrator_stage` once for the correction.
+3. Continue in the same turn through supervisor verification, a fresh
+   independent review of the corrected candidate, and Architect acceptance.
+
+Do not ask the user to continue between routine stages. Stop only for an
+explicit pause or cancel, an unresolved human authorization or consultation,
+credentials or external access, or an irreducible technical blocker, and report
+the exact recorded next action. A recoverable action that is still subject to a
+human gate cannot be taken on the chat's own authority.
+
+When attaching to a live attempt, use `orchestrator_status` to follow it at a
+paced interval (for example after the host's native progress update, or roughly
+every 30–60 seconds) and advance only when the supervisor reports that its next
+engineering stage is runnable. While the chat still owns the foreground
+`orchestrator_stage` call, await that call's result instead of starting a second
+stage. `next_action: orchestrator_status` means observe; explicit uncertainty,
+refusal, stale ownership and reconciliation keep their existing handling.
 
 The stage announcement and result belong in the current chat on Codex, Claude
 Code and Antigravity, in CLI and desktop. The stage result supplies measured
@@ -150,13 +181,13 @@ Use the MCP tools below. Every tool except `orchestrator_start` and `orchestrato
    consequential diagnosis, integration and final acceptance always use the
    pinned High route. Do not opt in when the risk is unknown.
 2. **Execute one stage** — `orchestrator_stage` with `run_id`. It runs exactly one of plan, explore, implement, verify, review, accept, diagnose or integrate. Announce the agent, task and expected output first. Never hide several stages in one call. A parallel `implement` stage still shows one role line; its result includes the per-writer assignment statuses and a fast lane can appear complete before a quiet sibling. If the host displayed no inline milestones, replay the bounded `progress.replay` list after the call. Only a `complete` writer report can enter the candidate; a `blocked` report preserves its partial work and stops for correction, and `needs_architect` routes to strong diagnosis. A blocked stage includes `permission_blocked` (authority) or `parallel_blocked` (writer report) with the exact action and resume step; correct that scoped authority/blocker, then resume. A prompt detected while a worker or check is still running stops it ahead of the normal deadline. Do not relaunch a completed sibling. If an operator commit or checkout change invalidates the admitted parallel source, stop for explicit reconciliation; do not reset or start a new writer against the new base. Plan approval reports an approved single-writer fallback (dirty base, proposal above permission, or pending route fallback) instead of demanding parallel-only prerequisites; when that fallback is reported, proceed with the ordinary single-writer path.
-3. **Inspect status** — `orchestrator_status` with `run_id`. Deterministic compact status, bounded `plan_view`, active job/check, canonical verdict and reason, next action and run directory; makes no model call.
+3. **Inspect status** — `orchestrator_status` with `run_id`. Deterministic compact status, bounded `plan_view`, active job/check, canonical verdict and reason, one current `next_action`/`next` continuation, a bounded `status_line`, and the run directory; makes no model call. Follow the same action from `status`, `stage` and `resume` instead of reconstructing policy in chat.
 4. **Interrupt or pause** — `orchestrator_interrupt` with `run_id` and a short `reason`. Persists the interruption, terminates the process session and descendants, verifies termination and preserves changes. A verified stop leaves `paused`; an unverified stop leaves `uncertain`.
 5. **Quick recap** — `orchestrator_recap` with `detail: "quick"` (the default). About 5–12 lines covering phase/agent, completed work, changed files, verification, decisions, outstanding issues and next action.
 6. **Detailed developer explanation** — `orchestrator_recap` with `detail: "developer"`. What was implemented, how it works, why that approach was chosen, important files/symbols, actual test commands and results, and remaining limitations. It also returns every current-plan batch, invariant and acceptance criterion plus every recorded Reviewer finding with evidence, confidence and disposition, and resolvable run-scoped artifact references. Makes no model call.
 7. **Amend requirements** — `orchestrator_amend` with `amendment` (exact text), `kind` and `architect_review`. `kind` defaults to `requirement`, which replans and invalidates affected evidence; use `kind: "correction"` only for a bounded implementation detail. It interrupts active work first when needed and leaves the run paused.
 8. **Resume the same conversation** — `orchestrator_resume` with `run_id`, then continue with `orchestrator_stage`. Resume only marks the paused run runnable; it does not execute a stage. Pending-stage preflight can still block resume and lists the exact actions; a completed paid role's exhausted grant is shown as deferred rather than blocking unrelated work. Finished lanes whose durable results await collection and exact integration checkpoints need no new grant; a pending approved fallback is preflighted against the route it will actually use, so an unused primary does not block it. Do not bypass the gate or start a parallel lane before its authority reservation succeeds.
-9. **Attach from a new conversation** — `orchestrator_runs` to list recent runs, then `orchestrator_status` for the chosen `run_id`, then `orchestrator_resume` when the state is safe.
+9. **Attach from a new conversation** — `orchestrator_runs` to list recent runs, then `orchestrator_status` for the chosen `run_id`, then `orchestrator_resume` when the state is safe. Read `status_line` for the compact current state, follow a live attempt at a paced interval until `next_action` becomes `orchestrator_stage`, and do not dispatch a second stage while the current attempt is live.
 10. **Reconcile an uncertain run** — `orchestrator_reconcile` with `run_id`. It succeeds only when the unified containment gate proves the recorded session, launch record, job/run markers, check token, descendants and escaped processes are all stopped. It also discovers parallel lanes whose execution is uncertain even when the parent has no `active_job`/`active_check`; completed siblings and any pending scoped authorization are preserved. It clears the stale active job/check and disarms unrelated retry sessions; it fails closed when any marked survivor remains. Never retry before reconciliation. If no launch identity was ever persisted, the **user** must inspect the exact situation and run the CLI `reconcile RUN_ID --launch-missing --evidence '<inspection>'`; this writes an audited resolution and does not execute a model.
 11. **Plan approval / consultation** — automatic progression is the default: a valid plan goes to implementation without an approval gate regardless of risk, complexity or writer count. Only an explicit user request for design consultation (`plan_approval: true` at start, or an explicit ask later) creates a gate; the user answers **in the controlling conversation**, and the coordinator records that exact reply with `orchestrator_consult` (`run_id`, `response`, optional `decision: "accept" | "amend"`). A material reply creates a versioned amended plan; accepting the unchanged proposal needs no separate terminal command. `approve-plan` remains a human-only CLI action for legacy/manual use and is never an MCP tool; `approve-fallback` and `authorize-route` are likewise human-only. A model cannot approve its own plan or authorize its own paid route.
 12. **Configure models** — `orchestrator_models` (optional `run_id`) is the discoverable configure-models entry point; CLI: `orchestrator.py models [ID]`. It shows provider, model, effort/variant, billing, metadata availability and effective pins for Architect, Explorer, Implementer and Reviewer, distinguishes the host-managed conversation model from the dispatched Architect, and lists which architect hosts are configured. Changes reuse config validation, the run `routes` override, `switch-role` preview/apply and `authorize-route`; unsupported or paid routes are refused before dispatch.
@@ -240,6 +271,26 @@ and the recap/report reference point to the full durable plan. Raw check argv is
 not part of the chat view.
 
 Do not poll with a model; status and recap are deterministic. Do not select the legacy background mode in an interactive chat.
+
+### Attaching and the compact status line
+
+`orchestrator_status` includes a bounded `status_line` built from the current
+attempt, its captured route and existing launch evidence. It gives the actor,
+provider and exact model, effort, batch and lifecycle with elapsed time, plus a
+brief task, the last observed activity when useful and what comes next. Post its
+`header` in bold followed by its `detail`:
+
+> **Implementer · OpenCode Go / DeepSeek V4.1 Flash · High · Batch 1/1 · Running for 12m**\
+> Correcting consent handling and calculator event accuracy. Last observed activity: shell command. Next: supervisor verification after the correction report.
+
+Post the compact status on the first status read after attach or resume, and
+again only when `status_line.revision` changes: run or attempt, actor, stage,
+lifecycle, or the verification check. Identical polls where only elapsed time
+ticked keep the previous commentary visible. Verification names the Supervisor
+and the current safe check ordinal, never check argv; a worker summary never
+includes raw output or private reasoning. The status endpoint stays deterministic
+and read-only, and the foreground chat needs no auxiliary viewer or background
+runner.
 
 ## Automatic progression and design consultation (opt-in)
 

@@ -60,6 +60,42 @@ carries `execution_environment`, a bounded `progression`/recovery view and
 
 `report` is bounded: lists are truncated; never paste full logs or an entire plan into chat. One call executes exactly one stage. `ok` describes whether the tool completed, not whether the Architect approved the work; inspect `status` and the role verdict.
 
+### Stage outcome vs run status
+`outcome` describes the one attempt this call ran. `status` describes the whole
+run. They are independent: a successful Implementer or Reviewer attempt leaves
+the run `running` with a queued next stage, and an Architect `changes_required`
+verdict ends its acceptance attempt successfully while the run enters a bounded
+correction. `next_action` is the single current continuation for both `stage`,
+`status` and `resume`. `orchestrator_stage` means the next engineering stage is
+runnable; `orchestrator_status` means a live attempt/check is being observed and
+must not be redispatched; `orchestrator_reconcile` keeps every explicit
+uncertainty; `orchestrator_resume`, `orchestrator_consult` and `operator:` actions
+remain human or consultation gates.
+
+### Status line (additive, `orchestrator_status`)
+`status_line` is deterministic, read-only and bounded. It is built from the
+current attempt snapshot, its captured `stage_start.route`, launch evidence and
+the existing safe task view; it never recomputes the active actor from a mutable
+pin and never displays the pending-stage preview as the active actor.
+
+- `header`: short actor/role, provider and exact model, effort, batch and
+  lifecycle with elapsed time. A worker uses the attempt-bound route (including
+  an approved fallback marker); a Supervisor check shows the safe check ordinal
+  (`check 1/2`) and the elapsed time from that check's recorded start, with no
+  model or effort.
+- `detail`: brief task, last observed activity when useful, and what comes next.
+  An Implementer correction uses the bounded `state.correction` task. Raw check
+  argv, worker output and private reasoning never enter either line.
+- `lifecycle`: `queued`, `preparing`, `launching`, `running`, `verifying`,
+  `finished`, the recorded paused/blocked/uncertain state, or `complete`. A
+  finished stage can still have an active run.
+- `revision`: a semantic fingerprint of run/attempt, actor, stage, lifecycle,
+  model/effort, batch, task, next action and check ordinal. Identical quiet polls
+  keep the same revision even while elapsed time ticks; elapsed-only changes are
+  presentation, not a new milestone.
+- Applicable but unavailable values are stated explicitly (`model unavailable`,
+  `effort unavailable`, `elapsed unavailable`).
+
 ## Recap contract (MCP `orchestrator_recap`)
 `{"ok":true,"run_id":"...","detail":"quick|developer","current":true|false,"text":"...","next_action":"...","facts":{...}}`
 
