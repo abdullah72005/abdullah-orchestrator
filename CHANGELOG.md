@@ -11,6 +11,19 @@ bounded-tail legacy fallback, keep older refusals as audit evidence, and align
 recap and launch continuity with the current attempt-aware action. Document
 reattachment after a host-ended turn and the exact permission boundary.
 
+- Diagnose an unbound or stale OpenCode route as a `route_binding` recovery
+  step, not an impossible `authorize-route` grant, and carry the exact binding
+  preview to the bounded status line and structured payload.
+- Include the CLI's typed `--confirm` (and any required attestation input) in
+  advertised route grants, and re-evaluate persisted evidence so a recorded
+  grant advances to one guarded Resume instead of repeating the grant.
+- Give a route-pin refusal a stable `route_pin_mismatch` identity bound to its
+  attempt, role, rejected/observed pins and artifact; a later migration or
+  refresh makes it historical across status, stage and recap.
+- Permit read-only `switch-role` preview with the sensitive flag off and a
+  command-scoped `--refresh-binding` opt-in for same provider/model/effort/
+  billing rebinds under the existing interactive confirmation and backup.
+
 ## [1.2.4] — 2026-11-29
 
 **Published as the `v1.2.4` tag and GitHub Release, and on `main`.** The repair

@@ -58,11 +58,13 @@ class PermissionRecoveryTests(unittest.TestCase):
 
     def test_preflight_groups_route_check_and_skill_decisions(self):
         check = [["bash", "-c", "echo disguised"]]
+        route = {"provider": "opencode", "model": "gpt-5.2-codex",
+                 "billing": "api"}
+        route["routing_fingerprint"] = orc.routing_fingerprint(
+            route, self.cfg, project=self.project, role="implementer")
         self.state.update({
             "id": "test-run00",
-            "model_routes": {"implementer": {
-                "provider": "opencode", "model": "gpt-5.2-codex",
-                "billing": "api", "routing_fingerprint": "a" * 64}},
+            "model_routes": {"implementer": route},
             "skill_assignments": {"roles": {"implementer": [{
                 "name": "demo", "required_tools": ["definitely-not-installed-zz"]}]},
                 "writers": {}},
@@ -322,12 +324,13 @@ class PermissionPreflightTests(unittest.TestCase):
         self.assertEqual(self.state["status"], "running")
 
     def test_preapproved_implement_path_scopes_pending_grant(self):
+        route = {"provider": "opencode", "model": "opencode-go/x",
+                 "effort": "low", "billing": "api"}
+        route["routing_fingerprint"] = orc.routing_fingerprint(
+            route, self.cfg, project=self.project, role="implementer")
         self.state.update({
             "phase": "implement", "plan_approval": False,
-            "model_routes": {"implementer": {
-                "provider": "opencode", "model": "opencode-go/x",
-                "effort": "low", "billing": "api",
-                "routing_fingerprint": "f" * 64}}})
+            "model_routes": {"implementer": route}})
         preflight = orc.permission_preflight(
             self.state, self.cfg, self.project, scope="pending")
         self.assertFalse(preflight["ok"])

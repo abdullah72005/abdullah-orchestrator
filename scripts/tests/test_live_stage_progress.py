@@ -5,6 +5,7 @@ separately (see docs/validation.md).
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 from contextlib import contextmanager
@@ -1686,39 +1687,79 @@ class LaunchEvidenceTests(ProgressFixture):
                 "model": "opencode-go/deepseek-v4.1-flash",
                 "billing": "api", "effort": "high"}
 
-    def _assert_permission_block_is_current(self):
+    def _bound_reviewer_route(self, *, billing="api", effort="high"):
+        route = {"provider": "opencode", "worker_provider": "opencode-go",
+                 "model": "opencode-go/deepseek-v4.1-flash",
+                 "effort": effort, "billing": billing}
+        route["routing_fingerprint"] = orc.routing_fingerprint(
+            route, self.cfg, project=self.project, role="reviewer")
+        return route
+
+    def _route_action_surfaces(self, action):
         status = orc.status_run(self.run_id)
-        action = status["next_action"]
-        self.assertTrue(action.startswith("operator:"), status)
-        self.assertIn("authorize-route", action)
+        self.assertEqual(status["next_action"], action)
         for value in (status["next"]["action"],
                       status["stage_progress"]["next_action"],
                       status["progression"]["next_action"]):
             self.assertEqual(value, action)
-        self.assertEqual(status["recovery_classification"]["next_action"],
-                         "operator:authorize-route")
-        launch = status["stage_progress"]["launch"]
-        self.assertEqual(launch["state"], "blocked")
-        self.assertEqual(launch["blocked_by"]["code"], "route_grant")
-        self.assertIn("authorize-route", launch["blocked_by"]["action"])
-        self.assertIn("Resume not started", launch["blocked_by"]["reason"])
         line = status["status_line"]
         self.assertEqual(line["lifecycle"], "blocked")
-        self.assertIn("authorize-route", line["detail"])
         self.assertNotIn("140000", line["text"])
         self.assertNotIn("transport_too_large", line["text"])
         for detail in ("quick", "developer"):
             recap = orc.recap_run(self.run_id, detail=detail)
             self.assertEqual(recap["next_action"], action)
-            self.assertIn("authorize-route", recap["text"])
             self.assertNotIn("140000", recap["text"])
         folder, state = orc.load(self.run_id)
         payload = orc.stage_payload(folder, state, "review", "reviewer",
                                     "Review the candidate", "A verdict", 1.0)
         self.assertEqual(payload["next_action"], action)
-        self.assertEqual(payload["launch"]["blocked_by"]["code"], "route_grant")
         self.assertNotIn("140000", json.dumps(payload["launch"]))
-        # The refused Reviewer dispatch never ran.
+        return status
+
+    def _assert_route_binding_block_is_current(self):
+        status = self._route_action_surfaces(orc.status_run(self.run_id)["next_action"])
+        action = status["next_action"]
+        self.assertTrue(action.startswith("operator:"), status)
+        self.assertIn("switch-role", action)
+        self.assertIn("--role reviewer", action)
+        self.assertNotIn("authorize-route", action)
+        self.assertEqual(status["recovery_classification"]["next_action"],
+                         "operator:route-binding")
+        launch = status["stage_progress"]["launch"]
+        self.assertEqual(launch["state"], "blocked")
+        self.assertEqual(launch["blocked_by"]["code"], "route_binding")
+        self.assertIn("switch-role", launch["blocked_by"]["action"])
+        self.assertIn("Resume not started", status["pause_reason"])
+        self.assertIn("switch-role", status["status_line"]["detail"])
+        self.assertEqual(status["stage_progress"]["next_action"], action)
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertIn("switch-role", recap["text"])
+            self.assertNotIn("authorize-route", recap["text"])
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
+
+    def _assert_permission_grant_is_current(self):
+        status = self._route_action_surfaces(orc.status_run(self.run_id)["next_action"])
+        action = status["next_action"]
+        expected = f"authorize-route:{self.run_id}"
+        self.assertTrue(action.startswith("operator:"), status)
+        self.assertIn("authorize-route", action)
+        self.assertIn(f"--confirm {expected}", action)
+        self.assertIn("--role reviewer", action)
+        self.assertEqual(status["recovery_classification"]["next_action"],
+                         "operator:authorize-route")
+        launch = status["stage_progress"]["launch"]
+        self.assertEqual(launch["state"], "blocked")
+        self.assertEqual(launch["blocked_by"]["code"], "route_grant")
+        self.assertIn(f"--confirm {expected}", launch["blocked_by"]["action"])
+        self.assertIn("Resume not started", status["pause_reason"])
+        self.assertIn("authorize-route", status["status_line"]["detail"])
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertIn(f"--confirm {expected}", recap["text"])
         self.assertFalse(any(
             row.get("activity") == "worker_launched"
             for row in _records(self.folder)))
@@ -1751,20 +1792,30 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertEqual(orc.load(self.run_id)[1]["preflight_rejection"]
                          ["reason_code"], "transport_too_large")
 
-    def test_attempt_bound_refusal_yields_to_a_denied_resume_blocker(self):
+    def test_attempt_bound_refusal_yields_to_an_unbound_route_recovery(self):
         self._historical_reviewer_refusal(legacy=False)
         self._rewrite(model_routes={"reviewer": self._reviewer_grant_route()})
         resumed = orc.resume_run(self.run_id)
         self.assertEqual(resumed["status"], "blocked")
         self.assertIn("Resume not started",
                       orc.load(self.run_id)[1]["pause_reason"])
-        self._assert_permission_block_is_current()
-        # Resolving the exact gate lets the same run proceed.
-        self._rewrite(model_routes={})
-        resumed = orc.resume_run(self.run_id)
-        self.assertEqual(resumed["status"], "running")
-        self.assertEqual(orc.status_run(self.run_id)["next_action"],
-                         "orchestrator_stage")
+        self._assert_route_binding_block_is_current()
+        # The bounded journal can lose the refused stage markers entirely; the
+        # persisted Resume preflight must still project its exact recovery.
+        for index in range(210):
+            _append(self.folder, {"event": "fixture_history", "index": index})
+        snapshot = orc.stage_snapshot(self.folder, orc.load(self.run_id)[1])
+        self.assertIsNone(snapshot["attempt_id"])
+        bounded = orc.status_run(self.run_id)
+        self.assertEqual(bounded["next_action"],
+                         orc.status_run(self.run_id)["next_action"])
+        self.assertIn("switch-role", bounded["next_action"])
+        self.assertIn("switch-role",
+                      bounded["stage_progress"]["launch"]["blocked_by"]["action"])
+        self.assertIn("switch-role", bounded["status_line"]["detail"])
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
 
     def test_attempt_bound_refusal_does_not_block_a_successful_resume(self):
         artifact = self._historical_reviewer_refusal(legacy=False)
@@ -1772,18 +1823,377 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertEqual(resumed["status"], "running")
         self._assert_runnable_review_after_resume(artifact)
 
-    def test_legacy_refusal_yields_to_a_denied_resume_blocker(self):
+    def test_legacy_refusal_yields_to_an_unbound_route_recovery(self):
         self._historical_reviewer_refusal(legacy=True)
         self._rewrite(model_routes={"reviewer": self._reviewer_grant_route()})
         resumed = orc.resume_run(self.run_id)
         self.assertEqual(resumed["status"], "blocked")
-        self._assert_permission_block_is_current()
+        self._assert_route_binding_block_is_current()
 
     def test_legacy_refusal_does_not_block_a_successful_resume(self):
         artifact = self._historical_reviewer_refusal(legacy=True)
         resumed = orc.resume_run(self.run_id)
         self.assertEqual(resumed["status"], "running")
         self._assert_runnable_review_after_resume(artifact)
+
+    def _resume_with_bound_route(self, route):
+        self._historical_reviewer_refusal(legacy=False)
+        self._rewrite(model_routes={"reviewer": route})
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        return resumed
+
+    def _record_route_grant(self, *, fallback=False):
+        confirmation = f"authorize-route:{self.run_id}"
+        with patch.object(orc.sys.stdin, "isatty", return_value=True):
+            return orc.authorize_route_run(
+                self.run_id, "reviewer", confirmation=confirmation,
+                fallback=fallback)
+
+    def test_bound_route_grant_requires_exact_confirmation_and_advances(self):
+        self._resume_with_bound_route(self._bound_reviewer_route())
+        self._assert_permission_grant_is_current()
+        # A stale, unrelated grant does not satisfy this exact route.
+        self._rewrite(route_authorizations=[{
+            "id": "stale-grant", "role": "reviewer",
+            "route_sha256": "0" * 64, "max_dispatches": 1, "used": 0,
+            "role_generation": 0}])
+        self._assert_permission_grant_is_current()
+        grant = self._record_route_grant()
+        self.assertEqual(grant["grant"]["used"], 0)
+        folder, state = orc.load(self.run_id)
+        self.assertEqual(len(state["route_authorizations"]), 2)
+        self.assertEqual(
+            [entry["id"] for entry in state["route_authorizations"]][-1],
+            grant["grant"]["id"])
+        ledger = orc.load_grant_ledger(folder)
+        self.assertEqual(
+            orc._grant_usage(ledger["grants"][grant["grant"]["id"]]), 0)
+        # The satisfied grant must not be advertised again.
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["next_action"], "orchestrator_resume")
+        self.assertNotIn("--confirm", status["next_action"])
+        self.assertNotIn("authorize-route", status["status_line"]["detail"])
+        self.assertEqual(
+            orc.recap_run(self.run_id, detail="quick")["next_action"],
+            "orchestrator_resume")
+        self.assertEqual(
+            orc.stage_run(self.run_id)["next_action"], "orchestrator_resume")
+        self.assertEqual(
+            orc.recap_run(self.run_id, detail="developer")["next_action"],
+            "orchestrator_resume")
+        # One guarded Resume then revalidates the pending Review stage.
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+        self.assertEqual(orc.status_run(self.run_id)["next_action"],
+                         "orchestrator_stage")
+
+    def test_non_route_preflight_prerequisite_is_not_paid_authorization(self):
+        self._rewrite(
+            status="blocked", phase="review",
+            pause_reason=("Resume not started: known authority/configuration is "
+                          "still missing: route_executable (reviewer): the pinned "
+                          "provider CLI cannot start"),
+            permission_preflight={
+                "version": 1, "ok": False,
+                "missing": [{
+                    "kind": "route_executable", "role": "reviewer",
+                    "action": "install/offer the claude CLI",
+                    "reason": "the pinned route cannot start without the CLI"}]})
+        status = orc.status_run(self.run_id)
+        self.assertTrue(status["next_action"].startswith("prerequisite:"), status)
+        self.assertNotIn("operator:", status["next_action"])
+        self.assertIn("install/offer", status["next_action"])
+        launch = status["stage_progress"]["launch"]
+        self.assertEqual(launch["blocked_by"]["code"], "route_executable")
+        self.assertTrue(launch["blocked_by"]["action"].startswith(
+            "prerequisite:"))
+        self.assertEqual(status["recovery_classification"]["class"],
+                         "prerequisite")
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertTrue(recap["next_action"].startswith("prerequisite:"))
+            self.assertNotIn("operator:", recap["next_action"])
+
+    def test_route_pin_mismatch_has_a_distinct_bound_recovery(self):
+        observed_route = self._bound_reviewer_route()
+        observed = observed_route["routing_fingerprint"]
+        rejected = "a" * 64
+        mismatched = dict(observed_route, routing_fingerprint=rejected)
+        state = self._rewrite(
+            status="blocked", phase="review",
+            pause_reason=("Dispatch blocked by billing/route preflight: pinned "
+                          "OpenCode provider routing material changed"),
+            model_routes={"reviewer": mismatched},
+            preflight_rejection=None, permission_preflight=None,
+            active_job=None, active_check=None)
+        with patch.object(orc._STAGE_CONTEXT, "attempt", "route-attempt",
+                          create=True), \
+                self.assertRaisesRegex(RuntimeError, "preflight"):
+            orc.call_model(self.folder, state, self.cfg, "reviewer", "reviewer",
+                           "Review the route refusal", self.project,
+                           host="codex", route=mismatched)
+        folder, state = orc.load(self.run_id)
+        rejection = state["preflight_rejection"]
+        self.assertEqual(rejection["reason_code"], "route_pin_mismatch")
+        self.assertEqual(rejection["role"], "reviewer")
+        self.assertEqual(rejection["attempt"], "route-attempt")
+        self.assertEqual(rejection["rejected_routing_fingerprint"], rejected)
+        self.assertEqual(rejection["observed_routing_fingerprint"], observed)
+        artifact = Path(rejection["path"])
+        self.assertEqual(artifact.name, f"preflight-{rejection['job_id']}.json")
+        self.assertTrue(artifact.is_file())
+        self.assertEqual(json.loads(artifact.read_text())["role"], "reviewer")
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
+        status = orc.status_run(self.run_id)
+        action = status["next_action"]
+        self.assertTrue(action.startswith("operator:"), status)
+        self.assertIn("switch-role", action)
+        self.assertNotIn("authorize-route", action)
+        launch = status["stage_progress"]["launch"]
+        self.assertEqual(launch["blocked_by"]["code"], "route_pin_mismatch")
+        self.assertEqual(launch["blocked_by"]["action"], action)
+        self.assertEqual(launch["blocked_by"]["rejected_routing_fingerprint"],
+                         rejected)
+        self.assertEqual(launch["blocked_by"]["observed_routing_fingerprint"],
+                         observed)
+        self.assertEqual(status["recovery_classification"]["next_action"],
+                         "operator:route-binding")
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertEqual(recap["next_action"], action)
+        # Replacing the refused pin with the observed material makes the old
+        # refusal historical; the current action is one guarded Resume.
+        self._rewrite(model_routes={"reviewer": observed_route})
+        repaired = orc.status_run(self.run_id)
+        self.assertEqual(repaired["next_action"], "orchestrator_resume")
+        self.assertIn("historical", repaired["status_line"]["detail"])
+        self.assertIn("historical", orc.recap_run(
+            self.run_id, detail="quick")["text"])
+        self.assertEqual(repaired["route_refusal"]["state"], "repaired")
+        self.assertEqual(repaired["stage_progress"]["launch"]["blocked_by"]
+                         ["code"], "route_binding_repaired")
+        self.assertEqual(
+            json.loads(artifact.read_text())["reason_code"],
+            "route_pin_mismatch")
+
+    def test_migrated_legacy_route_refusal_is_historical(self):
+        observed_route = self._bound_reviewer_route(billing="go")
+        observed = observed_route["routing_fingerprint"]
+        rejected = "b" * 64
+        routes = {role: orc.model_route(self.cfg, "codex", role,
+                                        project=self.project)
+                  for role in ("architect", "explorer", "implementer",
+                               "reviewer")}
+        routes["reviewer"] = dict(observed_route, routing_fingerprint=rejected)
+        state = self._rewrite(
+            status="blocked", phase="review",
+            pause_reason=("Dispatch blocked by billing/route preflight: pinned "
+                          "OpenCode provider routing material changed"),
+            model_routes=routes,
+            preflight_rejection=None, permission_preflight=None,
+            active_job=None, active_check=None)
+        with patch.object(orc._STAGE_CONTEXT, "attempt", "legacy-route-attempt",
+                          create=True), \
+                self.assertRaisesRegex(RuntimeError, "preflight"):
+            orc.call_model(self.folder, state, self.cfg, "reviewer", "reviewer",
+                           "Review the legacy refusal", self.project,
+                           host="codex", route=state["model_routes"]["reviewer"])
+        folder, state = orc.load(self.run_id)
+        self.assertEqual(state["preflight_rejection"]["reason_code"],
+                         "route_pin_mismatch")
+        state["schema_version"] = orc.STATE_SCHEMA_VERSION - 1
+        orc.save(folder, state)
+        migrated = orc.migrate_run(
+            self.run_id, backup_dir=str(self.root / "migration-backup"))
+        self.assertTrue(migrated["migrated"])
+        folder, state = orc.load(self.run_id)
+        self.assertEqual(state["preflight_rejection"]["reason_code"],
+                         "route_pin_mismatch")
+        self.assertEqual(state["model_routes"]["reviewer"]["routing_fingerprint"],
+                         observed)
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["next_action"], "orchestrator_resume")
+        self.assertEqual(status["route_refusal"]["state"], "repaired")
+        self.assertEqual(status["stage_progress"]["launch"]["blocked_by"]
+                         ["code"], "route_binding_repaired")
+        self.assertIn("historical", status["status_line"]["detail"])
+        self.assertIn("historical", orc.recap_run(
+            self.run_id, detail="quick")["text"])
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+        self.assertEqual(orc.status_run(self.run_id)["next_action"],
+                         "orchestrator_stage")
+
+    def test_bound_fallback_route_grant_action_names_the_fallback_slot(self):
+        fallback = self._bound_reviewer_route()
+        primary = self._bound_reviewer_route(effort="low")
+        primary["fallback_route"] = fallback
+        self._historical_reviewer_refusal(legacy=False)
+        self._rewrite(
+            model_routes={"reviewer": primary},
+            worker_fallback_authorization={
+                "role": "reviewer",
+                "route_sha256": orc.route_authorization_sha(fallback),
+                "role_generation": orc._role_generation(
+                    orc.load(self.run_id)[1], "reviewer"),
+                "limit": "one dispatch"})
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        status = orc.status_run(self.run_id)
+        action = status["next_action"]
+        self.assertIn("authorize-route", action)
+        self.assertIn("--fallback", action)
+        self.assertIn(f"--confirm authorize-route:{self.run_id}", action)
+        grant = self._record_route_grant(fallback=True)
+        self.assertEqual(grant["selected_route"], "fallback")
+        self.assertEqual(
+            orc.status_run(self.run_id)["next_action"], "orchestrator_resume")
+
+    def _refresh_catalogue(self):
+        return {"state": "confirmed", "source": "test", "models": {
+            "opencode-go/deepseek-v4.1-flash": {
+                "id": "opencode-go/deepseek-v4.1-flash",
+                "provider": "opencode-go",
+                "variants": ["low", "high", "max"]}}}
+
+    def test_same_selection_refresh_previews_and_applies_with_operator_gate(self):
+        self._historical_reviewer_refusal(legacy=False)
+        unbound = self._reviewer_grant_route()
+        self._rewrite(model_routes={"reviewer": unbound})
+        spec = orc._route_preview_spec("reviewer", unbound)
+        before = (self.folder / "state.json").read_bytes()
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()):
+            preview = orc.preview_role_switch(self.run_id, "reviewer", spec)
+        self.assertEqual((self.folder / "state.json").read_bytes(), before)
+        self.assertFalse(preview["applied"])
+        self.assertTrue(preview["same_selection"])
+        self.assertIsNone(preview["previous_routing_fingerprint"])
+        self.assertRegex(preview["proposed_routing_fingerprint"],
+                         r"^[0-9a-f]{64}$")
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                patch.object(orc.sys.stdin, "isatty", return_value=True):
+            result = orc.switch_role_run(
+                self.run_id, "reviewer", spec,
+                preview["expected_confirmation"], refresh_binding=True)
+        self.assertTrue(result["applied"])
+        folder, state = orc.load(self.run_id)
+        route = state["model_routes"]["reviewer"]
+        self.assertRegex(route["routing_fingerprint"], r"^[0-9a-f]{64}$")
+        self.assertEqual(state["role_generations"]["reviewer"], 1)
+        self.assertTrue(Path(result["backup"], "state.json").is_file())
+        self.assertTrue(any(event.get("event") == "role_switched"
+                            for event in _records(self.folder)))
+        # The refreshed route now needs its exact grant; Resume is not offered
+        # until that grant is recorded.
+        status = orc.status_run(self.run_id)
+        self.assertIn("authorize-route", status["next_action"])
+        self.assertIn(f"--confirm authorize-route:{self.run_id}",
+                      status["next_action"])
+        # A material change is never covered by the command-scoped opt-in.
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                patch.object(orc.sys.stdin, "isatty", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "same provider"):
+                orc.switch_role_run(
+                    self.run_id, "reviewer", dict(spec, effort="low"),
+                    confirmation="switch-role:unused", refresh_binding=True)
+
+    def test_refresh_binding_fails_closed_when_the_saved_route_changed(self):
+        self._historical_reviewer_refusal(legacy=False)
+        unbound = self._reviewer_grant_route()
+        self._rewrite(model_routes={"reviewer": unbound})
+        spec = orc._route_preview_spec("reviewer", unbound)
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()):
+            preview = orc.preview_role_switch(self.run_id, "reviewer", spec)
+        # The saved selection changes between preview and apply.
+        changed = self._bound_reviewer_route(effort="low")
+        self._rewrite(model_routes={"reviewer": changed})
+        before = (self.folder / "state.json").read_bytes()
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                patch.object(orc.sys.stdin, "isatty", return_value=True):
+            with self.assertRaisesRegex(
+                    RuntimeError, "same provider|route selection changed|Stale switch"):
+                orc.switch_role_run(
+                    self.run_id, "reviewer", spec,
+                    preview["expected_confirmation"], refresh_binding=True)
+        self.assertEqual((self.folder / "state.json").read_bytes(), before)
+        self.assertEqual(
+            orc.load(self.run_id)[1]["model_routes"]["reviewer"]["effort"],
+            "low")
+
+    def test_cli_preview_and_refresh_do_not_require_shared_sensitive_flag(self):
+        self._historical_reviewer_refusal(legacy=False)
+        unbound = self._reviewer_grant_route()
+        self._rewrite(model_routes={"reviewer": unbound})
+        spec = json.dumps(orc._route_preview_spec("reviewer", unbound))
+        cfg = orc.read_json(orc.CONFIG_PATH)
+        cfg["authorization"]["sensitive_cli_enabled"] = False
+        orc.atomic_json(orc.CONFIG_PATH, cfg)
+        # The flag is an operator capability toggle, not execution policy:
+        # turning it off after the run was saved must not mark it config_changed.
+        out = io.StringIO()
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                contextlib.redirect_stdout(out):
+            code = orc.main(["switch-role", self.run_id, "--role", "reviewer",
+                             "--route", spec])
+        self.assertEqual(code, 0)
+        preview = json.loads(out.getvalue())
+        self.assertTrue(preview["same_selection"])
+        # A same-selection apply without the command-scoped opt-in still needs
+        # the shared sensitive setting.
+        err = io.StringIO()
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                patch.object(orc.sys.stdin, "isatty", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = orc.main(["switch-role", self.run_id, "--role", "reviewer",
+                             "--route", spec, "--apply",
+                             "--confirm", preview["expected_confirmation"]])
+        self.assertEqual(code, 2)
+        self.assertIn("sensitive_cli_enabled", err.getvalue())
+        # The explicit command-scoped opt-in applies the same-selection refresh.
+        out = io.StringIO()
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                patch.object(orc.sys.stdin, "isatty", return_value=True), \
+                contextlib.redirect_stdout(out):
+            code = orc.main(["switch-role", self.run_id, "--role", "reviewer",
+                             "--route", spec, "--apply", "--refresh-binding",
+                             "--confirm", preview["expected_confirmation"]])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out.getvalue())["applied"])
+        # Missing confirmation and a worker context still fail closed.
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                patch.object(orc.sys.stdin, "isatty", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "Confirmation mismatch"):
+                orc.switch_role_run(self.run_id, "reviewer", json.loads(spec),
+                                    confirmation="wrong",
+                                    refresh_binding=True)
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                patch.object(orc.sys.stdin, "isatty", return_value=True), \
+                patch.dict(os.environ, {"ABDULLAH_RUN_ID": self.run_id}):
+            with self.assertRaisesRegex(RuntimeError, "model-owned worker"):
+                orc.switch_role_run(self.run_id, "reviewer", json.loads(spec),
+                                    confirmation="switch-role:unused",
+                                    refresh_binding=True)
+        # An active or uncertain attempt keeps its existing guard.
+        self._rewrite(active_job={"id": "busy", "status": "running"})
+        with patch.object(orc.sys.stdin, "isatty", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "active job"):
+                orc.switch_role_run(self.run_id, "reviewer",
+                                    orc._route_preview_spec("reviewer", unbound),
+                                    refresh_binding=True)
 
     def test_expired_check_owner_is_reconciled_not_observed(self):
         commands = [["python3", "-m", "unittest"]]

@@ -116,7 +116,12 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
        for role in ("explorer", "implementer", "reviewer")
        for key in ("provider", "model", "variant", "billing", "fallback")]
     + [("fallback", host, key) for host in CONTROLLING_HOSTS
-       for key in ("model", "effort")])
+       for key in ("model", "effort")]
+    # The sensitive CLI gate is an operator capability toggle, not execution or
+    # verification policy. Toggling it must not make a saved run incompatible
+    # (incident: enabling it for a read-only switch preview marked the run
+    # config_changed before the switch could even be reviewed).
+    + [("authorization", "sensitive_cli_enabled")])
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
@@ -3798,9 +3803,67 @@ def model_route(cfg, host, role, project=None, *, dialect=None, version=None):
 
 
 OPENCODE_ROUTE_UNBOUND_GUIDANCE = (
-    "OpenCode route has no resolved material binding; create a new run, or "
-    "explicitly migrate an existing schema-3 run (`migrate-run`) and review the "
-    "resolved route before authorizing it")
+    "OpenCode route has no resolved material binding; use the scoped same-selection "
+    "`switch-role` preview/refresh to bind the exact saved route before authorizing it")
+
+
+def _valid_routing_pin(route):
+    pin = (route or {}).get("routing_fingerprint")
+    return isinstance(pin, str) and bool(re.fullmatch(r"[0-9a-f]{64}", pin))
+
+
+def _route_selection(route):
+    """Provider/model/effort/billing identity used for same-selection refresh."""
+    route = route or {}
+    model = route.get("model")
+    worker = route.get("worker_provider")
+    if not worker and isinstance(model, str) and "/" in model:
+        worker = model.split("/", 1)[0]
+    return {"provider": route.get("provider") or worker,
+            "worker_provider": worker,
+            "model": model, "effort": route.get("effort"),
+            "billing": route.get("billing")}
+
+
+def _same_route_selection(first, second):
+    return _route_selection(first) == _route_selection(second)
+
+
+def _route_preview_spec(role, route):
+    """A switch-role override that replays exactly the saved selection."""
+    route = route or {}
+    model = route.get("model")
+    provider = (route.get("worker_provider") if role != "architect"
+                else route.get("provider"))
+    if not provider and isinstance(model, str) and "/" in model:
+        provider = model.split("/", 1)[0]
+    spec = {"provider": provider, "model": model,
+            "effort": route.get("effort"), "billing": route.get("billing")}
+    return {key: value for key, value in spec.items()
+            if value not in (None, "")}
+
+
+def _route_binding_preview_action(state, role, route):
+    """Exact read-only preview command for a saved OpenCode selection."""
+    spec = json.dumps(_route_preview_spec(role, route), sort_keys=True)
+    return (f"orchestrator.py switch-role {state.get('id', '<run>')} "
+            f"--role {role} --route '{spec}'")
+
+
+def _route_grant_action(state, role, route, *, fallback=False):
+    """Exact authorize-route command, including the CLI's typed confirmation."""
+    run_id = state.get("id", "<run>")
+    action = f"orchestrator.py authorize-route {run_id} --role {role}"
+    if fallback:
+        action += " --fallback"
+    if (route or {}).get("billing") in {"subscription", "free", "local"}:
+        action += " --attest '<reviewed endpoint/auth mode>'"
+    action += f" --confirm authorize-route:{run_id}"
+    return action
+
+
+ROUTE_REFUSAL_CODES = frozenset({"route_pin_mismatch", "route_unbound",
+                                 "unbound_route"})
 
 
 def route_material_binding_error(route, cfg, project, role, *, deadline=None):
@@ -4479,20 +4542,27 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
     requires_grant = billing in {"api", "subscription", "free", "local"}
     if not pinned and requires_grant:
         result["classification"] = "unbound_route"
+        result["reason_code"] = "route_unbound"
         result["reasons"].append(
-            "OpenCode route has no resolved material binding; missing or stale "
-            "pins cannot authorize dispatch. Create a new run, or run "
-            "`migrate-run` for an existing schema-3 run, then review and authorize "
-            "the exact resolved route")
+            "OpenCode route has no resolved material binding for role "
+            f"{role!r}; missing or stale pins cannot authorize dispatch. Use the "
+            "role-scoped same-selection `switch-role` preview/refresh to bind the "
+            "exact saved route, then authorize that exact route")
         return result
     if pinned:
         current = routing_fingerprint(route, cfg, project=project,
                                       observation=observation, role=role)
         result["current_routing_fingerprint"] = current
         if current != pinned:
+            result["classification"] = "route_pin_mismatch"
+            result["reason_code"] = "route_pin_mismatch"
+            result["rejected_routing_fingerprint"] = pinned
+            result["observed_routing_fingerprint"] = current
             result["reasons"].append(
-                "pinned OpenCode provider routing material changed; review/migrate the run "
-                "instead of silently rerouting")
+                "pinned OpenCode provider routing material changed for role "
+                f"{role!r} (rejected {pinned[:12]}…, observed {current[:12]}…); "
+                "preview and refresh this exact saved selection instead of "
+                "silently rerouting or migrating an otherwise compatible run")
             return result
     elif observation.get("routing_material_sha256"):
         # Legacy Go routes may omit a pin, but the observed material is still
@@ -10819,10 +10889,19 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         archive.mkdir(parents=True, exist_ok=True)
         rejection_path = archive / f"preflight-{job_id}.json"
         containment = preflight.get("inspection_containment")
+        reason_code = (preflight.get("reason_code")
+                       or ("inspection_containment_unproven" if containment
+                           else "preflight_rejected"))
         rejection = {**preflight, "kind": kind, "job_id": job_id,
+                     "role": role, "attempt": _current_attempt(),
                      "phase": (state or {}).get("phase"),
                      "decision": ("inspection_containment_unproven"
                                   if containment else "preflight_rejected"),
+                     "reason_code": reason_code,
+                     "rejected_routing_fingerprint":
+                         preflight.get("rejected_routing_fingerprint"),
+                     "observed_routing_fingerprint":
+                         preflight.get("observed_routing_fingerprint"),
                      "active_job_created": False,
                      "model_calls_counted": False}
         atomic_json(rejection_path, rejection)
@@ -10863,8 +10942,14 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             save(run_dir, state)
             journal_event(run_dir, state, "preflight_rejected", job_id=job_id,
                           role=role, kind=kind, path=str(rejection_path),
+                          attempt=_current_attempt(),
+                          reason_code=reason_code,
                           reasons=preflight["reasons"],
                           classification=preflight["classification"],
+                          rejected_routing_fingerprint=
+                              preflight.get("rejected_routing_fingerprint"),
+                          observed_routing_fingerprint=
+                              preflight.get("observed_routing_fingerprint"),
                           route_sha256=preflight["route_sha256"])
         raise RuntimeError(
             "Dispatch blocked by billing/route preflight: "
@@ -20057,6 +20142,33 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             missing.append(item)
         else:
             advisories.append({**item, "deferred": True, "blocking": False})
+
+    def route_binding_problem(role, route):
+        if not isinstance(route, dict) or route.get("provider") != "opencode":
+            return None
+        try:
+            return route_material_binding_error(route, cfg, project, role)
+        except (RuntimeError, ValueError, OSError,
+                subprocess.SubprocessError) as exc:
+            return str(exc)
+
+    def add_route_binding(role, route, blocking, *, fallback=False):
+        problem = route_binding_problem(role, route)
+        if not problem:
+            return False
+        item = {
+            "kind": "route_binding", "role": role,
+            "role_generation": _role_generation(state, role),
+            "routing_fingerprint": (route or {}).get("routing_fingerprint"),
+            "action": _route_binding_preview_action(state, role, route),
+            "reason": problem,
+            "resolution": ("Preview the same saved selection, then apply the exact "
+                           "returned confirmation with `--apply --refresh-binding`. "
+                           "Do not request a grant until the exact route is bound.")}
+        if fallback:
+            item["selected_route"] = "fallback"
+        add(item, blocking)
+        return True
     try:
         ledger_dir = run_path(state["id"]) if state.get("id") else None
     except ValueError:
@@ -20136,6 +20248,9 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             if fallback_executable:
                 add({**fallback_executable, "selected_route": "fallback"},
                     blocking)
+            if add_route_binding(role, fallback_route, blocking, fallback=True):
+                # An unbound or stale fallback cannot accept a grant yet.
+                continue
             if _route_grant_required(route):
                 try:
                     primary_authorization = route_authorization_status(
@@ -20146,9 +20261,8 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
                 if not primary_authorization.get("authorized"):
                     add({
                         "kind": "route_grant", "role": role,
-                        "primary_deferred": True,
-                        "action": f"orchestrator.py authorize-route "
-                                  f"{state.get('id', '<run>')} --role {role}",
+                        "primary_deferred": True, "binding_checked": True,
+                        "action": _route_grant_action(state, role, route),
                         "reason": primary_authorization.get("reason") or (
                             "the pinned primary route has no remaining grant"),
                         "resolution": "No action is required for the pending "
@@ -20165,10 +20279,9 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
                 if not fallback_authorization.get("authorized"):
                     add({
                         "kind": "route_grant", "role": role,
-                        "selected_route": "fallback",
-                        "action": f"orchestrator.py authorize-route "
-                                  f"{state.get('id', '<run>')} --role {role} "
-                                  "--fallback",
+                        "selected_route": "fallback", "binding_checked": True,
+                        "action": _route_grant_action(
+                            state, role, fallback_route, fallback=True),
                         "reason": fallback_authorization.get("reason") or (
                             "the pending fallback route requires a matching "
                             "exact-route grant"),
@@ -20185,6 +20298,9 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             # Default host subscription and OpenCode Go behavior needs no new
             # grant question; that is the ordinary unattended path.
             continue
+        if add_route_binding(role, route, blocking):
+            # An unbound or stale route cannot accept an authorization grant.
+            continue
         try:
             authorization = route_authorization_status(
                 state, role, route, run_dir=ledger_dir)
@@ -20193,8 +20309,8 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
         if not authorization.get("authorized"):
             add({
                 "kind": "route_grant", "role": role,
-                "action": f"orchestrator.py authorize-route {state.get('id', '<run>')} "
-                          f"--role {role}",
+                "binding_checked": True,
+                "action": _route_grant_action(state, role, route),
                 "reason": authorization.get("reason") or (
                     "route requires an explicit per-run grant"),
                 "resolution": "Authorize the exact reviewed route before the "
@@ -23477,6 +23593,24 @@ def migrate_run(run_id, backup_dir=None, route_map=None):
             state["phase"] = "verify"
         elif state.get("phase") == "integrate":
             state["phase"] = "integrate"
+        refusal = _route_refusal_view(state)
+        if refusal and refusal.get("state") == "repaired":
+            try:
+                preflight = permission_preflight(
+                    state, config(), project, scope="pending")
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError):
+                preflight = None
+            if isinstance(preflight, dict):
+                if preflight.get("ok"):
+                    state["pause_reason"] = (
+                        "Route binding repaired by migration; resume the run to "
+                        "revalidate the pending stage.")
+                else:
+                    state["pause_reason"] = _preflight_block_reason(
+                        preflight,
+                        "Resume not started: known authority/configuration is "
+                        "still missing:")
         save(folder, state)
         journal_event(folder, state, "state_migrated", backup=str(backup),
                       previous=previous, route_source=route_source)
@@ -25167,7 +25301,13 @@ def next_action_for(state, *, attempt_owner=None):
     if resume_blocker:
         # A denied Resume left a concrete missing decision.  Repeating Resume
         # would fail identically; surface the exact operator action instead.
-        return "operator: " + resume_blocker["action"]
+        # A non-authorization prerequisite (missing executable/tool) is not
+        # mislabeled as paid-route authorization.
+        prefix = "operator: " if resume_blocker.get("operator") else "prerequisite: "
+        return prefix + resume_blocker["action"]
+    route_refusal = _current_route_refusal(state)
+    if route_refusal:
+        return "operator: " + route_refusal["action"]
     if status in {"paused", "blocked", "rate_limited"}:
         return "orchestrator_resume"
     return "orchestrator_stage"
@@ -25819,12 +25959,94 @@ def _legacy_refusal_corroborated(state, rejection):
                for item in evidence)
 
 
-def _resume_preflight_blocker(state):
+PREFLIGHT_OPERATOR_KINDS = frozenset({
+    "route_grant", "route_binding", "fallback_authorization"})
+
+
+def _preflight_item_route(state, item):
+    role = item.get("role")
+    route = ((state or {}).get("model_routes") or {}).get(role)
+    if not isinstance(route, dict):
+        return None
+    if item.get("selected_route") == "fallback":
+        route = route.get("fallback_route")
+    return route if isinstance(route, dict) else None
+
+
+def _current_preflight_requirement(state, item, folder):
+    """One missing prerequisite re-evaluated against current durable evidence.
+
+    A persisted preflight is a snapshot.  A grant recorded after it, or a route
+    binding refreshed after it, must not remain the advertised current action.
+    Returns ``None`` when this exact item is now satisfied.
+    """
+    kind = str(item.get("kind") or "")
+    if kind not in {"route_binding", "route_grant"}:
+        return item
+    role = item.get("role")
+    route = _preflight_item_route(state, item)
+    if not isinstance(role, str) or not role or not isinstance(route, dict):
+        return item
+    fallback = item.get("selected_route") == "fallback"
+    if kind == "route_binding":
+        pinned = route.get("routing_fingerprint")
+        if (_valid_routing_pin(route)
+                and (pinned != item.get("routing_fingerprint")
+                     or _role_generation(state, role)
+                     > int(item.get("role_generation") or 0))):
+            # The exact saved route was rebound; this recovery step is history.
+            return None
+        return {
+            "kind": "route_binding", "role": role,
+            "selected_route": item.get("selected_route"),
+            "routing_fingerprint": pinned,
+            "action": _route_binding_preview_action(state, role, route),
+            "reason": (_safe_progress_text(item.get("reason"), 240)
+                       or "the saved route has no current material binding")}
+    if route.get("provider") == "opencode":
+        # An older preflight may have advertised a grant for an unbound or stale
+        # route. Re-check the exact material before repeating that action. A
+        # preflight created by the current code already proved the binding, so
+        # routine status polling does not re-run provider observation.
+        if not item.get("binding_checked") or not _valid_routing_pin(route):
+            try:
+                binding_problem = route_material_binding_error(
+                    route, config(), Path(state.get("project") or "."), role)
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError) as exc:
+                binding_problem = str(exc)
+            if binding_problem:
+                return {
+                    "kind": "route_binding", "role": role,
+                    "selected_route": item.get("selected_route"),
+                    "role_generation": _role_generation(state, role),
+                    "routing_fingerprint": route.get("routing_fingerprint"),
+                    "action": _route_binding_preview_action(state, role, route),
+                    "reason": binding_problem}
+    try:
+        authorization = route_authorization_status(
+            state, role, route, run_dir=folder)
+    except (RuntimeError, ValueError) as exc:
+        authorization = {"authorized": False, "reason": str(exc)}
+    if authorization.get("authorized"):
+        return None
+    return {
+        "kind": "route_grant", "role": role,
+        "selected_route": item.get("selected_route"),
+        "action": _route_grant_action(state, role, route, fallback=fallback),
+        "reason": (_safe_progress_text(authorization.get("reason"), 240)
+                   or _safe_progress_text(item.get("reason"), 240)
+                   or "this exact route requires a human grant")}
+
+
+def _resume_preflight_blocker(state, folder=None):
     """The structured blocker that currently prevents Resume.
 
     A denied Resume persists the current reason and the exact missing
     decision.  While that remains the pause, it is the live blocker even if an
-    older refusal attempt is still the last recorded attempt.
+    older refusal attempt is still the last recorded attempt.  Persisted route
+    prerequisites are re-evaluated so a satisfied grant or refreshed binding
+    advances to one guarded Resume instead of asking for the action again.
     """
     if (state or {}).get("status") not in PAUSED_STATES:
         return None
@@ -25837,18 +26059,78 @@ def _resume_preflight_blocker(state):
     missing = preflight.get("missing")
     if not isinstance(missing, list):
         return None
+    if folder is None and state.get("id"):
+        try:
+            folder = run_path(state["id"])
+        except ValueError:
+            folder = None
     for item in missing:
         if not isinstance(item, dict):
             continue
-        action = item.get("action")
+        current = _current_preflight_requirement(state, item, folder)
+        if current is None:
+            continue
+        action = current.get("action")
         if not isinstance(action, str) or not action.strip():
             continue
-        return {"code": (_safe_progress_text(item.get("kind"), 60)
-                         or "authorization_required"),
-                "reason": _safe_progress_text(pause, 240),
-                "action": _safe_progress_text(action, 200),
-                "role": _safe_progress_text(item.get("role"), 40)}
+        kind = _safe_progress_text(current.get("kind"), 60) or \
+            "authorization_required"
+        return {"code": kind,
+                "operator": kind in PREFLIGHT_OPERATOR_KINDS,
+                "reason": (_safe_progress_text(current.get("reason"), 240)
+                           or _safe_progress_text(pause, 240)),
+                "action": _supervisor_action_text(action),
+                "role": _safe_progress_text(current.get("role"), 40)}
     return None
+
+
+def _route_refusal_view(state):
+    """Current or repaired route refusal with its exact role-scoped recovery."""
+    rejection = (state or {}).get("preflight_rejection")
+    if not isinstance(rejection, dict) or not rejection:
+        return None
+    code = str(rejection.get("reason_code")
+               or rejection.get("classification") or "")
+    if code not in ROUTE_REFUSAL_CODES:
+        return None
+    role = rejection.get("role")
+    route = ((state or {}).get("model_routes") or {}).get(role)
+    if not isinstance(role, str) or not isinstance(route, dict):
+        return None
+    pinned = route.get("routing_fingerprint")
+    rejected = rejection.get("rejected_routing_fingerprint")
+    repaired = False
+    if code in {"route_unbound", "unbound_route"}:
+        repaired = _valid_routing_pin(route)
+    elif rejected and pinned and pinned != rejected:
+        repaired = True
+    reasons = rejection.get("reasons") or []
+    detail = _safe_progress_text(reasons[0] if reasons else "", 240)
+    view = {"code": code, "role": role,
+            "attempt": rejection.get("attempt"),
+            "artifact": rejection.get("path"),
+            "rejected_routing_fingerprint": rejected,
+            "observed_routing_fingerprint":
+                rejection.get("observed_routing_fingerprint"),
+            "reason": detail}
+    if repaired:
+        view.update({"state": "repaired",
+                     "action": ("orchestrator.py resume "
+                                f"{state.get('id', '<run>')}")})
+        return view
+    view.update({"state": "current",
+                 "action": _route_binding_preview_action(state, role, route)})
+    return view
+
+
+def _current_route_refusal(state):
+    rejection = (state or {}).get("preflight_rejection")
+    if not isinstance(rejection, dict) or not rejection:
+        return None
+    if not _legacy_refusal_corroborated(state, rejection):
+        return None
+    view = _route_refusal_view(state)
+    return view if view and view.get("state") == "current" else None
 
 
 def _rejection_is_current(state, *, started=None, ended=None, job=None,
@@ -25866,6 +26148,14 @@ def _rejection_is_current(state, *, started=None, ended=None, job=None,
     rejection = (state or {}).get("preflight_rejection")
     if not isinstance(rejection, dict) or not rejection:
         return False
+    reason_code = str((rejection or {}).get("reason_code")
+                      or (rejection or {}).get("classification") or "")
+    if reason_code in ROUTE_REFUSAL_CODES:
+        # A later migration or scoped refresh that replaced the refused pin
+        # makes the refusal historical even when its old event is still visible.
+        refusal = _route_refusal_view(state)
+        if refusal and refusal.get("state") == "repaired":
+            return False
     if job:
         # A current job is handled by its own launch/block evidence.
         return False
@@ -26081,16 +26371,26 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
         reasons = rejection.get("reasons") or []
         detail = _safe_progress_text(
             reasons[0] if reasons else state.get("pause_reason"), 240)
+        blocker = {"code": code, "reason": detail,
+                   "attempt": rejection.get("attempt")
+                              or (started or {}).get("attempt"),
+                   "job_id": rejection.get("job_id"),
+                   "path": rejection.get("path")}
+        refusal = _route_refusal_view(state)
+        if refusal and refusal.get("state") == "current":
+            blocker.update({
+                "action": "operator: " + str(refusal.get("action")),
+                "role": refusal.get("role"),
+                "rejected_routing_fingerprint":
+                    refusal.get("rejected_routing_fingerprint"),
+                "observed_routing_fingerprint":
+                    refusal.get("observed_routing_fingerprint")})
         view.update({"state": "blocked", "actor": "operator",
                      "actor_label": _LAUNCH_ACTOR_LABELS["operator"],
                      "worker_started": False, "model_active": False,
                      "model_calls": (0 if rejection.get("model_calls_counted") is False
                                      else None),
-                     "blocked_by": {"code": code, "reason": detail,
-                                    "attempt": rejection.get("attempt")
-                                               or (started or {}).get("attempt"),
-                                    "job_id": rejection.get("job_id"),
-                                    "path": rejection.get("path")},
+                     "blocked_by": blocker,
                      "statement": ("zero launches · worker not started · blocked by "
                                    + code + (" · " + detail if detail else ""))})
         return view
@@ -26140,13 +26440,21 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
             statement += " · outcome " + outcome
         blocked_by = None
         if current_block:
+            refusal = _route_refusal_view(state)
             if blocker:
                 code = blocker["code"]
                 reason = blocker["reason"]
-                blocked_by = {"code": code, "reason": reason,
-                              "action": blocker["action"]}
+                blocked_by = {
+                    "code": code, "reason": reason,
+                    "action": (("operator: " if blocker.get("operator")
+                                else "prerequisite: ") + blocker["action"])}
                 if blocker.get("role"):
                     blocked_by["role"] = blocker["role"]
+            elif refusal and refusal.get("state") == "repaired":
+                code = "route_binding_repaired"
+                reason = ("the earlier route refusal is historical; resume to "
+                          "revalidate the pending stage")
+                blocked_by = {"code": code, "reason": reason}
             else:
                 code = outcome if outcome not in {"complete", "cancelled"} else "blocked"
                 reason = current_reason or ended_reason
@@ -26195,10 +26503,38 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
         else:
             started_label = "worker launched" if launched else "worker not launched"
             worker_started = launched
+        preflight = _resume_preflight_blocker(state)
+        refusal = None if preflight else _current_route_refusal(state)
+        repaired = _route_refusal_view(state)
+        if preflight:
+            blocked_by = {
+                "code": preflight["code"],
+                "reason": preflight["reason"],
+                "action": (("operator: " if preflight.get("operator")
+                            else "prerequisite: ") + preflight["action"])}
+            if preflight.get("role"):
+                blocked_by["role"] = preflight["role"]
+        elif refusal:
+            blocked_by = {"code": refusal["code"],
+                          "reason": refusal["reason"],
+                          "action": "operator: " + str(refusal["action"]),
+                          "role": refusal["role"],
+                          "attempt": refusal.get("attempt"),
+                          "artifact": refusal.get("artifact"),
+                          "rejected_routing_fingerprint":
+                              refusal.get("rejected_routing_fingerprint"),
+                          "observed_routing_fingerprint":
+                              refusal.get("observed_routing_fingerprint")}
+        elif repaired and repaired.get("state") == "repaired":
+            blocked_by = {"code": "route_binding_repaired",
+                          "reason": ("the earlier route refusal is historical; "
+                                     "resume to revalidate the pending stage")}
+        else:
+            blocked_by = {"code": status, "reason": reason}
         view.update({"state": "blocked", "actor": "operator",
                      "actor_label": _LAUNCH_ACTOR_LABELS["operator"],
                      "worker_started": worker_started,
-                     "blocked_by": {"code": status, "reason": reason},
+                     "blocked_by": blocked_by,
                      "statement": (started_label + " · "
                                    + ("stage blocked" if status == "blocked"
                                       else "blocked by " + str(status))
@@ -26544,7 +26880,11 @@ def _status_next_phrase(snapshot, lifecycle, next_preview, correction=None):
     if action == "orchestrator_runs":
         return "checkout ownership resolution"
     if str(action).startswith("operator:"):
+        if "switch-role" in str(action):
+            return "route binding refresh"
         return "operator authorization"
+    if str(action).startswith("prerequisite:"):
+        return "a required prerequisite"
     if action == "orchestrator_stage":
         stage = next_preview.get("phase")
         if stage == "implement" and correction:
@@ -27227,6 +27567,7 @@ def status_run(run_id):
         "permission_preflight": state.get("permission_preflight"),
         "permission_blocked": state.get("permission_blocked"),
         "parallel_blocked": state.get("parallel_blocked"),
+        "route_refusal": _route_refusal_view(state),
         "plan_revision": state.get("plan_revision", 0),
         "plan_history": len(state.get("plan_history", [])),
         "accepted_history": len(state.get("accepted_history", [])),
@@ -27377,6 +27718,11 @@ def recap_run(run_id, detail="quick"):
         raise ValueError("Recap detail must be 'quick' or 'developer'")
     facts = _recap_facts(folder, state)
     artifacts = _run_scope_artifacts(folder, state)
+    display_pause = state.get("pause_reason")
+    refusal = _route_refusal_view(state)
+    if refusal and refusal.get("state") == "repaired":
+        display_pause = ("the earlier route refusal is historical; resume to "
+                         "revalidate the pending stage")
     # One attempt-aware continuation for recap, status, stage and the status
     # line.  A historical stage_end action cannot override live ownership.
     current_action = (stage_snapshot(folder, state).get("next_action")
@@ -27435,7 +27781,7 @@ def recap_run(run_id, detail="quick"):
                             else f"{(len((facts.get('permission_preflight') or {}).get('missing') or []))} "
                                  "known missing decision(s)"))),
             "Decisions: " + ("; ".join(decision_bits) if decision_bits else "none recorded"),
-            "Outstanding: " + (str(state.get("pause_reason") or "; ".join(facts["unknowns"]) or
+            "Outstanding: " + (str(display_pause or "; ".join(facts["unknowns"]) or
                                    (facts["findings"][0].get("claim") if facts["findings"] else "none recorded"))[:160]),
             "Usage: " + usage_line(facts["usage"]),
             "Next: " + current_action,
@@ -27535,8 +27881,8 @@ def recap_run(run_id, detail="quick"):
     if facts["findings"]:
         sections.append(f"- {len(facts['findings'])} recorded finding(s); "
                         "all are listed under Review and acceptance decisions above.")
-    if state.get("pause_reason"):
-        sections.append(f"- pause: {state['pause_reason']}")
+    if display_pause:
+        sections.append(f"- pause: {display_pause}")
     sections.append(f"- Remaining batches: {facts['remaining_batches']}")
     sections.append(f"- Next action: {current_action}")
     sections.extend(_recap_artifact_lines(artifacts))
@@ -28005,6 +28351,26 @@ def authorize_route_run(run_id, role, max_dispatches=1, attestation=None,
         register_route_grant(folder, entry)
         state.setdefault("route_authorizations", []).append(entry)
         save(folder, state)
+        # Re-evaluate the persisted preflight so a satisfied grant advances the
+        # advertised action to one guarded Resume instead of asking again.
+        if isinstance(state.get("permission_preflight"), dict):
+            try:
+                preflight = permission_preflight(
+                    state, config(), Path(state["project"]), scope="pending")
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError):
+                preflight = None
+            if isinstance(preflight, dict):
+                if preflight.get("ok"):
+                    state["pause_reason"] = (
+                        "Route authorization recorded; resume the run to "
+                        "revalidate the pending stage.")
+                else:
+                    state["pause_reason"] = _preflight_block_reason(
+                        preflight,
+                        "Resume not started: known authority/configuration is "
+                        "still missing:")
+                save(folder, state)
         journal_event(folder, state, "route_authorized", grant=entry)
     return {"ok": True, "run_id": run_id, "grant": entry,
             "human_authorization": authorization,
@@ -28215,6 +28581,9 @@ def _switch_proposal(state, cfg, role, spec, *, allow_unverified=False,
                            ("provider", "worker_provider", "model", "effort", "billing")},
         "proposed_route": {key: proposed.get(key) for key in
                            ("provider", "worker_provider", "model", "effort", "billing")},
+        "previous_routing_fingerprint": current.get("routing_fingerprint"),
+        "proposed_routing_fingerprint": proposed.get("routing_fingerprint"),
+        "same_selection": _same_route_selection(current, proposed),
         "billing": proposed.get("billing"),
         "route_sha256": route_sha,
         "metadata": verdict,
@@ -28248,11 +28617,15 @@ def _switch_proposal(state, cfg, role, spec, *, allow_unverified=False,
             "compatibility": compatibility,
             "phase": state.get("phase"), "status": state.get("status"),
             "note": ("Read-only preview. Apply with --apply and the exact "
-                     "--confirm value; the route is backed up before mutation."),
+                     "--confirm value; the route is backed up before mutation. "
+                     "A same provider/model/effort/billing refresh may use "
+                     "--refresh-binding so the saved selection can be rebound "
+                     "without editing the shared sensitive CLI flag."),
             "_route": proposed, "_trial_effect": trial_effect}
 
 
 def preview_role_switch(run_id, role, spec, *, allow_unverified=False):
+    spec = _route_spec_from_argument(spec)
     folder, state = load(run_id)
     cfg = config()
     observed = configuration_provenance(cfg)
@@ -28277,7 +28650,8 @@ def _route_spec_from_argument(value):
 
 
 def switch_role_run(run_id, role, spec, confirmation=None, *,
-                    allow_unverified=False, backup_dir=None):
+                    allow_unverified=False, backup_dir=None,
+                    refresh_binding=False):
     """Human-only, backup-first single-role route switch at a safe boundary."""
     if role not in RUN_ROUTE_KEYS:
         raise ValueError("Unknown role")
@@ -28287,6 +28661,11 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
     preview = _switch_proposal(
         state, cfg, role, spec, allow_unverified=allow_unverified,
         observed=configuration_provenance(cfg))
+    if refresh_binding and not preview.get("same_selection"):
+        raise RuntimeError(
+            "--refresh-binding may only rebind the same provider, model, effort "
+            "and billing selection; a material route change still requires the "
+            "shared sensitive CLI opt-in and exact-route review")
     authorization = require_human_operator(
         "switch-role", run_id, confirmation,
         expected=preview["expected_confirmation"])
@@ -28300,6 +28679,10 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
         fresh = _switch_proposal(state, cfg, role, spec,
                                  allow_unverified=allow_unverified,
                                  observed=observed)
+        if refresh_binding and not fresh.get("same_selection"):
+            raise RuntimeError(
+                "The route selection changed between preview and apply; a "
+                "material change still requires the shared sensitive CLI opt-in")
         if confirmation != fresh["expected_confirmation"]:
             raise RuntimeError(
                 "Stale switch confirmation: the run, route or metadata changed "
@@ -28402,6 +28785,7 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
             "invalidated": invalidated,
             "human_authorization": authorization,
             "downstream": fresh["downstream"],
+            "refresh_binding": bool(refresh_binding),
         }
         state.setdefault("role_switches", []).append(record)
         state["pause_reason"] = (
@@ -28410,6 +28794,30 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
             "Review the journal and resume; changes remain local until then.")
         if state.get("status") == "running":
             state["status"] = "paused"
+        previous_rejection = state.get("preflight_rejection")
+        repaired_refusal = (isinstance(previous_rejection, dict)
+                            and str(previous_rejection.get("reason_code")
+                                    or previous_rejection.get("classification"))
+                            in ROUTE_REFUSAL_CODES)
+        if repaired_refusal or isinstance(state.get("permission_preflight"), dict):
+            # Project the next current gate immediately: a rebound route may
+            # still need its exact-route grant before Resume can succeed.
+            try:
+                preflight = permission_preflight(
+                    state, cfg, Path(state["project"]), scope="pending")
+            except (OSError, ValueError, RuntimeError,
+                    subprocess.SubprocessError):
+                preflight = None
+            if isinstance(preflight, dict):
+                if preflight.get("ok"):
+                    state["pause_reason"] = (
+                        "Route selection refreshed; resume the run to revalidate "
+                        "the pending stage.")
+                else:
+                    state["pause_reason"] = _preflight_block_reason(
+                        preflight,
+                        "Resume not started: known authority/configuration is "
+                        "still missing:")
         save(folder, state)
         journal_event(folder, state, "role_switched", switch=record)
     result = {k: v for k, v in fresh.items()
@@ -28417,7 +28825,7 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
     result.update({"applied": True, "backup": str(backup),
                    "invalidated": invalidated, "record": record,
                    "run_dir": str(folder), "status": state.get("status"),
-                   "next_action": "review the journal, then resume the run"})
+                   "next_action": next_action_for(state)})
     return result
 
 
@@ -29192,6 +29600,8 @@ def recovery_classification(state, *, attempt_owner=None):
     if str(action).startswith("operator:"):
         if "authorize-route" in str(action):
             label = "operator:authorize-route"
+        elif "switch-role" in str(action):
+            label = "operator:route-binding"
         elif "approve-fallback" in str(action):
             label = "operator:approve-fallback"
         else:
@@ -29200,6 +29610,11 @@ def recovery_classification(state, *, attempt_owner=None):
                 "next_action": label,
                 "reason": str(state.get("pause_reason") or
                               "A scoped human authorization is required")}
+    if str(action).startswith("prerequisite:"):
+        return {"class": "prerequisite", "bounded": True,
+                "next_action": str(action),
+                "reason": str(state.get("pause_reason") or
+                              "A required local prerequisite must be resolved")}
     return {"class": "advance", "bounded": True,
             "next_action": action or "orchestrator_stage",
             "reason": "No intervention is required; continue automatically"}
@@ -29885,6 +30300,10 @@ def main(argv=None):
     sw.add_argument("--allow-unverified-metadata", action="store_true",
                     help="Explicitly authorize a route the catalogue cannot attest")
     sw.add_argument("--backup-dir")
+    sw.add_argument("--refresh-binding", action="store_true",
+                    help=("Command-scoped operator opt-in to rebind the same "
+                          "provider/model/effort/billing selection without editing "
+                          "the shared sensitive CLI flag"))
     sw.add_argument("--confirm",
                     help="Exact preview confirmation, e.g. switch-role:<run>:<role>:<sha12>")
     ac = subs.add_parser("adopt-config-policy",
@@ -29914,6 +30333,12 @@ def main(argv=None):
     sensitive = (opts.command in SENSITIVE_OPERATOR_COMMANDS
                  or (opts.command in {"reconcile", "reconcile-explorer"}
                      and getattr(opts, "launch_missing", False)))
+    if opts.command == "switch-role":
+        # The preview is read-only, and an explicit command-scoped
+        # --refresh-binding opt-in may rebind the same saved selection under the
+        # existing interactive confirmation. Other applies keep the shared gate.
+        if not opts.apply or getattr(opts, "refresh_binding", False):
+            sensitive = False
     try:
         if sensitive:
             _operator_action_allowed(opts.command)
@@ -30011,7 +30436,8 @@ def main(argv=None):
                 result = switch_role_run(
                     opts.run_id, opts.role, opts.route, opts.confirm,
                     allow_unverified=bool(opts.allow_unverified_metadata),
-                    backup_dir=opts.backup_dir)
+                    backup_dir=opts.backup_dir,
+                    refresh_binding=bool(opts.refresh_binding))
             else:
                 result = preview_role_switch(
                     opts.run_id, opts.role, opts.route,

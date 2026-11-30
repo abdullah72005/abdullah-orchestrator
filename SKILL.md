@@ -480,8 +480,11 @@ and its `--confirm`, plus `--accept-billing-change` for a billing change) —
 existing run pins are untouched and existing evidence stays valid; override
 routes for **one new run** via `orchestrator_start` `routes` or `start
 --routes`; change a role at an **existing safe boundary** with the existing
-`switch-role` preview/apply plus `--confirm`. A stale preview, an active-stage
-switch, an unsupported selection or an unauthorized provider/billing change is
-rejected. `set-default` is human-only and refuses a model-owned worker context.
+`switch-role` preview/apply plus `--confirm`. Preview is read-only and may run
+with the sensitive flag off; a same provider/model/effort/billing rebind may
+apply with `--refresh-binding` under the same interactive confirmation. A stale
+preview, an active-stage switch, an unsupported selection or an unauthorized
+provider/billing change is rejected. `set-default` is human-only and refuses a
+model-owned worker context.
 
 Worker routes are pinned at creation with a redacted provider/config fingerprint. The supervisor never silently switches provider, model, variant or billing, and never claims a dollar cap. Do not edit the config on the user's behalf or bypass validation. Configuration is user-owned: show exact values and ask before changing it. Set routes before `orchestrator_start`; editing the config mid-run marks the run `config_changed` and blocks further stages. A new run requires an explicit `host: "codex"` or `"claude"`. Full reference: `docs/configuration.md`.

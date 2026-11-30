@@ -446,13 +446,22 @@ python3 scripts/orchestrator.py switch-role <RUN_ID> --role reviewer \
   --apply --confirm 'switch-role:<RUN_ID>:reviewer:<PROPOSAL_SHA12>'
 ```
 
-Apply is opt-in with `--apply`; omitting it is a read-only preview. Apply is
-backup-first, generation-bound and preserves plan, checks, accepted history
-and unaffected grants. It refuses a route whose current preflight is
-incompatible (for example unprovable OpenCode routing or invalid billing). A
-grant that must be obtained separately is reported as `requires_grant`; obtain
-it with `authorize-route` after the switch, because grants bind the exact route
-and role generation.
+Apply is opt-in with `--apply`; omitting it is a read-only preview and does not
+need `authorization.sensitive_cli_enabled`. The preview reports both the pinned
+and proposed effective routing fingerprints. Apply is backup-first,
+generation-bound and preserves plan, checks, accepted history and unaffected
+grants. It refuses a route whose current preflight is incompatible (for example
+unprovable OpenCode routing or invalid billing). A grant that must be obtained
+separately is reported as `requires_grant`; obtain it with `authorize-route`
+after the switch, because grants bind the exact route and role generation.
+
+To rebind the **same** provider/model/effort/billing selection at an existing
+safe boundary (for example after OpenCode routing material legitimately
+changed), apply with the command-scoped `--refresh-binding` opt-in. It still
+requires the interactive terminal, exact `--confirm`, backup, compatible saved
+policy and absent/active-attempt guards, but does not require editing the shared
+sensitive flag. A material selection change or a new fallback keeps the normal
+sensitive `--apply` path.
 
 A Reviewer switch discards pending review/decision authority and repeats review
 on the pinned evidence. For a batch whose effective risk policy exempts
@@ -802,6 +811,10 @@ the raw config digest and a semantic policy fingerprint at creation.
   `billing`/`fallback`, or a fallback model does not change the policy
   fingerprint: those values are already pinned per run and are not silently
   adopted. The raw digest remains recorded for audit.
+- **The sensitive CLI capability toggle is also excluded.** Turning
+  `authorization.sensitive_cli_enabled` on or off changes which operator
+  commands this terminal may run, not how a saved run executes or is verified;
+  it must not mark a compatible run `config_changed`.
 - **Any other key is policy**, including unknown keys and formatting-sensitive
   values. Editing limits, permissions, verification, runtime or an unrecognized
   key makes `orchestrator.py compatibility <RUN_ID>` report `config_changed`,
