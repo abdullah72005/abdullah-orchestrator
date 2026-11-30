@@ -419,7 +419,7 @@ class InteractiveWorkflowTests(unittest.TestCase):
                 self.assertIn(statement, message)
                 self.assertNotIn("no new progress", message)
                 self.assertTrue(thread.is_alive())
-                self.assertEqual(status["product_version"], "1.2.4")
+                self.assertEqual(status["product_version"], "1.2.5")
             finally:
                 release.touch()
                 thread.join(timeout=20)

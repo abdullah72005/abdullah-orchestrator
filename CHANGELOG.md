@@ -4,6 +4,13 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] — 1.2.5
+
+Bind a displayed preflight refusal to the attempt that produced it instead of a
+bounded-tail legacy fallback, keep older refusals as audit evidence, and align
+recap and launch continuity with the current attempt-aware action. Document
+reattachment after a host-ended turn and the exact permission boundary.
+
 ## [1.2.4] — 2026-11-29
 
 **Published as the `v1.2.4` tag and GitHub Release, and on `main`.** The repair

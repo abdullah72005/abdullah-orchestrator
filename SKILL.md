@@ -7,7 +7,7 @@ description: Run or resume Abdullah's durable, quota-aware software engineering 
 
 One interactive conversation is the coordinator. The visible model (Luna Medium in Codex) talks to the user and invokes a bundled Python MCP supervisor. The supervisor owns execution state, process lifecycle, checkpoints, verification and recovery; a separate strong Architect (Sol High in Codex) makes consequential decisions. The **original** `abdullah-architect` and `abdullah-implementer` remain untouched.
 
-Public product version **1.2.4**. The internal supervisor protocol remains
+Public product version **1.2.5**. The internal supervisor protocol remains
 `3.1.0`, state/config schema `3`, and report contract `2`; a public tag never
 renumbers them. `python3 scripts/orchestrator.py version` prints all identifiers.
 See `docs/versioning.md` for upgrade and compatibility policy.
@@ -33,9 +33,10 @@ conversation.
 attempt; the run's overall `status` is a different value. A complete attempt can
 leave the run `running` with a queued next stage, and an Architect
 `changes_required` ends the acceptance attempt successfully while the run moves
-to a bounded correction. After every stage result, honor the supervisor's
-current action and the existing stop and authorization gates before choosing the
-next tool call.
+to a bounded correction. After every stage or status result, send the milestone
+in commentary and then take the supervisor's saved action in the same turn,
+honoring the existing stop and authorization gates before choosing the next tool
+call. Do not end a routine turn to ask for continuation.
 
 For an Architect `changes_required` verdict with a runnable bounded correction:
 
@@ -57,6 +58,14 @@ engineering stage is runnable. While the chat still owns the foreground
 `orchestrator_stage` call, await that call's result instead of starting a second
 stage. `next_action: orchestrator_status` means observe; explicit uncertainty,
 refusal, stale ownership and reconciliation keep their existing handling.
+
+A host can end a turn on its own limits; the supervisor cannot keep that turn
+alive. Reattach with `orchestrator_runs` then `orchestrator_status`, read the
+saved `next_action` and take exactly that action: observe the same live attempt,
+resume only when the run is paused, reconcile uncertain ownership, or run one
+queued stage. Refresh status after contention or a lost tool result. A genuine
+permission gate names the exact protected action and preserved boundary; routine
+corrections, verification, review and acceptance need no new approval.
 
 The stage announcement and result belong in the current chat on Codex, Claude
 Code and Antigravity, in CLI and desktop. The stage result supplies measured
@@ -187,7 +196,7 @@ Use the MCP tools below. Every tool except `orchestrator_start` and `orchestrato
 6. **Detailed developer explanation** — `orchestrator_recap` with `detail: "developer"`. What was implemented, how it works, why that approach was chosen, important files/symbols, actual test commands and results, and remaining limitations. It also returns every current-plan batch, invariant and acceptance criterion plus every recorded Reviewer finding with evidence, confidence and disposition, and resolvable run-scoped artifact references. Makes no model call.
 7. **Amend requirements** — `orchestrator_amend` with `amendment` (exact text), `kind` and `architect_review`. `kind` defaults to `requirement`, which replans and invalidates affected evidence; use `kind: "correction"` only for a bounded implementation detail. It interrupts active work first when needed and leaves the run paused.
 8. **Resume the same conversation** — `orchestrator_resume` with `run_id`, then continue with `orchestrator_stage`. Resume only marks the paused run runnable; it does not execute a stage. Pending-stage preflight can still block resume and lists the exact actions; a completed paid role's exhausted grant is shown as deferred rather than blocking unrelated work. Finished lanes whose durable results await collection and exact integration checkpoints need no new grant; a pending approved fallback is preflighted against the route it will actually use, so an unused primary does not block it. Do not bypass the gate or start a parallel lane before its authority reservation succeeds.
-9. **Attach from a new conversation** — `orchestrator_runs` to list recent runs, then `orchestrator_status` for the chosen `run_id`, then `orchestrator_resume` when the state is safe. Read `status_line` for the compact current state, follow a live attempt at a paced interval until `next_action` becomes `orchestrator_stage`, and do not dispatch a second stage while the current attempt is live.
+9. **Attach from a new conversation** — `orchestrator_runs` to list recent runs, then `orchestrator_status` for the chosen `run_id`. Read `status_line` and follow its saved `next_action`: observe a live attempt at a paced interval, resume only when instructed, reconcile uncertain ownership, or run one stage when indicated. Refresh status after contention or a lost result; never dispatch a second stage while an attempt is live.
 10. **Reconcile an uncertain run** — `orchestrator_reconcile` with `run_id`. It succeeds only when the unified containment gate proves the recorded session, launch record, job/run markers, check token, descendants and escaped processes are all stopped. It also discovers parallel lanes whose execution is uncertain even when the parent has no `active_job`/`active_check`; completed siblings and any pending scoped authorization are preserved. It clears the stale active job/check and disarms unrelated retry sessions; it fails closed when any marked survivor remains. Never retry before reconciliation. If no launch identity was ever persisted, the **user** must inspect the exact situation and run the CLI `reconcile RUN_ID --launch-missing --evidence '<inspection>'`; this writes an audited resolution and does not execute a model.
 11. **Plan approval / consultation** — automatic progression is the default: a valid plan goes to implementation without an approval gate regardless of risk, complexity or writer count. Only an explicit user request for design consultation (`plan_approval: true` at start, or an explicit ask later) creates a gate; the user answers **in the controlling conversation**, and the coordinator records that exact reply with `orchestrator_consult` (`run_id`, `response`, optional `decision: "accept" | "amend"`). A material reply creates a versioned amended plan; accepting the unchanged proposal needs no separate terminal command. `approve-plan` remains a human-only CLI action for legacy/manual use and is never an MCP tool; `approve-fallback` and `authorize-route` are likewise human-only. A model cannot approve its own plan or authorize its own paid route.
 12. **Configure models** — `orchestrator_models` (optional `run_id`) is the discoverable configure-models entry point; CLI: `orchestrator.py models [ID]`. It shows provider, model, effort/variant, billing, metadata availability and effective pins for Architect, Explorer, Implementer and Reviewer, distinguishes the host-managed conversation model from the dispatched Architect, and lists which architect hosts are configured. Changes reuse config validation, the run `routes` override, `switch-role` preview/apply and `authorize-route`; unsupported or paid routes are refused before dispatch.
@@ -373,7 +382,10 @@ If the user changes requirements:
 3. Call `orchestrator_resume`, then continue with `orchestrator_stage`.
 4. Never replay completed valid work. The supervisor preserves accepted batches, changed files, reports and checkpoints and invalidates only affected downstream evidence.
 
-Recovery from a new chat: `orchestrator_runs` → `orchestrator_status` → `orchestrator_resume`.
+Recovery from a new chat: `orchestrator_runs` → `orchestrator_status`, then take
+the returned `next_action` — observe a live attempt, resume a paused run,
+reconcile uncertain ownership, or run the queued stage. A host-ended turn is
+reattached the same way without replaying a live dispatch.
 
 ## Recaps
 

@@ -276,6 +276,8 @@ class StatusContractTests(ProgressFixture):
         self.assertEqual(status["next_action"], "orchestrator_stage")
         self.assertEqual(status["stage_progress"]["next_action"],
                          "orchestrator_stage")
+        self.assertEqual(status["stage_progress"]["launch"]["next_action"],
+                         "orchestrator_stage")
         self.assertEqual(line["lifecycle"], "finished")
         self.assertEqual(line["actor"], "Architect")
         self.assertIn("Finished in 4s", line["header"])
@@ -1177,7 +1179,8 @@ class ControllingChatLifecycleTests(unittest.TestCase):
             thread.start()
             try:
                 _wait_for(lambda: orc.status_run(self.run_id)["stage_progress"]
-                          .get("activity", "").endswith("worker reasoning"))
+                          .get("activity", "").endswith("worker reasoning"),
+                          timeout=30)
                 attached = self._mcp("orchestrator_status",
                                      {"run_id": self.run_id})
                 self.assertEqual(attached["next_action"],
@@ -1238,7 +1241,38 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         self.assertNotEqual(first_verification, second_verification)
         self.assertTrue(Path(first_verification).is_file())
         self.assertTrue(Path(second_verification).is_file())
-        self._stage("review")
+        # A saved historical refusal whose event fell outside the bounded
+        # journal tail must not mask the freshly verified, runnable review
+        # (incident rows 1341-1352).  The continuation admits exactly one
+        # Review stage and launches exactly one Reviewer job.
+        folder, state = orc.load(self.run_id)
+        state["preflight_rejection"] = {
+            "job_id": "reviewer-historical",
+            "reason_code": "transport_too_large",
+            "reasons": ["130577 exceeds 129501"],
+            "model_calls_counted": False}
+        orc.save(folder, state)
+        _append(self.folder, {"event": "preflight_rejected",
+                              "job_id": "reviewer-historical",
+                              "attempt": "review-historical",
+                              "reason_code": "transport_too_large"})
+        for index in range(210):
+            _append(self.folder, {"event": "fixture_history", "index": index})
+        attached = self._mcp("orchestrator_status", {"run_id": self.run_id})
+        self.assertEqual(attached["next_action"], "orchestrator_stage")
+        self.assertIsNone(attached["stage_progress"]["launch"]["blocked_by"])
+        self.assertIn("Next: fresh independent review",
+                      attached["status_line"]["detail"])
+        for detail in ("quick", "developer"):
+            recap = self._mcp("orchestrator_recap",
+                              {"run_id": self.run_id, "detail": detail})
+            self.assertEqual(recap["next_action"], "orchestrator_stage")
+            self.assertNotIn("130577", recap["text"])
+        before_reviews = len(self._starts("review"))
+        reviewed = self._stage("review")
+        self.assertIsNone(reviewed["launch"]["blocked_by"])
+        self.assertEqual(reviewed["next_action"], "orchestrator_stage")
+        self.assertEqual(len(self._starts("review")), before_reviews + 1)
         reviews = self._jobs("reviewer")
         self.assertEqual(len(reviews), 2)
         self.assertNotEqual(reviews[0]["id"], reviews[1]["id"])
@@ -1283,7 +1317,7 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         self.assertEqual(state["corrections"], 1)
         self.assertEqual(state["final_verdict"]["verdict"], "approved")
         status = self._mcp("orchestrator_status", {"run_id": self.run_id})
-        self.assertEqual(status["product_version"], "1.2.4")
+        self.assertEqual(status["product_version"], "1.2.5")
         self.assertEqual(status["next_action"], "none")
         self.assertEqual(status["status_line"]["lifecycle"], "complete")
 
@@ -1363,7 +1397,8 @@ class ControllingChatLifecycleTests(unittest.TestCase):
             thread.start()
             try:
                 _wait_for(lambda: orc.status_run(self.run_id)["stage_progress"]
-                          .get("activity", "").endswith("worker reasoning"))
+                          .get("activity", "").endswith("worker reasoning"),
+                          timeout=30)
                 attached = self._mcp("orchestrator_status",
                                      {"run_id": self.run_id})
                 line = attached["status_line"]
@@ -1439,9 +1474,9 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, str(SRC), "version"],
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout)["product_version"], "1.2.4")
+        self.assertEqual(json.loads(proc.stdout)["product_version"], "1.2.5")
         skill = (SRC.parent.parent / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("Public product version **1.2.4**", skill)
+        self.assertIn("Public product version **1.2.5**", skill)
         contracts = (SRC.parent.parent / "references/contracts.md").read_text(
             encoding="utf-8")
         self.assertIn("status_line", contracts)

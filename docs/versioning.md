@@ -6,7 +6,7 @@ what each one controls.
 
 | Identifier | Current value | Where it lives | What breaks if you change it |
 |---|---|---|---|
-| **Public product version** | `1.2.4` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
+| **Public product version** | `1.2.5` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
 | **Supervisor protocol version** | `3.1.0` | `SUPERVISOR_VERSION`; pinned in `runtime.supervisor_version` | A pin mismatch refuses to run; saved runs record it and report `supervisor_changed`. |
 | **State schema version** | `3` | `state.json` → `schema_version` | Older state needs an explicit, backup-first `migrate-run`; newer state is refused. |
 | **Config schema version** | `3` | `config.json` → `schema_version` | A newer config schema is refused rather than silently reinterpreted. |
@@ -24,7 +24,7 @@ python3 scripts/orchestrator.py version
 ```json
 {
   "product": "abdullah-orchestrator",
-  "product_version": "1.2.4",
+  "product_version": "1.2.5",
   "supervisor_version": "3.1.0",
   "state_schema_version": 3,
   "config_schema_version": 3,

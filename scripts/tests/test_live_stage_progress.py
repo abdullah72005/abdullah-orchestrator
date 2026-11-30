@@ -1291,7 +1291,10 @@ class LaunchEvidenceTests(ProgressFixture):
     def test_prelaunch_refusal_reports_zero_launches_reason_and_actor(self):
         state = self._rewrite(
             status="blocked",
-            pause_reason="Dispatch not attempted (transport): too large",
+            # Mirrors the persisted pause text written by
+            # _record_prelaunch_refusal for a refused dispatch.
+            pause_reason=("Dispatch not attempted: Essential handoff context "
+                          "exceeds the configured budget"),
             preflight_rejection={
                 "reason_code": "transport_too_large",
                 "reasons": ["Essential handoff context exceeds the configured budget"],
@@ -1518,6 +1521,128 @@ class LaunchEvidenceTests(ProgressFixture):
         # The durable refusal record itself is preserved as history.
         self.assertEqual(state["preflight_rejection"]["reason_code"],
                          "transport_too_large")
+
+    def test_old_refusal_outside_bounded_tail_is_not_current_after_verification(self):
+        # The refusal event leaves the bounded journal tail.  A later clean
+        # verification leaves review queued and runnable; every surface must
+        # agree instead of reviving the historical transport counts.
+        self.synthetic_start(attempt="old-review", stage="review")
+        _append(self.folder, {"event": "preflight_rejected", "job_id": "old-job",
+                              "reason_code": "transport_too_large"})
+        _append(self.folder, {"event": "stage_end", "attempt": "old-review",
+                              "outcome": "blocked"})
+        for index in range(210):
+            _append(self.folder, {"event": "fixture_history", "index": index})
+        self.synthetic_start(attempt="fresh-verification", stage="verify", role=None)
+        _append(self.folder, {"event": "stage_end", "attempt": "fresh-verification",
+                              "stage": "verify", "outcome": "complete",
+                              "next_action": "orchestrator_status"})
+        state = self._rewrite(
+            status="running", phase="review", pause_reason=None,
+            active_job=None, active_check=None,
+            preflight_rejection={"job_id": "old-job",
+                                 "reason_code": "transport_too_large",
+                                 "reasons": ["130577 exceeds 129501"],
+                                 "model_calls_counted": False})
+        self.assertFalse(orc._rejection_is_current(
+            state, started={"attempt": "fresh-verification"},
+            ended={"attempt": "fresh-verification"},
+            records=orc.journal_tail_bounded(self.folder, 200)))
+        snapshot = self.snapshot()
+        self.assertEqual(snapshot["next_action"], "orchestrator_stage")
+        self.assertEqual(snapshot["launch"]["next_action"], "orchestrator_stage")
+        self.assertIsNone(snapshot["launch"]["blocked_by"])
+        self.assertIn("review", snapshot["next_preview"]["task"].lower())
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["next_action"], "orchestrator_stage")
+        self.assertEqual(status["next"]["action"], "orchestrator_stage")
+        self.assertEqual(status["stage_progress"]["launch"]["next_action"],
+                         "orchestrator_stage")
+        self.assertIsNone(status["stage_progress"]["launch"]["blocked_by"])
+        self.assertIn("Next: fresh independent review",
+                      status["status_line"]["detail"])
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertEqual(recap["next_action"], "orchestrator_stage")
+            self.assertIn("orchestrator_stage", recap["text"])
+            self.assertNotIn("130577", recap["text"])
+        payload = orc.stage_payload(self.folder, state, "verify", None,
+                                    "Verify the candidate", "Every check passes",
+                                    1.0)
+        self.assertEqual(payload["next_action"], "orchestrator_stage")
+        self.assertEqual(payload["launch"]["next_action"], "orchestrator_stage")
+        self.assertIsNone(payload["launch"]["blocked_by"])
+        for surface in (snapshot["launch"], status, payload["launch"]):
+            self.assertNotIn("130577", str(surface))
+            self.assertNotIn("transport_too_large", str(surface))
+        # The old refusal remains durable audit evidence.
+        self.assertEqual(state["preflight_rejection"]["reason_code"],
+                         "transport_too_large")
+
+    def test_recap_observes_live_admission_before_job_creation(self):
+        self.synthetic_start(attempt="live-admission")
+        self._rewrite(status="running", active_job=None, active_check=None)
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertEqual(recap["next_action"], "orchestrator_status")
+            self.assertIn("orchestrator_status", recap["text"])
+
+    def test_legacy_refusal_requires_current_corroborating_reason(self):
+        rejection = {"reason_code": "transport_too_large",
+                     "reasons": ["packet exceeded budget"]}
+        state = {"status": "blocked",
+                 "pause_reason": "Dispatch not attempted: packet exceeded budget",
+                 "preflight_rejection": rejection}
+        self.assertTrue(orc._rejection_is_current(state, records=[]))
+        self.assertTrue(orc._rejection_is_current(
+            state, started={"attempt": "legacy"}, records=[]))
+        state["pause_reason"] = "review projection unavailable"
+        self.assertFalse(orc._rejection_is_current(state, records=[]))
+        self.assertFalse(orc._rejection_is_current(
+            state, started={"attempt": "new"}, records=[]))
+        state["status"] = "running"
+        state["pause_reason"] = None
+        self.assertFalse(orc._rejection_is_current(state, records=[]))
+
+    def test_new_refusal_is_bound_to_attempt_and_preserves_older_artifact(self):
+        old = self.folder / "jobs" / "reviewer-old" / "preflight-rejected.json"
+        old.parent.mkdir(parents=True)
+        old.write_text('{"reason_code": "transport_too_large"}')
+        self.synthetic_start(attempt="new-review", stage="review", role="reviewer")
+        self._rewrite(status="running", phase="review", active_job=None,
+                      preflight_rejection={"path": str(old),
+                                           "job_id": "reviewer-old"})
+        newdir = self.folder / "jobs" / "reviewer-new"
+        newdir.mkdir(parents=True)
+        with patch.object(orc._STAGE_CONTEXT, "attempt", "new-review",
+                          create=True):
+            orc._record_prelaunch_refusal(
+                self.folder, orc.load(self.run_id)[1], newdir, {},
+                "reviewer-new", "reviewer", "reviewer",
+                reason_code="transport_too_large",
+                reasons=["140000 exceeds 129501"])
+        _append(self.folder, {"event": "stage_end", "stage": "review",
+                              "attempt": "new-review", "outcome": "blocked"})
+        snapshot = self.snapshot()
+        blocked = snapshot["launch"]["blocked_by"]
+        self.assertEqual(blocked["attempt"], "new-review")
+        self.assertEqual(blocked["job_id"], "reviewer-new")
+        self.assertEqual(blocked["path"],
+                         str(newdir / "preflight-rejected.json"))
+        self.assertIn("140000", blocked["reason"])
+        self.assertEqual(snapshot["launch"]["model_calls"], 0)
+        self.assertEqual(snapshot["next_action"], "orchestrator_resume")
+        event = [row for row in _records(self.folder)
+                 if row.get("event") == "preflight_rejected"
+                 and row.get("job_id") == "reviewer-new"][-1]
+        self.assertEqual(event["attempt"], "new-review")
+        # The older refusal artifact is never overwritten or deleted.
+        self.assertTrue(old.exists())
+        self.assertEqual(
+            json.loads(old.read_text()), {"reason_code": "transport_too_large"})
+        self.assertEqual(json.loads(
+            (newdir / "preflight-rejected.json").read_text())["attempt"],
+            "new-review")
 
     def test_expired_check_owner_is_reconciled_not_observed(self):
         commands = [["python3", "-m", "unittest"]]

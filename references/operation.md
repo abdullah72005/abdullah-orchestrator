@@ -217,7 +217,7 @@ Automatic application-repository Git commits are disabled by default. Supervisor
 
 ## Recovery guarantees and limits
 
-State is stored on WSL Linux disk in `~/.local/state/abdullah-orchestrator/runs/<ID>`. State writes use fsynced temporary files plus atomic replacement and directory fsync; each run has immutable dispatch artifacts, a durable `journal.jsonl`, checkpoints, reports and verification logs. Recovery from a new chat uses `orchestrator_runs`, `orchestrator_status`, then `orchestrator_resume`.
+State is stored on WSL Linux disk in `~/.local/state/abdullah-orchestrator/runs/<ID>`. State writes use fsynced temporary files plus atomic replacement and directory fsync; each run has immutable dispatch artifacts, a durable `journal.jsonl`, checkpoints, reports and verification logs. Recovery from a new chat uses `orchestrator_runs`, then `orchestrator_status`, and follows its saved `next_action`: observe an active attempt, resume only if indicated, reconcile uncertain ownership, or run the queued stage. A host can end a turn independently; reattach without duplicating a live dispatch.
 
 A completed artifact is only recovered as complete when its recorded process session is proven stopped and its completion snapshot matches the current checkout. Artifacts alone are not proof. Reports written before process exit with live descendants, missing reports, contradictory snapshots, reused PIDs, and legacy jobs without process identity fail closed.
 

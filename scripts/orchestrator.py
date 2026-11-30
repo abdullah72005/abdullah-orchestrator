@@ -120,7 +120,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.2.4"
+PRODUCT_VERSION = "1.2.5"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -10376,6 +10376,7 @@ def _record_prelaunch_refusal(run_dir, state, jpath, preflight, job_id, kind,
     rejection_path = Path(jpath) / "preflight-rejected.json"
     rejection = {**(preflight or {}), "kind": kind, "job_id": job_id,
                  "role": role, "decision": decision,
+                 "attempt": _current_attempt(),
                  "reason_code": reason_code, "reasons": list(reasons),
                  "active_job_created": False, "model_calls_counted": False}
     atomic_json(rejection_path, rejection)
@@ -10384,8 +10385,8 @@ def _record_prelaunch_refusal(run_dir, state, jpath, preflight, job_id, kind,
         pause_with(run_dir, state,
                    "Dispatch not attempted: " + "; ".join(reasons), "blocked")
         journal_event(run_dir, state, "preflight_rejected", job_id=job_id,
-                      role=role, kind=kind, reason_code=reason_code,
-                      reasons=list(reasons))
+                      attempt=_current_attempt(), role=role, kind=kind,
+                      reason_code=reason_code, reasons=list(reasons))
     return rejection_path
 
 
@@ -10468,6 +10469,7 @@ def _refuse_dispatch_before_spawn(run_dir, state, jpath, preflight, job, *,
     rejection_path = Path(jpath) / "preflight-rejected.json"
     rejection = {**(preflight or {}), "kind": kind, "job_id": job_id,
                  "role": role, "decision": decision,
+                 "attempt": _current_attempt(),
                  "reason_code": reason_code, "reasons": list(reasons),
                  "expected_binding": job.get("expected_binding"),
                  "observed_binding": observed_binding,
@@ -10488,7 +10490,8 @@ def _refuse_dispatch_before_spawn(run_dir, state, jpath, preflight, job, *,
                 "is still pending: " + "; ".join(reasons))
             save(run_dir, state)
         journal_event(run_dir, state, "preflight_rejected", job_id=job_id,
-                      role=role, kind=kind, reason_code=reason_code,
+                      attempt=_current_attempt(), role=role, kind=kind,
+                      reason_code=reason_code,
                       reasons=list(reasons), path=str(rejection_path),
                       proven_no_exec=True)
     return cleared
@@ -25790,6 +25793,27 @@ def _job_for_attempt(state, records, attempt):
     return None
 
 
+def _legacy_refusal_corroborated(state, rejection):
+    """Whether saved run state still corroborates a refusal without an event.
+
+    The bounded journal may omit the original ``preflight_rejected`` event.
+    A saved refusal then remains the displayed diagnosis only while the run is
+    paused for that same reason.  A newer runnable stage, a different blocker
+    or a cleared pause cannot inherit the historical refusal.
+    """
+    if (state or {}).get("status") not in PAUSED_STATES:
+        return False
+    reason = str((state or {}).get("pause_reason") or "")
+    if not reason:
+        return False
+    evidence = [rejection.get("reason_code")]
+    reasons = rejection.get("reasons")
+    if isinstance(reasons, (list, tuple)):
+        evidence.extend(reasons)
+    return any(isinstance(item, str) and item and item in reason
+               for item in evidence)
+
+
 def _rejection_is_current(state, *, started=None, ended=None, job=None,
                           records=None):
     """Whether the saved run-wide rejection belongs to the displayed attempt.
@@ -25809,17 +25833,24 @@ def _rejection_is_current(state, *, started=None, ended=None, job=None,
         # A current job is handled by its own launch/block evidence.
         return False
     if not started:
-        # No attempt is displayed: the saved refusal is still the run's state.
-        return True
+        # A legacy refusal without an attempt is current only while the saved
+        # run state still corroborates it as the active blocker.
+        return _legacy_refusal_corroborated(state, rejection)
     attempt_id = started.get("attempt")
+    saved_attempt = rejection.get("attempt")
+    if saved_attempt:
+        # A refusal that recorded its attempt is current only for that exact
+        # attempt, and only while it still owns the run's blocked state.
+        return (saved_attempt == attempt_id
+                and state.get("status") in PAUSED_STATES)
     if ended is None and state.get("status") == "running":
         # An active attempt without a job cannot be preflight-blocked.
         return False
     records = [event for event in (records or []) if isinstance(event, dict)]
     if not records:
-        # Journal history is unavailable, so the saved refusal cannot be
-        # disproven; keep the truthful legacy refusal.
-        return True
+        # Absence from the bounded journal is absence of evidence; only the
+        # saved paused reason may still corroborate this refusal.
+        return _legacy_refusal_corroborated(state, rejection)
     start_index = end_index = None
     rejections = []
     for index, event in enumerate(records):
@@ -25839,14 +25870,17 @@ def _rejection_is_current(state, *, started=None, ended=None, job=None,
         elif kind == "preflight_rejected":
             rejections.append((index, event))
     if not rejections:
-        # Older journals did not record the refusal event; the saved state is
-        # the only available history.
-        return True
+        # A bounded tail can omit an older refusal event.  Attribute a legacy
+        # refusal only when the current paused state independently corroborates
+        # the saved reason; otherwise the supported current state wins.
+        return _legacy_refusal_corroborated(state, rejection)
     if start_index is None:
         starts = [index for index, event in enumerate(records)
                   if event.get("event") == "stage_start"]
         if not starts:
-            return True
+            # No admitted attempt is visible in the bounded tail; only the
+            # saved paused reason may still corroborate the refusal.
+            return _legacy_refusal_corroborated(state, rejection)
         # The displayed attempt fell outside the retained journal window.  Use
         # the newest visible start so an older refusal is still not attributed
         # to the newer attempt.
@@ -26013,7 +26047,11 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
                      "worker_started": False, "model_active": False,
                      "model_calls": (0 if rejection.get("model_calls_counted") is False
                                      else None),
-                     "blocked_by": {"code": code, "reason": detail},
+                     "blocked_by": {"code": code, "reason": detail,
+                                    "attempt": rejection.get("attempt")
+                                               or (started or {}).get("attempt"),
+                                    "job_id": rejection.get("job_id"),
+                                    "path": rejection.get("path")},
                      "statement": ("zero launches · worker not started · blocked by "
                                    + code + (" · " + detail if detail else ""))})
         return view
@@ -26066,8 +26104,9 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
                      "actor_label": (_LAUNCH_ACTOR_LABELS["operator"] if paused
                                      else _LAUNCH_ACTOR_LABELS["nobody"]),
                      "worker_started": launched if job else None,
-                     "next_action": _safe_progress_text(
-                         ended.get("next_action"), 80) or next_action,
+                     # A historical stage_end action is audit evidence; the
+                     # shared attempt-aware decision is the live continuation.
+                     "next_action": next_action,
                      "blocked_by": ({"code": outcome, "reason": reason or
                                      _safe_progress_text(state.get("pause_reason"), 200)}
                                     if paused else None),
@@ -27278,6 +27317,10 @@ def recap_run(run_id, detail="quick"):
         raise ValueError("Recap detail must be 'quick' or 'developer'")
     facts = _recap_facts(folder, state)
     artifacts = _run_scope_artifacts(folder, state)
+    # One attempt-aware continuation for recap, status, stage and the status
+    # line.  A historical stage_end action cannot override live ownership.
+    current_action = (stage_snapshot(folder, state).get("next_action")
+                      or next_action_for(state))
     started_event, ended_event = _last_stage_markers(folder)
     last_stage = ({"stage": started_event.get("stage"),
                    "agent_label": started_event.get("agent_label"),
@@ -27335,12 +27378,12 @@ def recap_run(run_id, detail="quick"):
             "Outstanding: " + (str(state.get("pause_reason") or "; ".join(facts["unknowns"]) or
                                    (facts["findings"][0].get("claim") if facts["findings"] else "none recorded"))[:160]),
             "Usage: " + usage_line(facts["usage"]),
-            "Next: " + next_action_for(state),
+            "Next: " + current_action,
         ]
         if uncertain:
             lines.insert(1, "State is uncertain; this recap reflects persisted evidence only, not live worker state.")
         return {"ok": True, "run_id": run_id, "detail": detail, "current": not uncertain,
-                "text": "\n".join(lines[:12]), "next_action": next_action_for(state),
+                "text": "\n".join(lines[:12]), "next_action": current_action,
                 "artifacts": artifacts,
                 "facts": {"files": facts["files"], "verification": verification_text,
                           "remaining_batches": facts["remaining_batches"],
@@ -27434,12 +27477,12 @@ def recap_run(run_id, detail="quick"):
     if state.get("pause_reason"):
         sections.append(f"- pause: {state['pause_reason']}")
     sections.append(f"- Remaining batches: {facts['remaining_batches']}")
-    sections.append(f"- Next action: {next_action_for(state)}")
+    sections.append(f"- Next action: {current_action}")
     sections.extend(_recap_artifact_lines(artifacts))
     sections.append("\nNote: LLM internal reasoning is never restored; this recap is grounded "
                     "in persisted reports, checkpoints, diffs and verification evidence.")
     return {"ok": True, "run_id": run_id, "detail": detail, "current": not uncertain,
-            "text": "\n".join(sections), "next_action": next_action_for(state),
+            "text": "\n".join(sections), "next_action": current_action,
             "artifacts": artifacts}
 
 
@@ -29178,7 +29221,9 @@ MCP_TOOLS = [
      "task, activity, next) and active job/check. Makes no model calls. Post the status "
      "line on the first read after attach/resume and when its revision changes; identical "
      "polls of a quiet stage are not repeated. `next_action=orchestrator_status` means "
-     "observe the live attempt, not dispatch another stage.",
+     "observe the live attempt, not dispatch another stage. After a host-ended "
+     "turn or contention, reattach here and take the returned action instead of "
+     "resuming or dispatching blindly.",
      "inputSchema": _schema({"run_id": {"type": "string"}}, ["run_id"])},
     {"name": "orchestrator_recap", "description":
      "Deterministic engineering recap from persisted reports, journal, diffs and test "
@@ -29217,7 +29262,8 @@ MCP_TOOLS = [
      "Clears stale retry sessions. Fails closed when ownership is uncertain.",
      "inputSchema": _schema({"run_id": {"type": "string"}}, ["run_id"])},
     {"name": "orchestrator_runs", "description":
-     "List recent durable runs so a new chat can attach to existing work.",
+     "List recent durable runs so a new chat can attach to existing work and "
+     "follow the saved next_action.",
      "inputSchema": _schema({"limit": {"type": "integer", "default": 20}}, [])},
     {"name": "orchestrator_consult", "description":
      "Record the user's exact answer to an explicit plan consultation in the "
