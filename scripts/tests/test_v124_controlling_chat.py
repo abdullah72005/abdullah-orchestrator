@@ -1151,6 +1151,33 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(observed_check["elapsed_seconds"])
         self.assertEqual(check_status["next_action"], "orchestrator_status")
         first_verification = self._state()["verification"]["path"]
+        # A durable historical refusal with its own artifact and journal event
+        # precedes the first successful review.  Resume clears the pause; the
+        # refusal must remain audit evidence, not the live blocker.
+        historical_dir = self.folder / "jobs" / "reviewer-historical"
+        historical_dir.mkdir(parents=True)
+        _append(self.folder, {"event": "stage_start", "stage": "review",
+                              "role": "reviewer", "agent_label": "Reviewer",
+                              "task": "Review the first candidate",
+                              "attempt": "review-historical"})
+        with patch.object(orc._STAGE_CONTEXT, "attempt", "review-historical",
+                          create=True):
+            orc._record_prelaunch_refusal(
+                self.folder, self._state(), historical_dir, {},
+                "reviewer-historical", "reviewer", "reviewer",
+                reason_code="transport_too_large",
+                reasons=["140000 exceeds 129501"])
+        _append(self.folder, {"event": "stage_end", "stage": "review",
+                              "attempt": "review-historical",
+                              "outcome": "blocked",
+                              "error": ("Dispatch not attempted: "
+                                        "140000 exceeds 129501")})
+        historical_artifact = historical_dir / "preflight-rejected.json"
+        self.assertEqual(
+            json.loads(historical_artifact.read_text())["attempt"],
+            "review-historical")
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
         self._stage("review")
         first_review = self._jobs("reviewer")
         self.assertEqual(len(first_review), 1)
@@ -1241,21 +1268,9 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         self.assertNotEqual(first_verification, second_verification)
         self.assertTrue(Path(first_verification).is_file())
         self.assertTrue(Path(second_verification).is_file())
-        # A saved historical refusal whose event fell outside the bounded
-        # journal tail must not mask the freshly verified, runnable review
-        # (incident rows 1341-1352).  The continuation admits exactly one
-        # Review stage and launches exactly one Reviewer job.
-        folder, state = orc.load(self.run_id)
-        state["preflight_rejection"] = {
-            "job_id": "reviewer-historical",
-            "reason_code": "transport_too_large",
-            "reasons": ["130577 exceeds 129501"],
-            "model_calls_counted": False}
-        orc.save(folder, state)
-        _append(self.folder, {"event": "preflight_rejected",
-                              "job_id": "reviewer-historical",
-                              "attempt": "review-historical",
-                              "reason_code": "transport_too_large"})
+        # The historical refusal event is now outside the bounded 200-record
+        # tail.  A freshly verified review is runnable and the continuation
+        # admits exactly one Review stage and one Reviewer job.
         for index in range(210):
             _append(self.folder, {"event": "fixture_history", "index": index})
         attached = self._mcp("orchestrator_status", {"run_id": self.run_id})
@@ -1263,11 +1278,12 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         self.assertIsNone(attached["stage_progress"]["launch"]["blocked_by"])
         self.assertIn("Next: fresh independent review",
                       attached["status_line"]["detail"])
+        self.assertNotIn("140000", attached["status_line"]["text"])
         for detail in ("quick", "developer"):
             recap = self._mcp("orchestrator_recap",
                               {"run_id": self.run_id, "detail": detail})
             self.assertEqual(recap["next_action"], "orchestrator_stage")
-            self.assertNotIn("130577", recap["text"])
+            self.assertNotIn("140000", recap["text"])
         before_reviews = len(self._starts("review"))
         reviewed = self._stage("review")
         self.assertIsNone(reviewed["launch"]["blocked_by"])
@@ -1276,6 +1292,18 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         reviews = self._jobs("reviewer")
         self.assertEqual(len(reviews), 2)
         self.assertNotEqual(reviews[0]["id"], reviews[1]["id"])
+        # The earlier refusal artifact, event and saved state stay readable.
+        self.assertTrue(historical_artifact.is_file())
+        self.assertEqual(
+            json.loads(historical_artifact.read_text())["attempt"],
+            "review-historical")
+        self.assertTrue(any(
+            row.get("event") == "preflight_rejected"
+            and row.get("job_id") == "reviewer-historical"
+            for row in self._journal()))
+        self.assertEqual(
+            self._state()["preflight_rejection"]["reason_code"],
+            "transport_too_large")
         # The acceptance call runs a fresh check before the Architect; the
         # status actor is the Supervisor for that check, then the Architect.
         accept_results = []
@@ -1330,9 +1358,11 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         self.assertNotEqual(implement_starts[0]["attempt"],
                             implement_starts[1]["attempt"])
         review_starts = self._starts("review")
-        self.assertEqual(len(review_starts), 2)
-        self.assertNotEqual(review_starts[0]["attempt"],
-                            review_starts[1]["attempt"])
+        # One historical refused marker plus the two admitted review attempts.
+        self.assertEqual(len(review_starts), 3)
+        self.assertEqual(review_starts[0]["attempt"], "review-historical")
+        self.assertNotEqual(review_starts[1]["attempt"],
+                            review_starts[2]["attempt"])
         accept_starts = self._starts("accept")
         self.assertEqual(len(accept_starts), 2)
         self.assertNotEqual(accept_starts[0]["attempt"],

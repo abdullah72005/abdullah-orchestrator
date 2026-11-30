@@ -25163,6 +25163,11 @@ def next_action_for(state, *, attempt_owner=None):
                 f"{state.get('id')} --role <role> --confirm approve-fallback:{state.get('id')}")
     if status == "uncertain":
         return "orchestrator_reconcile"
+    resume_blocker = _resume_preflight_blocker(state)
+    if resume_blocker:
+        # A denied Resume left a concrete missing decision.  Repeating Resume
+        # would fail identically; surface the exact operator action instead.
+        return "operator: " + resume_blocker["action"]
     if status in {"paused", "blocked", "rate_limited"}:
         return "orchestrator_resume"
     return "orchestrator_stage"
@@ -25814,6 +25819,38 @@ def _legacy_refusal_corroborated(state, rejection):
                for item in evidence)
 
 
+def _resume_preflight_blocker(state):
+    """The structured blocker that currently prevents Resume.
+
+    A denied Resume persists the current reason and the exact missing
+    decision.  While that remains the pause, it is the live blocker even if an
+    older refusal attempt is still the last recorded attempt.
+    """
+    if (state or {}).get("status") not in PAUSED_STATES:
+        return None
+    pause = str((state or {}).get("pause_reason") or "")
+    if "known authority/configuration is still missing" not in pause:
+        return None
+    preflight = (state or {}).get("permission_preflight")
+    if not isinstance(preflight, dict) or preflight.get("ok") is not False:
+        return None
+    missing = preflight.get("missing")
+    if not isinstance(missing, list):
+        return None
+    for item in missing:
+        if not isinstance(item, dict):
+            continue
+        action = item.get("action")
+        if not isinstance(action, str) or not action.strip():
+            continue
+        return {"code": (_safe_progress_text(item.get("kind"), 60)
+                         or "authorization_required"),
+                "reason": _safe_progress_text(pause, 240),
+                "action": _safe_progress_text(action, 200),
+                "role": _safe_progress_text(item.get("role"), 40)}
+    return None
+
+
 def _rejection_is_current(state, *, started=None, ended=None, job=None,
                           records=None):
     """Whether the saved run-wide rejection belongs to the displayed attempt.
@@ -25840,9 +25877,9 @@ def _rejection_is_current(state, *, started=None, ended=None, job=None,
     saved_attempt = rejection.get("attempt")
     if saved_attempt:
         # A refusal that recorded its attempt is current only for that exact
-        # attempt, and only while it still owns the run's blocked state.
+        # attempt and only while the saved reason still owns the paused state.
         return (saved_attempt == attempt_id
-                and state.get("status") in PAUSED_STATES)
+                and _legacy_refusal_corroborated(state, rejection))
     if ended is None and state.get("status") == "running":
         # An active attempt without a job cannot be preflight-blocked.
         return False
@@ -25890,14 +25927,16 @@ def _rejection_is_current(state, *, started=None, ended=None, job=None,
         event_attempt = event.get("attempt")
         if attempt_id and event_attempt:
             if event_attempt == attempt_id:
-                return True
+                # The event belongs to this attempt, but only the current
+                # paused reason can still make it the displayed blocker.
+                return _legacy_refusal_corroborated(state, rejection)
             continue
         if index <= start_index or (end_index is not None and index > end_index):
             continue
         event_job = event.get("job_id")
         if saved_job and event_job and saved_job != event_job:
             continue
-        return True
+        return _legacy_refusal_corroborated(state, rejection)
     return False
 
 
@@ -26085,8 +26124,12 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
         return view
     if ended is not None:
         outcome = _safe_progress_text(ended.get("outcome"), 40) or "complete"
-        reason = _safe_progress_text(ended.get("error"), 200)
-        paused = status in PAUSED_STATES or outcome not in {"complete", "cancelled"}
+        ended_reason = _safe_progress_text(ended.get("error"), 200)
+        current_reason = _safe_progress_text(state.get("pause_reason"), 240)
+        # Only the run's current paused state makes an ended attempt a current
+        # block.  The attempt outcome and error stay audit evidence otherwise.
+        current_block = status in PAUSED_STATES
+        blocker = _resume_preflight_blocker(state)
         if launched:
             statement = "no model is active · stage finished · worker launched"
         elif job:
@@ -26095,21 +26138,33 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
             statement = "no model is active · stage finished · worker launch unknown"
         if outcome not in {"complete", "cancelled"}:
             statement += " · outcome " + outcome
-        if reason:
-            statement += " · " + reason
-        if paused and status:
-            statement += " · run is " + str(status)
-        view.update({"state": "blocked" if paused else "finished",
-                     "actor": "operator" if paused else "nobody",
-                     "actor_label": (_LAUNCH_ACTOR_LABELS["operator"] if paused
+        blocked_by = None
+        if current_block:
+            if blocker:
+                code = blocker["code"]
+                reason = blocker["reason"]
+                blocked_by = {"code": code, "reason": reason,
+                              "action": blocker["action"]}
+                if blocker.get("role"):
+                    blocked_by["role"] = blocker["role"]
+            else:
+                code = outcome if outcome not in {"complete", "cancelled"} else "blocked"
+                reason = current_reason or ended_reason
+                blocked_by = {"code": code, "reason": reason}
+            if reason:
+                statement += " · " + reason
+            if status:
+                statement += " · run is " + str(status)
+        view.update({"state": "blocked" if current_block else "finished",
+                     "actor": "operator" if current_block else "nobody",
+                     "actor_label": (_LAUNCH_ACTOR_LABELS["operator"]
+                                     if current_block
                                      else _LAUNCH_ACTOR_LABELS["nobody"]),
                      "worker_started": launched if job else None,
                      # A historical stage_end action is audit evidence; the
                      # shared attempt-aware decision is the live continuation.
                      "next_action": next_action,
-                     "blocked_by": ({"code": outcome, "reason": reason or
-                                     _safe_progress_text(state.get("pause_reason"), 200)}
-                                    if paused else None),
+                     "blocked_by": blocked_by,
                      "statement": statement})
         return view
     if job_status == "running" and launched:
@@ -26532,6 +26587,7 @@ def status_line(snapshot, state=None):
     blocked = launch.get("blocked_by") or {}
     blocked_reason = _safe_progress_text(
         blocked.get("reason") or blocked.get("code"), 200)
+    blocked_action = _safe_progress_text(blocked.get("action"), 120)
     next_stage = next_preview.get("phase")
     next_role = next_preview.get("role")
     ordinal = total = None
@@ -26667,7 +26723,11 @@ def status_line(snapshot, state=None):
                             + task.rstrip(".") + ".")
     if activity and lifecycle in {"running", "launching", "preparing"}:
         detail_parts.append("Last observed activity: " + activity.rstrip(".") + ".")
-    if lifecycle == "blocked" and blocked_reason:
+    if lifecycle == "blocked" and blocked_action:
+        # The rendered line names the exact protected/operator action; the
+        # structured reason remains available in the payload.
+        detail_parts.append("Blocked: " + blocked_action.rstrip(".") + ".")
+    elif lifecycle == "blocked" and blocked_reason:
         detail_parts.append("Blocked: " + blocked_reason.rstrip(".") + ".")
     detail_parts.append("Next: " + next_phrase + ".")
     detail = " ".join(detail_parts)
@@ -27429,9 +27489,10 @@ def recap_run(run_id, detail="quick"):
         sections.append(f"- {item}")
     for item in implementation.get("tests", [])[:12]:
         sections.append(f"- test note: {item}")
-    if state.get("approved_handoff"):
+    handoff = state.get("approved_handoff")
+    if isinstance(handoff, dict) and handoff.get("execution_restrictions"):
         sections.append("- Approved handoff restrictions: " +
-                        str(state["approved_handoff"].get("execution_restrictions", ""))[:300])
+                        str(handoff.get("execution_restrictions", ""))[:300])
     sections.append("\nUsage and effort:")
     sections.append("- " + usage_line(facts["usage"]))
     sections.append(f"- Plan revision: {facts['plan_revision']}; archived plans: {facts['plan_history']}; invalidated accepted batches: {facts['accepted_history']}")
@@ -29129,9 +29190,16 @@ def recovery_classification(state, *, attempt_owner=None):
                 "next_action": "orchestrator_resume",
                 "reason": reason or "A supported recoverable state; resume without asking"}
     if str(action).startswith("operator:"):
+        if "authorize-route" in str(action):
+            label = "operator:authorize-route"
+        elif "approve-fallback" in str(action):
+            label = "operator:approve-fallback"
+        else:
+            label = str(action)
         return {"class": "human_authorization", "bounded": True,
-                "next_action": "operator:approve-fallback",
-                "reason": "A fallback route needs separate human authorization"}
+                "next_action": label,
+                "reason": str(state.get("pause_reason") or
+                              "A scoped human authorization is required")}
     return {"class": "advance", "bounded": True,
             "next_action": action or "orchestrator_stage",
             "reason": "No intervention is required; continue automatically"}

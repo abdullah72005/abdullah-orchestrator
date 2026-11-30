@@ -671,17 +671,73 @@ class ReviewerPacketProofTests(ReleaseFixture):
     def test_review_refuses_when_verbatim_requirements_exceed_transport(self):
         state = json.loads(json.dumps(self.state))
         state["goal"] = "Ω" * orc._arg_string_limit()
-        run = self.root / "mandatory-overflow"
-        run.mkdir()
+        run = self.linked_run
+        run.mkdir(parents=True, exist_ok=True)
         orc.atomic_json(run / "control.json", {"action": "run"})
+        # An older refusal stays durable audit evidence when the real
+        # production boundary records the new oversized handoff.
+        old_dir = run / "jobs" / "reviewer-old"
+        old_dir.mkdir(parents=True)
+        old_artifact = old_dir / "preflight-rejected.json"
+        old_artifact.write_text(json.dumps({
+            "reason_code": "transport_too_large", "attempt": "review-old",
+            "job_id": "reviewer-old", "reasons": ["130577 exceeds 129501"]}))
+        old_bytes = old_artifact.read_bytes()
+        state["preflight_rejection"] = {
+            "job_id": "reviewer-old", "attempt": "review-old",
+            "reason_code": "transport_too_large",
+            "reasons": ["130577 exceeds 129501"],
+            "model_calls_counted": False}
+        verification_path = Path(state["verification"]["path"])
+        verification_before = verification_path.read_bytes()
         orc.save(run, state)
-        with self._review_spawn_boundary(state) as spawn:
-            with self.assertRaisesRegex(RuntimeError, "mandatory handoff context"):
+        with (run / orc.JOURNAL_FILE).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "event": "stage_start", "stage": "review", "role": "reviewer",
+                "agent_label": "Reviewer", "task": "Review the candidate",
+                "attempt": "review-overflow"}) + "\n")
+        with self._review_spawn_boundary(state) as spawn, \
+                patch.object(orc._STAGE_CONTEXT, "attempt",
+                             "review-overflow", create=True):
+            with self.assertRaisesRegex(RuntimeError,
+                                        "mandatory handoff context"):
                 orc.advance(run, state, self.cfg)
         spawn.assert_not_called()
-        self.assertEqual(state["preflight_rejection"]["reason_code"],
-                         "transport_too_large")
+        rejection = state["preflight_rejection"]
+        self.assertEqual(rejection["reason_code"], "transport_too_large")
+        self.assertEqual(rejection["attempt"], "review-overflow")
+        job_id = rejection["job_id"]
+        self.assertRegex(job_id, r"^[0-9a-f]{12}$")
+        artifact = Path(rejection["path"])
+        self.assertEqual(artifact.name, "preflight-rejected.json")
+        self.assertEqual(artifact.parent.name, f"reviewer-{job_id}")
+        self.assertEqual(artifact.parent.parent, run / "jobs")
+        self.assertEqual(json.loads(artifact.read_text())["attempt"],
+                         "review-overflow")
+        reason_text = "; ".join(rejection["reasons"])
+        self.assertIn("Essential handoff context exceeds", reason_text)
+        self.assertRegex(reason_text, r"limit \d+ chars, \d+ bytes")
+        self.assertIn("UTF-8 bytes", reason_text)
+        # The older artifact and the fixture verification survive untouched.
+        self.assertEqual(old_artifact.read_bytes(), old_bytes)
+        self.assertEqual(verification_path.read_bytes(), verification_before)
         self.assertFalse(state.get("active_job"))
+        status = orc.status_run(state["id"])
+        launch = status["stage_progress"]["launch"]
+        self.assertEqual(status["next_action"], "orchestrator_resume")
+        self.assertEqual(launch["state"], "blocked")
+        self.assertEqual(launch["model_calls"], 0)
+        self.assertEqual(launch["blocked_by"]["code"], "transport_too_large")
+        self.assertEqual(launch["blocked_by"]["attempt"], "review-overflow")
+        self.assertEqual(launch["blocked_by"]["job_id"], job_id)
+        self.assertEqual(launch["blocked_by"]["path"], str(artifact))
+        self.assertIn("zero launches", launch["statement"])
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(state["id"], detail=detail)
+            self.assertEqual(recap["next_action"], "orchestrator_resume")
+            self.assertIn("Essential handoff context exceeds", recap["text"])
+        self.assertIn("Essential handoff context exceeds",
+                      status["status_line"]["detail"])
 
     def test_corrupted_reference_refuses_before_spawn(self):
         package, projection = self._admit()

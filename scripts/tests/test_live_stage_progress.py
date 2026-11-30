@@ -1508,7 +1508,9 @@ class LaunchEvidenceTests(ProgressFixture):
         old_ended = next(row for row in records
                          if row.get("event") == "stage_end"
                          and row.get("attempt") == "attempt-old")
-        self.assertTrue(orc._rejection_is_current(
+        # The old attempt produced the refusal, but the run's current pause
+        # names a different blocker, so it is no longer the live diagnosis.
+        self.assertFalse(orc._rejection_is_current(
             state, started=old_started, ended=old_ended, records=records))
         launch = self.snapshot()["launch"]
         self.assertEqual(launch["state"], "blocked", launch)
@@ -1643,6 +1645,145 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertEqual(json.loads(
             (newdir / "preflight-rejected.json").read_text())["attempt"],
             "new-review")
+
+    def _historical_reviewer_refusal(self, *, attempt="review-attempt",
+                                     legacy=False):
+        """Durable refusal state, event and artifact for an earlier review."""
+        artifact = self.folder / "jobs" / "reviewer-historical" / \
+            "preflight-rejected.json"
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        record = {"kind": "reviewer", "job_id": "reviewer-historical",
+                  "role": "reviewer", "decision": "preflight_rejected",
+                  "reason_code": "transport_too_large",
+                  "reasons": ["140000 exceeds 129501"],
+                  "active_job_created": False, "model_calls_counted": False,
+                  "path": str(artifact)}
+        if not legacy:
+            record["attempt"] = attempt
+        artifact.write_text(json.dumps(record))
+        self.synthetic_start(attempt=attempt, stage="review", role="reviewer")
+        event = {"event": "preflight_rejected",
+                 "job_id": "reviewer-historical",
+                 "reason_code": "transport_too_large",
+                 "reasons": ["140000 exceeds 129501"]}
+        if not legacy:
+            event["attempt"] = attempt
+        _append(self.folder, event)
+        _append(self.folder, {"event": "stage_end", "stage": "review",
+                              "attempt": attempt, "outcome": "blocked",
+                              "error": ("Dispatch not attempted: "
+                                        "140000 exceeds 129501"),
+                              "next_action": "orchestrator_resume"})
+        self._rewrite(
+            status="blocked", phase="review",
+            pause_reason="Dispatch not attempted: 140000 exceeds 129501",
+            active_job=None, active_check=None,
+            preflight_rejection=record)
+        return artifact
+
+    def _reviewer_grant_route(self):
+        return {"provider": "opencode",
+                "model": "opencode-go/deepseek-v4.1-flash",
+                "billing": "api", "effort": "high"}
+
+    def _assert_permission_block_is_current(self):
+        status = orc.status_run(self.run_id)
+        action = status["next_action"]
+        self.assertTrue(action.startswith("operator:"), status)
+        self.assertIn("authorize-route", action)
+        for value in (status["next"]["action"],
+                      status["stage_progress"]["next_action"],
+                      status["progression"]["next_action"]):
+            self.assertEqual(value, action)
+        self.assertEqual(status["recovery_classification"]["next_action"],
+                         "operator:authorize-route")
+        launch = status["stage_progress"]["launch"]
+        self.assertEqual(launch["state"], "blocked")
+        self.assertEqual(launch["blocked_by"]["code"], "route_grant")
+        self.assertIn("authorize-route", launch["blocked_by"]["action"])
+        self.assertIn("Resume not started", launch["blocked_by"]["reason"])
+        line = status["status_line"]
+        self.assertEqual(line["lifecycle"], "blocked")
+        self.assertIn("authorize-route", line["detail"])
+        self.assertNotIn("140000", line["text"])
+        self.assertNotIn("transport_too_large", line["text"])
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertEqual(recap["next_action"], action)
+            self.assertIn("authorize-route", recap["text"])
+            self.assertNotIn("140000", recap["text"])
+        folder, state = orc.load(self.run_id)
+        payload = orc.stage_payload(folder, state, "review", "reviewer",
+                                    "Review the candidate", "A verdict", 1.0)
+        self.assertEqual(payload["next_action"], action)
+        self.assertEqual(payload["launch"]["blocked_by"]["code"], "route_grant")
+        self.assertNotIn("140000", json.dumps(payload["launch"]))
+        # The refused Reviewer dispatch never ran.
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
+
+    def _assert_runnable_review_after_resume(self, artifact):
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["status"], "running")
+        self.assertEqual(status["next_action"], "orchestrator_stage")
+        launch = status["stage_progress"]["launch"]
+        self.assertEqual(launch["state"], "finished")
+        self.assertIsNone(launch["blocked_by"])
+        self.assertEqual(launch["next_action"], "orchestrator_stage")
+        self.assertNotIn("140000", json.dumps(launch))
+        line = status["status_line"]
+        self.assertEqual(line["lifecycle"], "finished")
+        self.assertIn("Next: fresh independent review", line["detail"])
+        self.assertNotIn("transport_too_large", line["text"])
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertEqual(recap["next_action"], "orchestrator_stage")
+            self.assertNotIn("140000", recap["text"])
+        # The historical artifact, event and saved refusal stay readable.
+        self.assertTrue(artifact.is_file())
+        self.assertEqual(json.loads(artifact.read_text())["reason_code"],
+                         "transport_too_large")
+        self.assertTrue(any(
+            row.get("event") == "preflight_rejected"
+            and row.get("job_id") == "reviewer-historical"
+            for row in _records(self.folder)))
+        self.assertEqual(orc.load(self.run_id)[1]["preflight_rejection"]
+                         ["reason_code"], "transport_too_large")
+
+    def test_attempt_bound_refusal_yields_to_a_denied_resume_blocker(self):
+        self._historical_reviewer_refusal(legacy=False)
+        self._rewrite(model_routes={"reviewer": self._reviewer_grant_route()})
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        self.assertIn("Resume not started",
+                      orc.load(self.run_id)[1]["pause_reason"])
+        self._assert_permission_block_is_current()
+        # Resolving the exact gate lets the same run proceed.
+        self._rewrite(model_routes={})
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+        self.assertEqual(orc.status_run(self.run_id)["next_action"],
+                         "orchestrator_stage")
+
+    def test_attempt_bound_refusal_does_not_block_a_successful_resume(self):
+        artifact = self._historical_reviewer_refusal(legacy=False)
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+        self._assert_runnable_review_after_resume(artifact)
+
+    def test_legacy_refusal_yields_to_a_denied_resume_blocker(self):
+        self._historical_reviewer_refusal(legacy=True)
+        self._rewrite(model_routes={"reviewer": self._reviewer_grant_route()})
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        self._assert_permission_block_is_current()
+
+    def test_legacy_refusal_does_not_block_a_successful_resume(self):
+        artifact = self._historical_reviewer_refusal(legacy=True)
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+        self._assert_runnable_review_after_resume(artifact)
 
     def test_expired_check_owner_is_reconciled_not_observed(self):
         commands = [["python3", "-m", "unittest"]]
