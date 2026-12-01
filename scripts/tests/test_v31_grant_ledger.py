@@ -65,12 +65,15 @@ class GrantLedgerTests(unittest.TestCase):
             spec["fallback"] = fallback
         return spec
 
-    def grant(self, route, count=1, attestation="reviewed api endpoint"):
+    def grant(self, route, count=1, attestation="reviewed api endpoint",
+              selected_route=None):
         entry = {"id": "grant-explorer", "role": "explorer",
                  "route_sha256": orc.route_authorization_sha(route),
                  "max_dispatches": count, "used": 0,
                  "attestation": attestation, "actor": {"user": "tester"},
                  "at": orc.now(), "run_id": "test-run00"}
+        if selected_route:
+            entry["selected_route"] = selected_route
         response = orc.register_route_grant(self.rundir, entry)
         self.state.setdefault("route_authorizations", []).append(entry)
         orc.save(self.rundir, self.state)
@@ -267,7 +270,7 @@ class GrantLedgerTests(unittest.TestCase):
         route = orc.model_route(self.cfg, "codex", "explorer",
                                 project=self.project)
         self.state.update(model_routes={"explorer": route})
-        self.grant(route["fallback_route"])
+        self.grant(route["fallback_route"], selected_route="fallback")
         orc.save(self.rundir, self.state)
         with patch.object(orc.sys, "stdin", FakeTTY()):
             orc.approve_worker_fallback_run(
@@ -294,7 +297,7 @@ class GrantLedgerTests(unittest.TestCase):
         route = orc.model_route(self.cfg, "codex", "explorer",
                                 project=self.project)
         self.state.update(model_routes={"explorer": route})
-        self.grant(route["fallback_route"])
+        self.grant(route["fallback_route"], selected_route="fallback")
         orc.save(self.rundir, self.state)
         with patch.object(orc.sys, "stdin", FakeTTY()):
             orc.approve_worker_fallback_run(

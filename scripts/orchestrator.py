@@ -3858,6 +3858,61 @@ def _fallback_approval_action(state, role):
             f"--role {role} --confirm approve-worker-fallback:{run_id}")
 
 
+def _host_fallback_approval_action(state, role):
+    """Exact existing host-fallback approval command and typed confirmation."""
+    run_id = state.get("id", "<run>")
+    return (f"orchestrator.py approve-fallback {run_id} "
+            f"--role {role} --confirm approve-fallback:{run_id}")
+
+
+def _fallback_authorization_slot(state, role):
+    """Which recorded one-shot fallback approval owns the pending selection.
+
+    Mirrors ``_pending_fallback_route`` and the dispatch boundary: an existing
+    host approval is always selected before a configured worker fallback, even
+    when both records name the same role.
+    """
+    state = state or {}
+    host = state.get("fallback_authorization")
+    if isinstance(host, dict) and host.get("role") == role:
+        return "host"
+    worker = state.get("worker_fallback_authorization")
+    if isinstance(worker, dict) and worker.get("role") == role:
+        return "worker"
+    return None
+
+
+def _host_fallback_approval_prerequisite(state, role):
+    """Why the exact host approval entry point cannot run yet, if any."""
+    if state.get("active_job") or state.get("active_check"):
+        return "reconcile the in-flight operation before authorizing a fallback"
+    status = state.get("status")
+    if status not in {"rate_limited", "blocked"}:
+        return ("fallback approval is only accepted after a real model "
+                f"failure/blocker; current status is {status or 'unknown'}")
+    expected = (STAGES.get(state.get("phase")) or {}).get("role")
+    if role != expected:
+        return (f"stage {state.get('phase') or 'unknown'} needs role "
+                f"{expected or 'none'}; got {role}")
+    return None
+
+
+def _fallback_requirement_action(state, role):
+    """Exact action for one pending fallback slot, or its prerequisite.
+
+    The selected slot decides which approval is validated and consumed.  A host
+    approval that the existing entry point would reject advertises the blocking
+    prerequisite instead of an unusable command.
+    """
+    slot = _fallback_authorization_slot(state, role)
+    if slot == "host":
+        prerequisite = _host_fallback_approval_prerequisite(state, role)
+        if prerequisite:
+            return slot, prerequisite, False
+        return slot, _host_fallback_approval_action(state, role), True
+    return slot, _fallback_approval_action(state, role), True
+
+
 def _route_grant_action(state, role, route, *, fallback=False):
     """Exact authorize-route command, including the CLI's typed confirmation."""
     run_id = state.get("id", "<run>")
@@ -4352,9 +4407,18 @@ def _reservation_expectation_problem(reservation, expectation, state, role, sha,
     return None
 
 
+def _grant_selected_route(entry):
+    """The explicit slot a durable grant belongs to; legacy records are primary."""
+    return (entry or {}).get("selected_route") or "primary"
+
+
 def route_authorization_status(state, role, route, *, run_dir=None,
-                               reservation=None):
-    """Return the active human grant matching role, run and exact route.
+                               reservation=None, selected_route=None):
+    """Return the active human grant matching role, run, slot and exact route.
+
+    The explicit ``selected_route`` slot (``primary`` by default) is part of the
+    lookup: identical route material on the primary and fallback slots never
+    shares a grant.  Legacy primary grants without a recorded slot stay valid.
 
     With ``reservation`` (an exact preassigned admission identity), only that
     held slot may authorize the dispatch.  It must still match the run, role,
@@ -4362,6 +4426,7 @@ def route_authorization_status(state, role, route, *, run_dir=None,
     slot is denied instead of silently consuming another.
     """
     sha = route_authorization_sha(route)
+    slot = selected_route or "primary"
     if route.get("provider") == "opencode":
         pinned = route.get("routing_fingerprint")
         if not isinstance(pinned, str) or not re.fullmatch(r"[0-9a-f]{64}", pinned):
@@ -4379,6 +4444,8 @@ def route_authorization_status(state, role, route, *, run_dir=None,
     reservation_problem = None
     for entry in reversed(state.get("route_authorizations", [])):
         if entry.get("role") != role or entry.get("route_sha256") != sha:
+            continue
+        if _grant_selected_route(entry) != slot:
             continue
         generation = _role_generation(state, role)
         if not _route_entry_generation_current(state, entry):
@@ -4431,7 +4498,7 @@ def route_authorization_status(state, role, route, *, run_dir=None,
 def route_preflight(role, route, cfg=None, project=None, state=None, *,
                     run_dir=None, deadline=None, prepared=None, cancel=None,
                     dialect=None, ownership=None, version=None,
-                    reservation=None):
+                    reservation=None, selected_route=None):
     """Classify billing and reject unapproved routing before any dispatch.
 
     This is a deterministic application-level policy check.  It neither proves
@@ -4491,7 +4558,8 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
         # Explicit API/usage billing for a strong host requires a human grant,
         # and an environment variable is never consent.
         authorization = route_authorization_status(
-            state, role, route, run_dir=run_dir, reservation=reservation)
+            state, role, route, run_dir=run_dir, reservation=reservation,
+            selected_route=selected_route)
         result["authorization"] = authorization
         if not authorization["authorized"]:
             result["reasons"].append(
@@ -4603,7 +4671,8 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
     if billing in {"subscription", "free", "local"}:
         try:
             authorization = route_authorization_status(
-                state, role, route, run_dir=run_dir, reservation=reservation)
+                state, role, route, run_dir=run_dir, reservation=reservation,
+                selected_route=selected_route)
         except RuntimeError as exc:
             result["reasons"].append(str(exc))
             return result
@@ -4638,7 +4707,8 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
     # api or unknown remote billing
     try:
         authorization = route_authorization_status(
-            state, role, route, run_dir=run_dir, reservation=reservation)
+            state, role, route, run_dir=run_dir, reservation=reservation,
+            selected_route=selected_route)
     except RuntimeError as exc:
         result["reasons"].append(str(exc))
         return result
@@ -4659,7 +4729,7 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
 
 def reserve_route_grant(state, run_dir, role, route, *, reservation_id=None,
                         job_kind=None, cfg=None, deadline=None, cancel=None,
-                        state_dir=None, metadata=None):
+                        state_dir=None, metadata=None, selected_route=None):
     """Atomically consume one grant before spawn; never auto-refund a crash.
 
     ``run_dir`` remains the shared grant-ledger location.  ``state_dir`` lets a
@@ -4679,12 +4749,14 @@ def reserve_route_grant(state, run_dir, role, route, *, reservation_id=None,
             raise RuntimeError(OPENCODE_ROUTE_UNBOUND_GUIDANCE)
     reservation_id = reservation_id or uuid.uuid4().hex[:12]
     sha = route_authorization_sha(route)
+    slot = selected_route or "primary"
     owner = _grant_entry_owning_reservation(
         state, run_dir, role, route, reservation_id)
     entries = [owner] if owner is not None else list(
         reversed(state.get("route_authorizations", [])))
     for entry in entries:
         if (entry.get("role") == role and entry.get("route_sha256") == sha
+                and _grant_selected_route(entry) == slot
                 and _route_entry_generation_current(state, entry)):
             used, grant = _reserve_in_ledger(
                 run_dir, entry, reservation_id, role, sha, cfg=cfg,
@@ -4706,15 +4778,18 @@ def reserve_route_grant(state, run_dir, role, route, *, reservation_id=None,
 
 def release_route_grant(state, run_dir, role, route, reason, *, reservation_id=None,
                         cfg=None, deadline=None, cancel=None, state_dir=None,
-                        proven_no_exec=False):
+                        proven_no_exec=False, selected_route=None):
     """Release only a reservation whose launch was proven never attempted."""
     sha = route_authorization_sha(route)
+    slot = selected_route or "primary"
     owner = _grant_entry_owning_reservation(
         state, run_dir, role, route, reservation_id)
     entries = [owner] if owner is not None else list(
         reversed(state.get("route_authorizations", [])))
     for entry in entries:
         if (entry.get("role") == role and entry.get("route_sha256") == sha
+                and (owner is not None
+                     or _grant_selected_route(entry) == slot)
                 and _route_entry_generation_current(state, entry)):
             used, grant = _release_in_ledger(
                 run_dir, entry, reservation_id, reason, cfg=cfg,
@@ -4730,7 +4805,8 @@ def release_route_grant(state, run_dir, role, route, reason, *, reservation_id=N
 
 def _release_exact_held_reservation(state, run_dir, role, route, reservation_id,
                                     expectation, reason, *, cfg=None,
-                                    deadline=None, state_dir=None):
+                                    deadline=None, state_dir=None,
+                                    selected_route=None):
     """Refund only the exact held slot this launch was admitted to use."""
     if not reservation_id:
         return None
@@ -4759,19 +4835,22 @@ def _release_exact_held_reservation(state, run_dir, role, route, reservation_id,
         return release_route_grant(
             state, run_dir, role, route, reason,
             reservation_id=reservation_id, cfg=cfg, deadline=deadline,
-            state_dir=state_dir)
+            state_dir=state_dir, selected_route=selected_route)
     except (RuntimeError, ValueError, GrantLedgerTimeout):
         return None
 
 
 def mark_route_grant_launched(state, run_dir, role, route, *, reservation_id,
-                              metadata=None, cfg=None, deadline=None):
+                              metadata=None, cfg=None, deadline=None,
+                              selected_route=None):
     """Durably mark the exact preassigned slot as launched before spawn."""
     if not reservation_id or not isinstance(state, dict):
         return None
     sha = route_authorization_sha(route)
+    slot = selected_route or "primary"
     for entry in reversed(state.get("route_authorizations", [])):
         if (entry.get("role") != role or entry.get("route_sha256") != sha
+                or _grant_selected_route(entry) != slot
                 or not _route_entry_generation_current(state, entry)):
             continue
         try:
@@ -10815,8 +10894,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     authorization_state = grant_state or state
     pinned = ((authorization_state or {}).get("model_routes") or {}).get(role)
     route = copy.deepcopy(route or pinned or model_route(cfg, host, role, project=project))
+    fallback_slot = _fallback_authorization_slot(authorization_state, role)
     fallback = authorization_state.get("fallback_authorization") if authorization_state else None
-    if fallback and fallback.get("role") == role:
+    host_fallback_selected = fallback_slot == "host" and isinstance(fallback, dict)
+    if host_fallback_selected:
         selected = ((authorization_state or {}).get("host_fallback_route")
                     or (cfg.get("fallback") or {}).get(host) or {})
         if not selected.get("model"):
@@ -10841,14 +10922,17 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     worker_fallback = (authorization_state.get("worker_fallback_authorization")
                        if authorization_state else None)
     configured_fallback = route.get("fallback_route")
-    if not isinstance(configured_fallback, dict) and worker_fallback:
+    if (not host_fallback_selected and not isinstance(configured_fallback, dict)
+            and worker_fallback):
         # The persisted pin owns the configured fallback slot even when a
         # caller hands over a primary route view without it.  Never let that
         # omission silently dispatch the primary past pending consent.
         if isinstance(pinned, dict):
             configured_fallback = pinned.get("fallback_route")
     fallback_selected = False
-    if (worker_fallback and worker_fallback.get("role") == role
+    # The host slot is always selected first.  An unselected worker approval is
+    # never validated, never replaces the selected route and never spent.
+    if (fallback_slot == "worker" and worker_fallback
             and isinstance(configured_fallback, dict)):
         if (worker_fallback.get("route_sha256")
                 == route_authorization_sha(configured_fallback)):
@@ -10872,6 +10956,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         else:
             raise RuntimeError(
                 "Worker fallback authorization does not match the configured exact route")
+    route_slot = ("fallback" if (host_fallback_selected or fallback_selected)
+                  else "primary")
     strong = route["provider"] in set(CONTROLLING_HOSTS)
     if role == "architect" and kind in {"decision", "diagnose", "integration"}:
         # Acceptance and consequential diagnosis are always protected High
@@ -10946,7 +11032,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         role, route, cfg, project, authorization_state,
         run_dir=authoritative_dir, deadline=deadline, prepared=launch,
         cancel=(lambda: _run_cancel_requested(control_dir)),
-        ownership=ownership, reservation=reservation_expectation)
+        ownership=ownership, reservation=reservation_expectation,
+        selected_route=route_slot)
     if not preflight["ok"]:
         archive.mkdir(parents=True, exist_ok=True)
         rejection_path = archive / f"preflight-{job_id}.json"
@@ -10978,7 +11065,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 authorization_state, authoritative_dir, role, route,
                 ledger_reservation_id, reservation_expectation,
                 "preflight rejected before the admitted launch",
-                cfg=cfg, deadline=deadline, state_dir=grant_state_dir)
+                cfg=cfg, deadline=deadline, state_dir=grant_state_dir,
+                selected_route=route_slot)
         if state is not None:
             state["preflight_rejection"] = {
                 **rejection, "path": str(rejection_path)}
@@ -11027,6 +11115,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 authorization_state, grant_dir or run_dir, role, route,
                 reservation_id=ledger_reservation_id, job_kind=kind, cfg=cfg,
                 deadline=deadline, state_dir=grant_state_dir,
+                selected_route=route_slot,
                 cancel=(lambda: _run_cancel_requested(control_dir)),
                 metadata={"run_id": ((state or {}).get("parent_run_id")
                                      or (state or {}).get("id")
@@ -11421,12 +11510,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             + f" (diagnostic: {rejection_path})")
     spent_fallback = None
     spent_worker_fallback = None
-    if ((fallback and fallback.get("role") == role
-         and authorization_state.get("fallback_authorization"))
-            or fallback_selected):
+    if host_fallback_selected or fallback_selected:
         # The exact selected route passed preflight, identity recheck and the
-        # transport gate. Only now is one-shot consent actually spent.
-        if fallback and fallback.get("role") == role:
+        # transport gate. Only now is that slot's one-shot consent actually spent.
+        if host_fallback_selected:
             spent_fallback = copy.deepcopy(
                 authorization_state.get("fallback_authorization"))
             authorization_state["fallback_authorization"] = None
@@ -11459,6 +11546,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         marked = mark_route_grant_launched(
             authorization_state, authoritative_dir, role, route,
             reservation_id=ledger_reservation_id,
+            selected_route=route_slot,
             metadata={"run_id": ((state or {}).get("parent_run_id")
                                  or (state or {}).get("id")
                                  if isinstance(state, dict) else None),
@@ -20306,14 +20394,21 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
                 add(executable, blocking)
         if fallback_route is not None or fallback_problem is not None:
             if fallback_problem is not None:
-                add({
+                slot, action, operator = _fallback_requirement_action(state, role)
+                item = {
                     "kind": "fallback_authorization", "role": role,
-                    "selected_route": "fallback",
-                    "action": _fallback_approval_action(state, role),
+                    "selected_route": slot or "fallback",
+                    "action": action,
                     "reason": fallback_problem,
                     "resolution": ("Approve the exact configured fallback route "
                                    "for one dispatch; the approval itself is not a "
-                                   "billing grant.")}, blocking)
+                                   "billing grant.")}
+                if not operator:
+                    item["operator"] = False
+                    item["resolution"] = ("Resolve this prerequisite first; no "
+                                          "fallback approval can be recorded at "
+                                          "this boundary.")
+                add(item, blocking)
                 continue
             fallback_executable = _route_executable_problem(role, fallback_route)
             if fallback_executable:
@@ -20325,7 +20420,8 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             if _route_grant_required(route):
                 try:
                     primary_authorization = route_authorization_status(
-                        state, role, route, run_dir=ledger_dir)
+                        state, role, route, run_dir=ledger_dir,
+                        selected_route="primary")
                 except (RuntimeError, ValueError) as exc:
                     primary_authorization = {"authorized": False,
                                              "reason": str(exc)}
@@ -20343,7 +20439,8 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             if _route_grant_required(fallback_route):
                 try:
                     fallback_authorization = route_authorization_status(
-                        state, role, fallback_route, run_dir=ledger_dir)
+                        state, role, fallback_route, run_dir=ledger_dir,
+                        selected_route="fallback")
                 except (RuntimeError, ValueError) as exc:
                     fallback_authorization = {"authorized": False,
                                               "reason": str(exc)}
@@ -20374,7 +20471,8 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             continue
         try:
             authorization = route_authorization_status(
-                state, role, route, run_dir=ledger_dir)
+                state, role, route, run_dir=ledger_dir,
+                selected_route="primary")
         except (RuntimeError, ValueError) as exc:
             authorization = {"authorized": False, "reason": str(exc)}
         if not authorization.get("authorized"):
@@ -26074,6 +26172,7 @@ def _current_preflight_requirement(state, item, folder):
         except (OSError, ValueError, KeyError, TypeError,
                 subprocess.SubprocessError) as exc:
             route, problem = None, str(exc)
+        slot, action, operator = _fallback_requirement_action(state, role)
         if route is not None and not problem:
             # The exact one-shot approval is recorded; do not advertise it again.
             # Continue with the next recorded fallback prerequisite without a
@@ -26091,7 +26190,8 @@ def _current_preflight_requirement(state, item, folder):
             if _route_grant_required(route):
                 try:
                     authorization = route_authorization_status(
-                        state, role, route, run_dir=folder)
+                        state, role, route, run_dir=folder,
+                        selected_route="fallback")
                 except (RuntimeError, ValueError) as exc:
                     authorization = {"authorized": False, "reason": str(exc)}
                 if not authorization.get("authorized"):
@@ -26104,13 +26204,16 @@ def _current_preflight_requirement(state, item, folder):
                                    "the pending fallback route requires a "
                                    "matching exact-route grant")}
             return None
-        return {
+        requirement = {
             "kind": "fallback_authorization", "role": role,
-            "selected_route": "fallback",
-            "action": _fallback_approval_action(state, role),
+            "selected_route": slot or "fallback",
+            "action": action,
             "reason": (_safe_progress_text(problem, 240)
                        or _safe_progress_text(item.get("reason"), 240)
                        or "the configured worker fallback needs explicit approval")}
+        if not operator:
+            requirement["operator"] = False
+        return requirement
     if kind not in {"route_binding", "route_grant"}:
         return item
     role = item.get("role")
@@ -26157,7 +26260,8 @@ def _current_preflight_requirement(state, item, folder):
                     "reason": binding_problem}
     try:
         authorization = route_authorization_status(
-            state, role, route, run_dir=folder)
+            state, role, route, run_dir=folder,
+            selected_route="fallback" if fallback else "primary")
     except (RuntimeError, ValueError) as exc:
         authorization = {"authorized": False, "reason": str(exc)}
     if authorization.get("authorized"):
@@ -26209,8 +26313,11 @@ def _resume_preflight_blocker(state, folder=None):
             continue
         kind = _safe_progress_text(current.get("kind"), 60) or \
             "authorization_required"
+        operator = current.get("operator")
+        if operator is None:
+            operator = kind in PREFLIGHT_OPERATOR_KINDS
         return {"code": kind,
-                "operator": kind in PREFLIGHT_OPERATOR_KINDS,
+                "operator": bool(operator),
                 "reason": (_safe_progress_text(current.get("reason"), 240)
                            or _safe_progress_text(pause, 240)),
                 "action": _supervisor_action_text(action),
@@ -28844,7 +28951,9 @@ def _switch_proposal(state, cfg, role, spec, *, allow_unverified=False,
     confirmation = f"switch-role:{state.get('id')}:{role}:{proposal_sha[:12]}"
     try:
         preflight = route_preflight(role, proposed, cfg, Path(state["project"]),
-                                    state)
+                                    state,
+                                    selected_route=("fallback" if fallback
+                                                    else "primary"))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         preflight = {"ok": False, "reasons": [exc.__class__.__name__],
                      "classification": "preflight_error",

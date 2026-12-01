@@ -7,6 +7,7 @@ recorded instead of repeating a stale action.
 """
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -105,8 +106,29 @@ class FallbackAuthorityTests(progress.ProgressFixture):
                 f"--role reviewer --fallback --confirm "
                 f"authorize-route:{self.run_id}")
 
+    def _host_approval(self, *, sha=None):
+        return {"role": "reviewer", "route_sha256": sha or "2" * 64,
+                "role_generation": 0, "approved_at": orc.now(),
+                "limit": "one dispatch"}
+
+    def _host_fallback_route(self):
+        return {"model": "gpt-5.1-codex-fallback", "effort": "high"}
+
+    def _host_approval_action(self, role="reviewer"):
+        return (f"operator: orchestrator.py approve-fallback {self.run_id} "
+                f"--role {role} "
+                f"--confirm approve-fallback:{self.run_id}")
+
+    def _record_host_approval(self):
+        with patch.object(orc, "require_human_operator",
+                          return_value={"actor": "tester", "method": "test"}):
+            return orc.approve_fallback_run(
+                self.run_id, "reviewer",
+                confirmation=f"approve-fallback:{self.run_id}")
+
     def _assert_public_action(self, action):
         token = ("approve-worker-fallback" if "approve-worker-fallback" in action
+                 else "approve-fallback" if "approve-fallback" in action
                  else "authorize-route" if "authorize-route" in action else None)
         status = orc.status_run(self.run_id)
         self.assertEqual(status["next_action"], action)
@@ -349,3 +371,158 @@ class FallbackAuthorityTests(progress.ProgressFixture):
         self.assertFalse(any(
             row.get("activity") == "worker_launched"
             for row in _records(self.folder)))
+
+    def test_stale_host_consent_wins_resume_and_dispatch(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback = self._bound_reviewer_route(effort="high")
+        self._fallback_boundary(
+            primary=primary, fallback=fallback,
+            approval=self._approval(fallback))
+        self._rewrite(host="codex",
+                      host_fallback_route=self._host_fallback_route(),
+                      fallback_authorization=self._host_approval())
+
+        # Resume validates the host slot first and names its exact entry point.
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["next_action"], self._host_approval_action())
+        self.assertNotIn("approve-worker-fallback", status["next_action"])
+        missing = orc.load(self.run_id)[1]["permission_preflight"]["missing"]
+        self.assertTrue(any(item.get("kind") == "fallback_authorization"
+                            and item.get("selected_route") == "host"
+                            for item in missing), missing)
+
+        # The existing host approval entry point records fresh consent and
+        # advances without touching the still-selected worker approval.
+        recorded = self._record_host_approval()
+        self.assertEqual(recorded["status"], "running")
+        folder, state = orc.load(self.run_id)
+        selected, problem = orc._pending_fallback_route(
+            state, "reviewer", self.cfg, self.project)
+        self.assertIsNone(problem)
+        self.assertEqual(selected["model"], "gpt-5.1-codex-fallback")
+        self.assertIsInstance(state.get("worker_fallback_authorization"), dict)
+
+        # Dispatch keeps the same host slot and spends only its one-shot consent.
+        captured = []
+
+        def fake_preflight(role, route, cfg=None, project=None, state=None,
+                           **kwargs):
+            captured.append(copy.deepcopy(route))
+            return {"ok": True, "authorization": {}, "reasons": [],
+                    "role": role, "provider": route.get("provider"),
+                    "classification": "subscription",
+                    "route_sha256": orc.route_authorization_sha(route)}
+
+        with patch.object(orc, "route_preflight", side_effect=fake_preflight), \
+                patch.object(orc, "_spawn_guarded",
+                             side_effect=RuntimeError("stop before launch")):
+            with self.assertRaisesRegex(RuntimeError, "stop before launch"):
+                orc.call_model(self.folder, state, self.cfg, "reviewer",
+                               "reviewer", "Review the candidate", self.project,
+                               host="codex", route=primary)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["provider"], "codex")
+        self.assertEqual(captured[0]["model"], "gpt-5.1-codex-fallback")
+        final = orc.load(self.run_id)[1]
+        self.assertIsNone(final.get("fallback_authorization"))
+        self.assertIsInstance(final.get("worker_fallback_authorization"), dict)
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
+
+    def test_host_consent_prerequisite_is_shown_instead_of_the_command(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback = self._bound_reviewer_route(effort="high")
+        self._fallback_boundary(
+            primary=primary, fallback=fallback,
+            approval=self._approval(fallback))
+        state = self._rewrite(
+            status="paused", active_job={"id": "still-running"},
+            host="codex", host_fallback_route=self._host_fallback_route(),
+            fallback_authorization=self._host_approval())
+        item = orc._current_preflight_requirement(
+            state, {"kind": "fallback_authorization", "role": "reviewer"},
+            self.folder)
+        self.assertEqual(item["selected_route"], "host")
+        self.assertNotIn("approve-fallback", item["action"])
+        self.assertIn("reconcile", item["action"])
+
+    def test_same_material_primary_grant_cannot_satisfy_the_fallback_slot(self):
+        route = self._bound_reviewer_route(effort="high")
+        primary_grant = self._grant_entry("reviewer", route)
+        self._fallback_boundary(
+            primary=route, fallback=copy.deepcopy(route),
+            approval=self._approval(route), grants=[primary_grant])
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        self._assert_public_action(self._fallback_grant_action())
+
+        # The explicit fallback recorder creates a separately owned slot.
+        granted = self._record_grant()
+        self.assertEqual(granted["grant"]["selected_route"], "fallback")
+        self._assert_public_action("orchestrator_resume")
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+
+        folder, state = orc.load(self.run_id)
+        fallback_grant_id = granted["grant"]["id"]
+        fallback_status = orc.route_authorization_status(
+            state, "reviewer", route, run_dir=folder,
+            selected_route="fallback")
+        primary_status = orc.route_authorization_status(
+            state, "reviewer", route, run_dir=folder,
+            selected_route="primary")
+        self.assertEqual(fallback_status["grant_id"], fallback_grant_id)
+        self.assertEqual(primary_status["grant_id"], "grant-reviewer-primary")
+        entry = orc.reserve_route_grant(
+            state, folder, "reviewer", route, reservation_id="slot-intent",
+            selected_route="fallback")
+        self.assertEqual(entry["id"], fallback_grant_id)
+        marked = orc.mark_route_grant_launched(
+            state, folder, "reviewer", route, reservation_id="slot-intent",
+            selected_route="fallback")
+        self.assertEqual(marked["id"], fallback_grant_id)
+        ledger = orc.load_grant_ledger(folder)
+        self.assertEqual(len(ledger["grants"][fallback_grant_id]
+                             ["reservations"]), 1)
+        self.assertEqual(len(ledger["grants"].get("grant-reviewer-primary", {})
+                             .get("reservations", [])), 0)
+
+    def test_fallback_only_grant_does_not_authorize_the_primary_slot(self):
+        route = self._bound_reviewer_route(effort="high")
+        fallback_grant = self._grant_entry(
+            "reviewer", route, selected="fallback", fallback_generation=0)
+        self._fallback_boundary(
+            primary=route, fallback=copy.deepcopy(route),
+            approval=None, grants=[fallback_grant])
+        folder, state = orc.load(self.run_id)
+        self.assertTrue(orc.route_authorization_status(
+            state, "reviewer", route, run_dir=folder,
+            selected_route="fallback")["authorized"])
+        self.assertFalse(orc.route_authorization_status(
+            state, "reviewer", route, run_dir=folder,
+            selected_route="primary")["authorized"])
+        # A pre-slot legacy lookup is a primary lookup and must not consume it.
+        self.assertFalse(orc.route_authorization_status(
+            state, "reviewer", route, run_dir=folder)["authorized"])
+        with self.assertRaisesRegex(RuntimeError, "missing or exhausted"):
+            orc.reserve_route_grant(
+                state, folder, "reviewer", route,
+                reservation_id="primary-intent", selected_route="primary")
+
+    def test_legacy_primary_grant_without_a_slot_stays_primary(self):
+        route = self._bound_reviewer_route(effort="high")
+        legacy = self._grant_entry("reviewer", route)
+        legacy.pop("selected_route")
+        self._fallback_boundary(
+            primary=route, fallback=copy.deepcopy(route),
+            approval=None, grants=[legacy])
+        folder, state = orc.load(self.run_id)
+        self.assertTrue(orc.route_authorization_status(
+            state, "reviewer", route, run_dir=folder,
+            selected_route="primary")["authorized"])
+        self.assertFalse(orc.route_authorization_status(
+            state, "reviewer", route, run_dir=folder,
+            selected_route="fallback")["authorized"])
