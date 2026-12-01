@@ -25,6 +25,29 @@ described as a limitation.
   terminal and the exact typed confirmation. This is a process boundary, not
   cryptographic proof: a same-user process that allocates a TTY and types the
   token can pass it.
+- **Consultation cannot manufacture consent.** `orchestrator_consult` presents
+  the proposal and records the user's reply as discussion, but a
+  coordinator/model-supplied response, decision or actor carries zero authority.
+  Accepting an unchanged plan requires the protected `approve-plan` operator
+  path (TTY plus the exact `approve-plan:<run>` token). A server-originated
+  one-time request binds the reply to the proposal digest, plan revision and
+  amendment epoch; a stale reply is refused. Host-mediated elicitation is not
+  implemented for any supported client, so the terminal path is the supported
+  consent route.
+- **Imported handoffs request confirmation.** `authorize_handoff` persists the
+  imported proposal and a versioned `handoff_authorization` record with
+  `confirmed: false`. It does not set plan approval or advance the phase; the
+  run stays at `awaiting_plan_approval` until the protected terminal approval
+  runs. Amendments invalidate the old confirmation.
+- **Retry budgets are durable by logical boundary.** Runs created by this
+  version persist a versioned ledger. Each phase/batch/plan
+  revision/amendment epoch (plus lane) records typed attempts before launch.
+  Only a transient failure whose prior execution is proven stopped and whose
+  source is intact may earn one automatic redispatch. Deterministic failures get
+  none. Polling, resume, a new job ID or changed wording cannot reset the
+  allowance; a material replan or an explicit operator-scoped reset starts a
+  fresh boundary. An exhausted boundary blocks before dispatch and before an
+  Architect acceptance call.
 - **One writer per checkout.** A lease registry names one owning run per
   canonical checkout. Conflicting stages return the owner and resolution
   commands rather than racing.
