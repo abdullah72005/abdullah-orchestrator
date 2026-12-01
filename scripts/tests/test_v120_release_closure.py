@@ -109,6 +109,34 @@ class ConfigPolicyTests(ReleaseFixture):
                           for role in ("architect", "explorer", "implementer",
                                        "reviewer")})
 
+    def test_pre_patch_hash_with_explicit_sensitive_flag_stays_compatible(self):
+        """Upgrade: the old hash always included the explicitly set flag."""
+        for value in (False, True):
+            with self.subTest(value=value):
+                cfg = copy.deepcopy(self.cfg)
+                cfg.setdefault("authorization", {})["sensitive_cli_enabled"] = value
+                orc.atomic_json(self.cfg_path, cfg)
+                legacy = copy.deepcopy(cfg)
+                for path in orc.CONFIG_SELECTION_PREFERENCE_PATHS:
+                    node = legacy
+                    for key in path[:-1]:
+                        if not isinstance(node, dict):
+                            node = None
+                            break
+                        node = node.get(key)
+                    else:
+                        if isinstance(node, dict):
+                            node.pop(path[-1], None)
+                legacy_sha = orc.content_hash(legacy)
+                observed = orc.observe_configuration()
+                self.assertEqual(observed["policy"]["sha256"], legacy_sha)
+                state = self.state(
+                    config_sha256=observed["raw_sha256"],
+                    config_policy={**observed["policy"],
+                                   "source": "run_creation"})
+                self.assertEqual(orc.state_compatibility(state)["status"],
+                                 "current")
+
     def test_preference_only_change_keeps_semantic_policy_and_run_current(self):
         state = self.policy_state()
         before = state["config_policy"]["sha256"]

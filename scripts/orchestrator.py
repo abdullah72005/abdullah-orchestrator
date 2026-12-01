@@ -116,12 +116,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
        for role in ("explorer", "implementer", "reviewer")
        for key in ("provider", "model", "variant", "billing", "fallback")]
     + [("fallback", host, key) for host in CONTROLLING_HOSTS
-       for key in ("model", "effort")]
-    # The sensitive CLI gate is an operator capability toggle, not execution or
-    # verification policy. Toggling it must not make a saved run incompatible
-    # (incident: enabling it for a read-only switch preview marked the run
-    # config_changed before the switch could even be reviewed).
-    + [("authorization", "sensitive_cli_enabled")])
+       for key in ("model", "effort")])
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
@@ -3807,9 +3802,12 @@ OPENCODE_ROUTE_UNBOUND_GUIDANCE = (
     "`switch-role` preview/refresh to bind the exact saved route before authorizing it")
 
 
+def _valid_fingerprint(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
+
+
 def _valid_routing_pin(route):
-    pin = (route or {}).get("routing_fingerprint")
-    return isinstance(pin, str) and bool(re.fullmatch(r"[0-9a-f]{64}", pin))
+    return _valid_fingerprint((route or {}).get("routing_fingerprint"))
 
 
 def _route_selection(route):
@@ -3843,11 +3841,14 @@ def _route_preview_spec(role, route):
             if value not in (None, "")}
 
 
-def _route_binding_preview_action(state, role, route):
+def _route_binding_preview_action(state, role, route, *, fallback=False):
     """Exact read-only preview command for a saved OpenCode selection."""
     spec = json.dumps(_route_preview_spec(role, route), sort_keys=True)
-    return (f"orchestrator.py switch-role {state.get('id', '<run>')} "
-            f"--role {role} --route '{spec}'")
+    action = (f"orchestrator.py switch-role {state.get('id', '<run>')} "
+              f"--role {role} --route '{spec}'")
+    if fallback:
+        action += " --fallback"
+    return action
 
 
 def _route_grant_action(state, role, route, *, fallback=False):
@@ -10894,6 +10895,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                            else "preflight_rejected"))
         rejection = {**preflight, "kind": kind, "job_id": job_id,
                      "role": role, "attempt": _current_attempt(),
+                     "selected_route": ("fallback" if fallback_selected else
+                                        ("host" if route.get("fallback") else None)),
                      "phase": (state or {}).get("phase"),
                      "decision": ("inspection_containment_unproven"
                                   if containment else "preflight_rejected"),
@@ -20160,7 +20163,8 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             "kind": "route_binding", "role": role,
             "role_generation": _role_generation(state, role),
             "routing_fingerprint": (route or {}).get("routing_fingerprint"),
-            "action": _route_binding_preview_action(state, role, route),
+            "action": _route_binding_preview_action(
+                state, role, route, fallback=fallback),
             "reason": problem,
             "resolution": ("Preview the same saved selection, then apply the exact "
                            "returned confirmation with `--apply --refresh-binding`. "
@@ -26000,7 +26004,8 @@ def _current_preflight_requirement(state, item, folder):
             "kind": "route_binding", "role": role,
             "selected_route": item.get("selected_route"),
             "routing_fingerprint": pinned,
-            "action": _route_binding_preview_action(state, role, route),
+            "action": _route_binding_preview_action(
+                state, role, route, fallback=fallback),
             "reason": (_safe_progress_text(item.get("reason"), 240)
                        or "the saved route has no current material binding")}
     if route.get("provider") == "opencode":
@@ -26021,7 +26026,8 @@ def _current_preflight_requirement(state, item, folder):
                     "selected_route": item.get("selected_route"),
                     "role_generation": _role_generation(state, role),
                     "routing_fingerprint": route.get("routing_fingerprint"),
-                    "action": _route_binding_preview_action(state, role, route),
+                    "action": _route_binding_preview_action(
+                        state, role, route, fallback=fallback),
                     "reason": binding_problem}
     try:
         authorization = route_authorization_status(
@@ -26084,6 +26090,86 @@ def _resume_preflight_blocker(state, folder=None):
     return None
 
 
+LEGACY_ROUTE_REFUSAL_TEXT = "pinned OpenCode provider routing material changed"
+LEGACY_REPAIR_PAUSE_MARKERS = ("Route binding repaired by migration",
+                               "Route selection refreshed")
+
+
+def _legacy_refusal_boundary(state, rejection):
+    """Whether the saved paused boundary still owns a legacy route refusal.
+
+    A migration or scoped refresh rewrites the pause text to its repair marker;
+    that is still the same boundary.  A later unrelated blocker does not match
+    either the original refusal reason or a known repair marker.
+    """
+    if _legacy_refusal_corroborated(state, rejection):
+        return True
+    if (state or {}).get("status") not in PAUSED_STATES:
+        return False
+    pause = str((state or {}).get("pause_reason") or "")
+    return any(marker in pause for marker in LEGACY_REPAIR_PAUSE_MARKERS)
+
+
+def _routing_slot_route(state, role, selected=None):
+    """The persisted primary or fallback slot for ``role``."""
+    route = ((state or {}).get("model_routes") or {}).get(role)
+    if not isinstance(route, dict):
+        return None, None
+    if selected == "fallback":
+        fallback = route.get("fallback_route")
+        return (fallback if isinstance(fallback, dict) else None), "fallback"
+    return route, "primary"
+
+
+def _legacy_route_refusal(rejection):
+    """Recognize the saved v1.2.4 route-refusal record shape.
+
+    That save predates the distinct reason code: classification ``unknown``, no
+    attempt, the exact mismatch text and the then-observed material in
+    ``current_routing_fingerprint``.  Only that durable evidence is accepted.
+    """
+    if rejection.get("reason_code"):
+        return None
+    if rejection.get("attempt") is not None:
+        return None
+    if str(rejection.get("classification") or "") != "unknown":
+        return None
+    reasons = rejection.get("reasons")
+    if not isinstance(reasons, (list, tuple)):
+        return None
+    if LEGACY_ROUTE_REFUSAL_TEXT not in " ".join(str(item) for item in reasons):
+        return None
+    observed = (rejection.get("observed_routing_fingerprint")
+                or rejection.get("current_routing_fingerprint"))
+    role = rejection.get("role")
+    if not (isinstance(role, str) and role and _valid_fingerprint(observed)):
+        return None
+    return {"role": role, "observed": observed}
+
+
+def _repair_replacements(state, role, slot):
+    """Durable previous -> replacement pin pairs for one persisted route slot."""
+    pairs = []
+    pins = (state or {}).get("migration_routing_pins")
+    if isinstance(pins, dict):
+        record = pins.get(role if slot == "primary" else f"{role}.fallback")
+        if isinstance(record, dict):
+            pairs.append((record.get("previous"), record.get("current"),
+                          "migration"))
+    for switch in (state or {}).get("role_switches") or []:
+        if not isinstance(switch, dict) or switch.get("role") != role:
+            continue
+        if str(switch.get("selected_route") or "primary") != slot:
+            continue
+        if not switch.get("refresh_binding"):
+            continue
+        pairs.append((switch.get("previous_routing_fingerprint"),
+                      switch.get("proposed_routing_fingerprint"), "refresh"))
+    return [(previous, current, source) for previous, current, source in pairs
+            if _valid_fingerprint(previous) and _valid_fingerprint(current)
+            and previous != current]
+
+
 def _route_refusal_view(state):
     """Current or repaired route refusal with its exact role-scoped recovery."""
     rejection = (state or {}).get("preflight_rejection")
@@ -26091,27 +26177,54 @@ def _route_refusal_view(state):
         return None
     code = str(rejection.get("reason_code")
                or rejection.get("classification") or "")
+    legacy = None
     if code not in ROUTE_REFUSAL_CODES:
-        return None
+        legacy = _legacy_route_refusal(rejection)
+        if not legacy:
+            return None
+        code = "route_pin_mismatch"
     role = rejection.get("role")
-    route = ((state or {}).get("model_routes") or {}).get(role)
-    if not isinstance(role, str) or not isinstance(route, dict):
+    if not isinstance(role, str) or not role:
+        return None
+    selected = rejection.get("selected_route")
+    if selected == "host":
+        # A host-level fallback has no persisted worker route slot to refresh.
+        return None
+    route, slot = _routing_slot_route(state, role, selected)
+    if not isinstance(route, dict):
         return None
     pinned = route.get("routing_fingerprint")
     rejected = rejection.get("rejected_routing_fingerprint")
+    observed = rejection.get("observed_routing_fingerprint")
     repaired = False
-    if code in {"route_unbound", "unbound_route"}:
-        repaired = _valid_routing_pin(route)
+    if legacy:
+        # Historical only when the saved pin is exactly the material a later
+        # migration/refresh proved and the paused boundary still corroborates
+        # this refusal.  Ambiguous or unrelated records keep the supported
+        # current state.
+        replacement = legacy["observed"]
+        corroborated = _legacy_refusal_boundary(state, rejection)
+        pairs = _repair_replacements(state, role, slot)
+        matching = {previous for previous, current, _source in pairs
+                    if current == replacement}
+        if (pinned == replacement and corroborated and len(matching) == 1):
+            repaired = True
+            rejected = matching.pop()
+        else:
+            return None
+        observed = replacement
+    elif code in {"route_unbound", "unbound_route"}:
+        repaired = _valid_fingerprint(pinned)
     elif rejected and pinned and pinned != rejected:
         repaired = True
     reasons = rejection.get("reasons") or []
     detail = _safe_progress_text(reasons[0] if reasons else "", 240)
     view = {"code": code, "role": role,
+            "selected_route": slot,
             "attempt": rejection.get("attempt"),
             "artifact": rejection.get("path"),
             "rejected_routing_fingerprint": rejected,
-            "observed_routing_fingerprint":
-                rejection.get("observed_routing_fingerprint"),
+            "observed_routing_fingerprint": observed,
             "reason": detail}
     if repaired:
         view.update({"state": "repaired",
@@ -26119,7 +26232,8 @@ def _route_refusal_view(state):
                                 f"{state.get('id', '<run>')}")})
         return view
     view.update({"state": "current",
-                 "action": _route_binding_preview_action(state, role, route)})
+                 "action": _route_binding_preview_action(
+                     state, role, route, fallback=slot == "fallback")})
     return view
 
 
@@ -26150,7 +26264,8 @@ def _rejection_is_current(state, *, started=None, ended=None, job=None,
         return False
     reason_code = str((rejection or {}).get("reason_code")
                       or (rejection or {}).get("classification") or "")
-    if reason_code in ROUTE_REFUSAL_CODES:
+    if (reason_code in ROUTE_REFUSAL_CODES
+            or _legacy_route_refusal(rejection)):
         # A later migration or scoped refresh that replaced the refused pin
         # makes the refusal historical even when its old event is still visible.
         refusal = _route_refusal_view(state)
@@ -28530,13 +28645,16 @@ def _require_switch_compatible(state, observed):
 
 
 def _switch_proposal(state, cfg, role, spec, *, allow_unverified=False,
-                     observed=None):
+                     observed=None, fallback=False):
     _switch_guard(state)
     compatibility = _require_switch_compatible(
         state, observed or configuration_provenance(cfg))
-    current = (state.get("model_routes") or {}).get(role)
-    if not isinstance(current, dict):
+    parent = (state.get("model_routes") or {}).get(role)
+    if not isinstance(parent, dict):
         raise RuntimeError(f"Run has no pinned {role} route")
+    current = parent.get("fallback_route") if fallback else parent
+    if not isinstance(current, dict):
+        raise RuntimeError(f"Run has no pinned {role} fallback route")
     # Omitted switch fields inherit the exact pinned run route, never whatever
     # the global configuration happens to say now.
     proposed, verdict = _resolve_single_role_route(
@@ -28547,7 +28665,7 @@ def _switch_proposal(state, cfg, role, spec, *, allow_unverified=False,
         raise ValueError(
             f"A protected Architect {state.get('phase')} requires High; the proposed "
             f"route uses effort {proposed.get('effort')!r}")
-    generation = _role_generation(state, role) + 1
+    generation = _role_generation(state, role) + (0 if fallback else 1)
     route_sha = route_authorization_sha(proposed)
     trial = state.get("ordinary_planning_trial") or {}
     trial_effect = None
@@ -28584,6 +28702,7 @@ def _switch_proposal(state, cfg, role, spec, *, allow_unverified=False,
         "previous_routing_fingerprint": current.get("routing_fingerprint"),
         "proposed_routing_fingerprint": proposed.get("routing_fingerprint"),
         "same_selection": _same_route_selection(current, proposed),
+        "selected_route": "fallback" if fallback else "primary",
         "billing": proposed.get("billing"),
         "route_sha256": route_sha,
         "metadata": verdict,
@@ -28624,14 +28743,15 @@ def _switch_proposal(state, cfg, role, spec, *, allow_unverified=False,
             "_route": proposed, "_trial_effect": trial_effect}
 
 
-def preview_role_switch(run_id, role, spec, *, allow_unverified=False):
+def preview_role_switch(run_id, role, spec, *, allow_unverified=False,
+                        fallback=False):
     spec = _route_spec_from_argument(spec)
     folder, state = load(run_id)
     cfg = config()
     observed = configuration_provenance(cfg)
     preview = _switch_proposal(state, cfg, role, spec,
                                allow_unverified=allow_unverified,
-                               observed=observed)
+                               observed=observed, fallback=fallback)
     preview["run_dir"] = str(folder)
     preview.pop("_route", None)
     preview.pop("_trial_effect", None)
@@ -28651,7 +28771,7 @@ def _route_spec_from_argument(value):
 
 def switch_role_run(run_id, role, spec, confirmation=None, *,
                     allow_unverified=False, backup_dir=None,
-                    refresh_binding=False):
+                    refresh_binding=False, fallback=False):
     """Human-only, backup-first single-role route switch at a safe boundary."""
     if role not in RUN_ROUTE_KEYS:
         raise ValueError("Unknown role")
@@ -28660,7 +28780,7 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
     cfg = config()
     preview = _switch_proposal(
         state, cfg, role, spec, allow_unverified=allow_unverified,
-        observed=configuration_provenance(cfg))
+        observed=configuration_provenance(cfg), fallback=fallback)
     if refresh_binding and not preview.get("same_selection"):
         raise RuntimeError(
             "--refresh-binding may only rebind the same provider, model, effort "
@@ -28678,7 +28798,7 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
         _require_switch_compatible(state, observed)
         fresh = _switch_proposal(state, cfg, role, spec,
                                  allow_unverified=allow_unverified,
-                                 observed=observed)
+                                 observed=observed, fallback=fallback)
         if refresh_binding and not fresh.get("same_selection"):
             raise RuntimeError(
                 "The route selection changed between preview and apply; a "
@@ -28705,80 +28825,102 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
                        "fallback_consent": False, "review": False,
                        "pending_verdict": False, "authority_epoch": False}
         prior_generation = _role_generation(state, role)
-        state.setdefault("model_routes", {})[role] = proposed
-        state.setdefault("role_generations", {})[role] = generation
-        for consent in ("fallback_authorization", "worker_fallback_authorization"):
-            item = state.get(consent)
-            if isinstance(item, dict) and item.get("role") == role:
-                state[consent] = None
-                invalidated["fallback_consent"] = True
-        retry = state.get("retry_session")
-        if isinstance(retry, dict) and retry.get("role") == role:
-            state["retry_session"] = None
-            invalidated["retry_session"] = True
-        invalidated["grants"] = sum(
-            1 for entry in state.get("route_authorizations", [])
-            if entry.get("role") == role
-            and entry.get("role_generation", 0) == prior_generation)
-        if role == "architect":
-            # Preserve plan, checks and accepted history. Pending protected
-            # outputs must be produced by the new High route.
-            state["final_verdict"] = None
-            state["pending_decision_binding"] = None
-            state["diagnosis_verdict"] = None
-            state["authority_epoch"] = _authority_epoch_value(
-                state.get("authority_epoch", 0)) + 1
-            invalidated["pending_verdict"] = True
-            invalidated["authority_epoch"] = True
-            effect = fresh.get("_trial_effect")
-            trial_state = state.get("ordinary_planning_trial") or {}
-            if (isinstance(effect, dict)
-                    and trial_state.get("enabled")
-                    and trial_state.get("state") == "pending"):
-                state["ordinary_planning_trial"] = {
-                    **trial_state,
-                    "state": effect["state"],
-                    "decision_reason": effect["reason"],
-                    "decided_at": now(),
-                    "pinned_route_sha256": effect["pinned_route_sha256"],
-                    "proposed_route_sha256": effect["proposed_route_sha256"],
-                }
-                state.setdefault("planning_trial_history", []).append(
-                    copy.deepcopy(state["ordinary_planning_trial"]))
-                invalidated["planning_trial"] = effect["state"]
-                journal_event(folder, state, "planning_trial_ineligible",
-                              reason="architect_route_switched",
-                              effect=effect)
-        elif role == "reviewer":
-            batch = current_batch(state)
-            policy = risk_policy((batch or {}).get("risk"), cfg)
-            review_exempt = not policy["independent_review"]
-            if state.get("review") and not review_exempt:
-                state["review"] = None
-                invalidated["review"] = True
-            elif state.get("review") and review_exempt:
-                # Deterministic supervisor evidence for a mechanical batch stays
-                # valid across a Reviewer route switch; only the dependent
-                # acceptance decision must be reissued.
-                invalidated["review"] = False
-                invalidated["mechanical_review_preserved"] = True
-            state["final_verdict"] = None
-            state["pending_decision_binding"] = None
-            state["authority_epoch"] = _authority_epoch_value(
-                state.get("authority_epoch", 0)) + 1
-            invalidated["pending_verdict"] = True
-            invalidated["authority_epoch"] = True
-            if state.get("phase") in {"review", "accept"}:
-                state["phase"] = "accept" if review_exempt else "review"
-        elif role == "explorer":
-            if state.get("required_exploration_job"):
-                state.pop("required_exploration_job", None)
-                state["exploration"] = None
+        routes = state.setdefault("model_routes", {})
+        if fallback:
+            # Refresh only the persisted fallback slot.  The primary selection,
+            # its generation and its grants stay untouched; a fallback approval
+            # tied to the old fingerprint or generation is revalidated by the
+            # existing preflight guards rather than silently reused.
+            parent = routes.get(role)
+            if not isinstance(parent, dict):
+                raise RuntimeError(f"Run has no pinned {role} route")
+            parent["fallback_route"] = proposed
+            approval = state.get("worker_fallback_authorization")
+            if (isinstance(approval, dict) and approval.get("role") == role
+                    and approval.get("route_sha256")
+                    != route_authorization_sha(proposed)):
+                invalidated["fallback_consent"] = "reapproval_required"
+        else:
+            routes[role] = proposed
+            state.setdefault("role_generations", {})[role] = generation
+            for consent in ("fallback_authorization",
+                            "worker_fallback_authorization"):
+                item = state.get(consent)
+                if isinstance(item, dict) and item.get("role") == role:
+                    state[consent] = None
+                    invalidated["fallback_consent"] = True
+            retry = state.get("retry_session")
+            if isinstance(retry, dict) and retry.get("role") == role:
+                state["retry_session"] = None
+                invalidated["retry_session"] = True
+            invalidated["grants"] = sum(
+                1 for entry in state.get("route_authorizations", [])
+                if entry.get("role") == role
+                and entry.get("role_generation", 0) == prior_generation)
+            if role == "architect":
+                # Preserve plan, checks and accepted history. Pending protected
+                # outputs must be produced by the new High route.
+                state["final_verdict"] = None
+                state["pending_decision_binding"] = None
+                state["diagnosis_verdict"] = None
+                state["authority_epoch"] = _authority_epoch_value(
+                    state.get("authority_epoch", 0)) + 1
+                invalidated["pending_verdict"] = True
+                invalidated["authority_epoch"] = True
+                effect = fresh.get("_trial_effect")
+                trial_state = state.get("ordinary_planning_trial") or {}
+                if (isinstance(effect, dict)
+                        and trial_state.get("enabled")
+                        and trial_state.get("state") == "pending"):
+                    state["ordinary_planning_trial"] = {
+                        **trial_state,
+                        "state": effect["state"],
+                        "decision_reason": effect["reason"],
+                        "decided_at": now(),
+                        "pinned_route_sha256": effect["pinned_route_sha256"],
+                        "proposed_route_sha256": effect["proposed_route_sha256"],
+                    }
+                    state.setdefault("planning_trial_history", []).append(
+                        copy.deepcopy(state["ordinary_planning_trial"]))
+                    invalidated["planning_trial"] = effect["state"]
+                    journal_event(folder, state, "planning_trial_ineligible",
+                                  reason="architect_route_switched",
+                                  effect=effect)
+            elif role == "reviewer":
+                batch = current_batch(state)
+                policy = risk_policy((batch or {}).get("risk"), cfg)
+                review_exempt = not policy["independent_review"]
+                if state.get("review") and not review_exempt:
+                    state["review"] = None
+                    invalidated["review"] = True
+                elif state.get("review") and review_exempt:
+                    # Deterministic supervisor evidence for a mechanical batch stays
+                    # valid across a Reviewer route switch; only the dependent
+                    # acceptance decision must be reissued.
+                    invalidated["review"] = False
+                    invalidated["mechanical_review_preserved"] = True
+                state["final_verdict"] = None
+                state["pending_decision_binding"] = None
+                state["authority_epoch"] = _authority_epoch_value(
+                    state.get("authority_epoch", 0)) + 1
+                invalidated["pending_verdict"] = True
+                invalidated["authority_epoch"] = True
+                if state.get("phase") in {"review", "accept"}:
+                    state["phase"] = "accept" if review_exempt else "review"
+            elif role == "explorer":
+                if state.get("required_exploration_job"):
+                    state.pop("required_exploration_job", None)
+                    state["exploration"] = None
         record = {
             "role": role, "at": now(),
+            "selected_route": fresh["selected_route"],
             "prior_generation": prior_generation, "new_generation": generation,
             "prior_route": fresh["previous_route"],
             "new_route": fresh["proposed_route"],
+            "previous_routing_fingerprint":
+                fresh["previous_routing_fingerprint"],
+            "proposed_routing_fingerprint":
+                fresh["proposed_routing_fingerprint"],
             "route_sha256": route_sha,
             "proposal_sha256": fresh["proposal_sha256"],
             "metadata": fresh["metadata"], "backup": str(backup),
@@ -28789,16 +28931,20 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
         }
         state.setdefault("role_switches", []).append(record)
         state["pause_reason"] = (
-            f"{role.title()} route switched to "
-            f"{proposed.get('model')} · {proposed.get('effort')}. "
+            f"{role.title()} "
+            + ("fallback route" if fallback else "route")
+            + f" switched to {proposed.get('model')} · "
+            f"{proposed.get('effort')}. "
             "Review the journal and resume; changes remain local until then.")
         if state.get("status") == "running":
             state["status"] = "paused"
         previous_rejection = state.get("preflight_rejection")
-        repaired_refusal = (isinstance(previous_rejection, dict)
-                            and str(previous_rejection.get("reason_code")
-                                    or previous_rejection.get("classification"))
-                            in ROUTE_REFUSAL_CODES)
+        repaired_refusal = (
+            isinstance(previous_rejection, dict)
+            and (str(previous_rejection.get("reason_code")
+                     or previous_rejection.get("classification"))
+                 in ROUTE_REFUSAL_CODES
+                 or _legacy_route_refusal(previous_rejection) is not None))
         if repaired_refusal or isinstance(state.get("permission_preflight"), dict):
             # Project the next current gate immediately: a rebound route may
             # still need its exact-route grant before Resume can succeed.
@@ -30304,6 +30450,9 @@ def main(argv=None):
                     help=("Command-scoped operator opt-in to rebind the same "
                           "provider/model/effort/billing selection without editing "
                           "the shared sensitive CLI flag"))
+    sw.add_argument("--fallback", action="store_true",
+                    help=("Refresh the configured fallback slot instead of the "
+                          "primary route; the other slot is preserved"))
     sw.add_argument("--confirm",
                     help="Exact preview confirmation, e.g. switch-role:<run>:<role>:<sha12>")
     ac = subs.add_parser("adopt-config-policy",
@@ -30437,11 +30586,13 @@ def main(argv=None):
                     opts.run_id, opts.role, opts.route, opts.confirm,
                     allow_unverified=bool(opts.allow_unverified_metadata),
                     backup_dir=opts.backup_dir,
-                    refresh_binding=bool(opts.refresh_binding))
+                    refresh_binding=bool(opts.refresh_binding),
+                    fallback=bool(opts.fallback))
             else:
                 result = preview_role_switch(
                     opts.run_id, opts.role, opts.route,
-                    allow_unverified=bool(opts.allow_unverified_metadata))
+                    allow_unverified=bool(opts.allow_unverified_metadata),
+                    fallback=bool(opts.fallback))
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif opts.command == "restore-run":
             print(json.dumps(restore_run(opts.run_id, opts.backup, opts.acknowledge),

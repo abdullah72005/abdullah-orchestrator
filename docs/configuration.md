@@ -460,8 +460,11 @@ safe boundary (for example after OpenCode routing material legitimately
 changed), apply with the command-scoped `--refresh-binding` opt-in. It still
 requires the interactive terminal, exact `--confirm`, backup, compatible saved
 policy and absent/active-attempt guards, but does not require editing the shared
-sensitive flag. A material selection change or a new fallback keeps the normal
-sensitive `--apply` path.
+sensitive flag. A material selection change keeps the normal sensitive `--apply`
+path. Add `--fallback` when the stale binding belongs to the configured fallback
+slot; the refresh then changes only that slot, preserves the primary route and
+its grants, and leaves any fallback approval or grant tied to the old
+fingerprint to the existing re-approval/authorization guards.
 
 A Reviewer switch discards pending review/decision authority and repeats review
 on the pinned evidence. For a batch whose effective risk policy exempts
@@ -811,16 +814,17 @@ the raw config digest and a semantic policy fingerprint at creation.
   `billing`/`fallback`, or a fallback model does not change the policy
   fingerprint: those values are already pinned per run and are not silently
   adopted. The raw digest remains recorded for audit.
-- **The sensitive CLI capability toggle is also excluded.** Turning
-  `authorization.sensitive_cli_enabled` on or off changes which operator
-  commands this terminal may run, not how a saved run executes or is verified;
-  it must not mark a compatible run `config_changed`.
-- **Any other key is policy**, including unknown keys and formatting-sensitive
-  values. Editing limits, permissions, verification, runtime or an unrecognized
-  key makes `orchestrator.py compatibility <RUN_ID>` report `config_changed`,
-  and the supervisor refuses to stage or resume that run until it is resolved.
-  This is intentional: acceptance evidence is bound to the configuration that
-  produced it.
+- **Any other key is policy**, including unknown keys, formatting-sensitive
+  values and the `authorization.sensitive_cli_enabled` capability toggle.
+  Toggling the sensitive flag changes the policy fingerprint. The read-only
+  preview does not itself require the flag, but the saved run must remain
+  policy-compatible; use the preview and the command-scoped
+  `--refresh-binding` opt-in instead of editing the shared flag. Editing limits,
+  permissions, verification, runtime or an unrecognized key makes
+  `orchestrator.py compatibility <RUN_ID>` report `config_changed`, and the
+  supervisor refuses to stage or resume that run until it is resolved. This is
+  intentional: acceptance evidence is bound to the configuration that produced
+  it.
 
 For future work, use a per-run route override (§ Per-run routes and role
 switches) or switch one role at a safe boundary. You do not have to retire a
