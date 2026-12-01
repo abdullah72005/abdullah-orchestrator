@@ -3882,6 +3882,40 @@ def _fallback_authorization_slot(state, role):
     return None
 
 
+def _host_fallback_settings(state, cfg=None):
+    """The saved host fallback settings, or the configured host default.
+
+    A present saved pin owns the material even when its model is empty; only a
+    save with no pinned settings may use the global host default.
+    """
+    state = state or {}
+    pinned = state.get("host_fallback_route")
+    if isinstance(pinned, dict) and pinned:
+        return pinned
+    cfg = cfg if isinstance(cfg, dict) else config()
+    try:
+        return (cfg.get("fallback") or {}).get(state.get("host") or "codex") or {}
+    except (AttributeError, TypeError):
+        return {}
+
+
+def _host_fallback_material(state, cfg=None):
+    """Exact host fallback route material, or None when no model is configured."""
+    settings = _host_fallback_settings(state, cfg)
+    if not isinstance(settings, dict) or not settings.get("model"):
+        return None
+    return {"provider": (state or {}).get("host"),
+            "model": settings["model"], "effort": settings.get("effort"),
+            "billing": "subscription"}
+
+
+def _worker_fallback_material(state, role):
+    """The authoritative saved worker fallback slot for ``role``, if present."""
+    route = ((state or {}).get("model_routes") or {}).get(role)
+    fallback = route.get("fallback_route") if isinstance(route, dict) else None
+    return fallback if isinstance(fallback, dict) else None
+
+
 def _host_fallback_approval_prerequisite(state, role):
     """Why the exact host approval entry point cannot run yet, if any."""
     if state.get("active_job") or state.get("active_check"):
@@ -3894,12 +3928,7 @@ def _host_fallback_approval_prerequisite(state, role):
     if role != expected:
         return (f"stage {state.get('phase') or 'unknown'} needs role "
                 f"{expected or 'none'}; got {role}")
-    settings = state.get("host_fallback_route") or {}
-    if not settings.get("model"):
-        try:
-            settings = config()["fallback"][state.get("host") or "codex"]
-        except (ValueError, KeyError, TypeError, OSError):
-            settings = {}
+    settings = _host_fallback_settings(state)
     if not settings.get("model"):
         return (f"configure fallback.{state.get('host') or 'codex'}.model: "
                 "Fallback model must be explicitly configured")
@@ -3910,9 +3939,7 @@ def _worker_fallback_approval_prerequisite(state, role):
     """Why the exact worker approval entry point cannot run yet, if any."""
     if state.get("active_job") or state.get("active_check"):
         return "reconcile the in-flight operation before authorizing a fallback"
-    route = ((state or {}).get("model_routes") or {}).get(role) or {}
-    if not isinstance(route, dict) or not isinstance(
-            route.get("fallback_route"), dict):
+    if not isinstance(_worker_fallback_material(state, role), dict):
         return f"No complete fallback route is configured for {role}"
     return None
 
@@ -10922,13 +10949,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     fallback = authorization_state.get("fallback_authorization") if authorization_state else None
     host_fallback_selected = fallback_slot == "host" and isinstance(fallback, dict)
     if host_fallback_selected:
-        selected = ((authorization_state or {}).get("host_fallback_route")
-                    or (cfg.get("fallback") or {}).get(host) or {})
-        if not selected.get("model"):
+        material = _host_fallback_material(authorization_state, cfg)
+        if material is None:
             raise RuntimeError(f"No authorized {host} fallback model configured")
-        route = {"provider": host, "model": selected["model"],
-                 "effort": selected.get("effort"), "billing": "subscription",
-                 "fallback": True}
+        route = {**material, "fallback": True}
         recorded_sha = fallback.get("route_sha256")
         expected_sha = route_authorization_sha(route)
         if recorded_sha and recorded_sha != expected_sha:
@@ -10946,13 +10970,15 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     worker_fallback = (authorization_state.get("worker_fallback_authorization")
                        if authorization_state else None)
     configured_fallback = route.get("fallback_route")
-    if (not host_fallback_selected and not isinstance(configured_fallback, dict)
-            and worker_fallback):
-        # The persisted pin owns the configured fallback slot even when a
-        # caller hands over a primary route view without it.  Never let that
-        # omission silently dispatch the primary past pending consent.
-        if isinstance(pinned, dict):
-            configured_fallback = pinned.get("fallback_route")
+    if fallback_slot == "worker":
+        # The authoritative run pin owns a saved worker fallback slot.  A
+        # caller's stale nested route never decides the material for a recorded
+        # one-shot approval; a pin that lacks the slot keeps it unresolved.
+        pinned_material = _worker_fallback_material(authorization_state, role)
+        if isinstance(pinned_material, dict):
+            configured_fallback = copy.deepcopy(pinned_material)
+        elif isinstance(pinned, dict):
+            configured_fallback = None
     if fallback_slot == "worker" and not isinstance(configured_fallback, dict):
         # The saved worker approval selects a fallback slot that has no material.
         # Stop before primary preflight, grant lookup or reservation; the saved
@@ -20273,13 +20299,10 @@ def _pending_fallback_route(state, role, cfg, project=None):
     state = state or {}
     host_fallback = state.get("fallback_authorization")
     if isinstance(host_fallback, dict) and host_fallback.get("role") == role:
-        settings = (state.get("host_fallback_route")
-                    or (cfg.get("fallback") or {}).get(state.get("host")) or {})
-        if not settings.get("model"):
+        material = _host_fallback_material(state, cfg)
+        if material is None:
             return None, f"No authorized {state.get('host')} fallback model configured"
-        route = {"provider": state.get("host"), "model": settings["model"],
-                 "effort": settings.get("effort"), "billing": "subscription",
-                 "fallback": True}
+        route = {**material, "fallback": True}
         recorded = host_fallback.get("route_sha256")
         if recorded and recorded != route_authorization_sha(route):
             return None, ("Host fallback authorization does not match the exact "
@@ -20292,8 +20315,7 @@ def _pending_fallback_route(state, role, cfg, project=None):
         return route, None
     worker = state.get("worker_fallback_authorization")
     if isinstance(worker, dict) and worker.get("role") == role:
-        pinned = (state.get("model_routes") or {}).get(role)
-        configured = pinned.get("fallback_route") if isinstance(pinned, dict) else None
+        configured = _worker_fallback_material(state, role)
         if not isinstance(configured, dict):
             return None, f"No complete fallback route is configured for {role}"
         if worker.get("route_sha256") != route_authorization_sha(configured):
@@ -24758,22 +24780,16 @@ def effective_route(state, role):
     if slot == "host":
         fallback = state.get("fallback_authorization") or {}
         if fallback.get("role_generation") in (None, generation):
-            selected = state.get("host_fallback_route") or {}
-            if not selected.get("model"):
-                try:
-                    selected = config()["fallback"][state.get("host") or "codex"]
-                except (ValueError, KeyError, TypeError, OSError):
-                    selected = {}
-            if selected.get("model"):
-                effective = {"provider": state.get("host"), "model": selected["model"],
-                             "effort": selected.get("effort"),
-                             "billing": "subscription"}
+            material = _host_fallback_material(state)
+            if material is not None:
+                effective = material
                 source = "approved_fallback"
     if slot == "worker":
         worker_fallback = state.get("worker_fallback_authorization") or {}
+        configured_fallback = _worker_fallback_material(state, role)
         if (worker_fallback.get("role_generation") in (None, generation)
-                and isinstance(configured.get("fallback_route"), dict)):
-            effective = copy.deepcopy(configured["fallback_route"])
+                and isinstance(configured_fallback, dict)):
+            effective = copy.deepcopy(configured_fallback)
             # A refresh can leave the old approval fingerprint behind; keep the
             # pending fallback boundary visible instead of implying the primary
             # will dispatch silently.

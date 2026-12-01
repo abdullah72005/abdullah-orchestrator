@@ -111,6 +111,13 @@ class FallbackAuthorityTests(progress.ProgressFixture):
                 "role_generation": 0, "approved_at": orc.now(),
                 "limit": "one dispatch"}
 
+    def _host_approval_for(self, route):
+        return self._host_approval(sha=orc.route_authorization_sha(route))
+
+    def _host_material(self, model, *, effort="high"):
+        return {"provider": "codex", "model": model, "effort": effort,
+                "billing": "subscription"}
+
     def _host_fallback_route(self):
         return {"model": "gpt-5.1-codex-fallback", "effort": "high"}
 
@@ -517,6 +524,8 @@ class FallbackAuthorityTests(progress.ProgressFixture):
                          status["next"]["model"])
 
         calls = []
+        stale_caller = copy.deepcopy(primary)
+        stale_caller["fallback_route"] = self._bound_reviewer_route(effort="max")
         with patch.object(orc, "route_preflight",
                           side_effect=lambda *a, **k: calls.append("preflight")), \
                 patch.object(orc, "reserve_route_grant",
@@ -528,13 +537,126 @@ class FallbackAuthorityTests(progress.ProgressFixture):
                 orc.call_model(self.folder, orc.load(self.run_id)[1], self.cfg,
                                "reviewer", "reviewer",
                                "Review the candidate", self.project,
-                               host="codex", route=primary)
+                               host="codex", route=stale_caller)
         self.assertEqual(calls, [])
         final = orc.load(self.run_id)[1]
         self.assertIsInstance(final.get("worker_fallback_authorization"), dict)
         self.assertFalse(any(
             row.get("activity") == "worker_launched"
             for row in _records(self.folder)))
+
+    def test_host_fallback_resolution_is_identical_across_status_and_resume(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback = self._bound_reviewer_route(effort="high")
+        self._fallback_boundary(
+            primary=primary, fallback=fallback,
+            approval=self._approval(fallback))
+        global_cfg = copy.deepcopy(self.cfg)
+        if not isinstance(global_cfg.get("fallback"), dict):
+            global_cfg["fallback"] = {}
+        global_cfg["fallback"].setdefault("codex", {}).update(
+            {"model": "gpt-global-fallback", "effort": "high"})
+
+        # Shape 1: absent pin uses the global host default everywhere.
+        self._rewrite(status="blocked", phase="review", host="codex",
+                      host_fallback_route=None,
+                      fallback_authorization=self._host_approval_for(
+                          self._host_material("gpt-global-fallback")))
+        with patch.object(orc, "config", return_value=global_cfg):
+            status = orc.status_run(self.run_id)
+            self.assertEqual(status["route"]["model"], "gpt-global-fallback")
+            self.assertEqual(status["route"]["route_source"], "approved_fallback")
+            resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+
+        # Shape 2: a present pin with a valid model beats the global default.
+        self._rewrite(
+            status="blocked", phase="review", host="codex",
+            host_fallback_route={"model": "gpt-pinned-fallback", "effort": "high"},
+            fallback_authorization=self._host_approval_for(
+                self._host_material("gpt-pinned-fallback")))
+        with patch.object(orc, "config", return_value=global_cfg):
+            status = orc.status_run(self.run_id)
+            self.assertEqual(status["route"]["model"], "gpt-pinned-fallback")
+            self.assertEqual(status["route"]["route_source"], "approved_fallback")
+            resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+
+        # Shape 3: a present pin with an empty model owns the slot; the ambient
+        # global model must not appear as an approved fallback.
+        self._rewrite(
+            status="blocked", phase="review", host="codex",
+            host_fallback_route={"model": "", "effort": "high"},
+            fallback_authorization=self._host_approval(sha="4" * 64))
+        with patch.object(orc, "config", return_value=global_cfg):
+            status = orc.status_run(self.run_id)
+            self.assertNotEqual(status["route"]["model"], "gpt-global-fallback")
+            self.assertNotEqual(status["route"]["route_source"],
+                                "approved_fallback")
+            resumed = orc.resume_run(self.run_id)
+            self.assertEqual(resumed["status"], "blocked")
+            action = orc.status_run(self.run_id)["next_action"]
+        self.assertTrue(action.startswith("prerequisite:"), action)
+        self.assertIn("Fallback model must be explicitly configured", action)
+        self.assertNotIn("approve-fallback", action)
+
+        # The real recorder advances once the saved pin names a model.
+        self._rewrite(host_fallback_route={"model": "gpt-pinned-fallback",
+                                           "effort": "high"})
+        with patch.object(orc, "config", return_value=global_cfg):
+            action = orc.status_run(self.run_id)["next_action"]
+        self.assertEqual(action, self._host_approval_action())
+        recorded = self._record_host_approval()
+        self.assertEqual(recorded["status"], "running")
+        with patch.object(orc, "config", return_value=global_cfg):
+            self.assertEqual(orc.status_run(self.run_id)["route"]["model"],
+                             "gpt-pinned-fallback")
+
+    def test_saved_worker_fallback_beats_stale_caller_material(self):
+        primary = {"provider": "codex", "model": "fixture-review-primary",
+                   "effort": "low", "billing": "subscription"}
+        saved = {"provider": "codex", "model": "fixture-review-fallback",
+                 "effort": "high", "billing": "subscription"}
+        stale = {"provider": "codex", "model": "fixture-review-stale",
+                 "effort": "max", "billing": "subscription"}
+        self._fallback_boundary(primary=primary, fallback=saved,
+                                approval=self._approval(saved))
+        caller_with_stale = copy.deepcopy(primary)
+        caller_with_stale["fallback_route"] = stale
+        for caller in (primary, caller_with_stale):
+            self._rewrite(status="running", phase="review", active_job=None,
+                          active_check=None,
+                          worker_fallback_authorization=self._approval(saved))
+            state = orc.load(self.run_id)[1]
+            captured = []
+
+            def fake_preflight(role, route, cfg=None, project=None, state=None,
+                               **kwargs):
+                captured.append(copy.deepcopy(route))
+                return {"ok": True, "authorization": {}, "reasons": [],
+                        "role": role, "provider": route.get("provider"),
+                        "classification": "api",
+                        "route_sha256": orc.route_authorization_sha(route)}
+
+            with patch.object(orc, "_opencode_validated_dialect",
+                              return_value={"dialect": None}), \
+                    patch.object(orc, "_route_identity_recheck",
+                                 return_value=None), \
+                    patch.object(orc, "route_preflight",
+                                 side_effect=fake_preflight), \
+                    patch.object(orc, "_spawn_guarded",
+                                 side_effect=RuntimeError("stop before launch")):
+                with self.assertRaisesRegex(RuntimeError, "stop before launch"):
+                    orc.call_model(self.folder, state, self.cfg, "reviewer",
+                                   "reviewer", "Review the candidate",
+                                   self.project, host="codex", route=caller)
+            self.assertEqual(len(captured), 1,
+                             (caller is primary, captured))
+            self.assertEqual(captured[0]["model"], saved["model"])
+            self.assertEqual(captured[0]["effort"], "high")
+            final = orc.load(self.run_id)[1]
+            self.assertIsNone(final.get("worker_fallback_authorization"),
+                              (caller is primary, captured))
 
     def test_same_material_primary_grant_cannot_satisfy_the_fallback_slot(self):
         route = self._bound_reviewer_route(effort="high")
