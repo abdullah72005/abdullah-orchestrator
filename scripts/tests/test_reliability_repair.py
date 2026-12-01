@@ -204,7 +204,8 @@ class ReliabilityRepair(ControlTests):
         def fake_call_model(*args, **kwargs):
             captured['prompt'] = args[5]
             return ({'verdict': 'approved', 'reason': 'inspected',
-                     'inspected': ['app.py'], 'dismissed_findings': []},
+                     'inspected': ['app.py'], 'correction': '',
+                     'dismissed_findings': []},
                     {'id': 'fake', 'path': str(self.rundir)})
         with patch.object(orc, 'call_model', side_effect=fake_call_model):
             orc.strong_call(self.rundir, self.state, self.cfg, 'decision',

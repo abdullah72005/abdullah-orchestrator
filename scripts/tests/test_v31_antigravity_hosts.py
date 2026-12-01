@@ -417,17 +417,37 @@ class AntigravityHostTests(unittest.TestCase):
             "plan_authority": {"plan_version": orc.content_hash(plan),
                                "plan_revision": 2, "amendment_epoch": 0,
                                "approved": False, "source": "architect_plan"}})
+        self.state["consultation_request"] = orc._new_consultation_request(
+            self.state)
         orc.save(self.rundir, self.state)
         return plan
 
-    def test_consultation_accept_needs_no_terminal_command(self):
+    def test_consultation_accept_requires_protected_terminal(self):
         self._awaiting_consultation()
         status = orc.status_run("test-run00")
         self.assertEqual(status["next_action"], "orchestrator_consult")
         self.assertEqual(status["consultation"]["status"], "awaiting_user")
-        with patch.object(orc, "permission_preflight",
-                          return_value={"ok": True, "missing": []}):
-            result = orc.answer_consultation("test-run00", "approve")
+        # A coordinator/model reply over the tool interface carries no consent.
+        with patch.object(orc, "require_human_operator",
+                          side_effect=RuntimeError("no TTY")):
+            refused = orc.answer_consultation("test-run00", "approve")
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["refusal"]["code"],
+                         "human_confirmation_required")
+        folder, state = orc.load("test-run00")
+        self.assertEqual(state["status"], "awaiting_plan_approval")
+        self.assertFalse(state["plan_authority"]["approved"])
+        self.assertEqual(len(state["consultation_discussion"]), 1)
+        # The protected operator path accepts exactly once.
+        authorization = {"actor": "operator", "method": "interactive-tty-confirmation"}
+        with patch.object(orc, "require_human_operator",
+                          return_value=authorization), \
+                patch.object(orc, "permission_preflight",
+                             return_value={"ok": True, "missing": []}):
+            result = orc.answer_consultation(
+                "test-run00", "approve",
+                confirmation="approve-plan:test-run00")
+        self.assertTrue(result["ok"])
         self.assertEqual(result["decision"], "accept")
         folder, state = orc.load("test-run00")
         self.assertEqual(state["status"], "running")
@@ -435,6 +455,8 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertEqual(state["plan_authority"]["source"],
                          "user_consultation_accept")
         self.assertTrue(state["plan_authority"]["approved"])
+        with self.assertRaisesRegex(RuntimeError, "not awaiting"):
+            orc.answer_consultation("test-run00", "approve")
 
     def test_consultation_material_reply_versions_the_plan(self):
         plan = self._awaiting_consultation()
@@ -465,9 +487,13 @@ class AntigravityHostTests(unittest.TestCase):
 
     def test_answered_consultation_is_stale_after_a_new_plan_revision(self):
         self._awaiting_consultation()
-        with patch.object(orc, "permission_preflight",
-                          return_value={"ok": True, "missing": []}):
-            orc.answer_consultation("test-run00", "approve")
+        authorization = {"actor": "operator", "method": "interactive-tty-confirmation"}
+        with patch.object(orc, "require_human_operator",
+                          return_value=authorization), \
+                patch.object(orc, "permission_preflight",
+                             return_value={"ok": True, "missing": []}):
+            orc.answer_consultation("test-run00", "approve",
+                                    confirmation="approve-plan:test-run00")
         folder, state = orc.load("test-run00")
         self.assertFalse(orc.consultation_view(state)["stale"])
         state["plan_version"] = "a-different-plan"

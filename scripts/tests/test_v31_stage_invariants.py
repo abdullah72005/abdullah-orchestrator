@@ -327,7 +327,8 @@ class StageInvariantTests(unittest.TestCase):
         orc.atomic_json(jobdir / "completion.json", {"final_snapshot": after})
         orc.atomic_json(jobdir / "report.json", {
             "contract_version": 2, "verdict": "approved", "reason": "x",
-            "inspected": ["app.py"], "dismissed_findings": []})
+            "inspected": ["app.py"], "correction": "",
+            "dismissed_findings": []})
         self.state.update(phase="accept", completed_jobs=[{
             "id": "mutated", "kind": "decision", "role": "architect",
             "status": "complete", "path": str(jobdir), "final_snapshot": after}],

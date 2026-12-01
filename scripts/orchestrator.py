@@ -68,8 +68,13 @@ REPORT_KEYS = {
     "implementer": {"status", "summary"},
     "explorer": {"status", "summary"},
     "reviewer": {"status", "summary", "findings"},
-    "decision": {"verdict", "reason", "inspected"},
+    "decision": {"verdict", "reason", "correction", "inspected"},
 }
+# Reviewer findings are bounded so one malformed or runaway report cannot make
+# the correction handoff unbounded.  The per-field ceiling applies to the
+# free-text fields that downstream prompts treat as untrusted data.
+MAX_REPORT_FINDINGS = 200
+MAX_FINDING_FIELD_CHARS = 2000
 STAGES = {
     "plan": {"role": "architect", "kind": "plan"},
     "explore": {"role": "explorer", "kind": "explorer"},
@@ -7201,6 +7206,9 @@ def validate_report(kind, result):
                 raise ValueError("Completed explorer requires evidence")
         if kind == "reviewer" and not isinstance(result["findings"], list):
             raise ValueError("Reviewer findings must be a list")
+        if kind == "reviewer" and len(result["findings"]) > MAX_REPORT_FINDINGS:
+            raise ValueError(
+                f"Reviewer report exceeds the {MAX_REPORT_FINDINGS}-finding bound")
         if kind == "reviewer":
             for key in ("files", "tests", "evidence", "unknowns"):
                 if not isinstance(result.get(key), list) or not all(isinstance(x, str) and x.strip() for x in result[key]):
@@ -7216,13 +7224,44 @@ def validate_report(kind, result):
             if result["status"] == "complete" and (not isinstance(evidence, list) or not evidence or not all(isinstance(x, str) and x.strip() for x in evidence)):
                 raise ValueError("Completed reviewer requires inspection evidence")
             for finding in result["findings"]:
-                if not isinstance(finding, dict) or finding.get("severity") not in {"critical", "high", "medium", "low"} or finding.get("confidence") not in {"confirmed", "probable", "uncertain"} or not all(isinstance(finding.get(k), str) and finding[k].strip() for k in ("location", "claim", "evidence", "disposition")):
+                if (not isinstance(finding, dict)
+                        or finding.get("severity") not in {"critical", "high", "medium", "low"}
+                        or finding.get("confidence") not in {"confirmed", "probable", "uncertain"}
+                        or not all(isinstance(finding.get(k), str) and finding[k].strip()
+                                   for k in ("location", "claim", "evidence", "disposition"))):
                     raise ValueError("Invalid reviewer finding")
+                if any(len(finding[k]) > MAX_FINDING_FIELD_CHARS
+                       for k in ("claim", "evidence", "disposition")):
+                    raise ValueError(
+                        "Reviewer finding text exceeds the "
+                        f"{MAX_FINDING_FIELD_CHARS}-character bound")
+            if verdict == "changes_required":
+                # A changes_required verdict carries correction authority.  It
+                # must name at least one actionable finding; an empty list would
+                # otherwise drive an empty implement/verify cycle.  A finding at
+                # "general" or "n/a" is an explicit locationless finding.
+                actionable = [item for item in result["findings"]
+                              if item.get("claim", "").strip()
+                              and item.get("evidence", "").strip()
+                              and item.get("disposition", "").strip()]
+                if not actionable:
+                    raise ValueError(
+                        "Reviewer changes_required requires at least one "
+                        "actionable finding")
     elif kind == "decision":
         if result["verdict"] not in {"approved", "changes_required", "blocked"}:
             raise ValueError("Invalid Architect verdict")
-        if not isinstance(result["reason"], str) or not isinstance(result["inspected"], list) or not all(isinstance(item, str) and item.strip() for item in result["inspected"]):
+        if (not isinstance(result["reason"], str)
+                or not isinstance(result["correction"], str)
+                or not isinstance(result["inspected"], list)
+                or not all(isinstance(item, str) and item.strip()
+                           for item in result["inspected"])):
             raise ValueError("Invalid Architect inspection evidence")
+        if result["verdict"] == "changes_required" and (
+                not result["reason"].strip() or not result["correction"].strip()):
+            raise ValueError(
+                "Architect changes_required requires a substantive reason and "
+                "a non-empty correction")
         dismissed = result.get("dismissed_findings", [])
         if not isinstance(dismissed, list) or not all(isinstance(item, dict) and all(isinstance(item.get(k), str) for k in ("location", "claim", "reason")) for item in dismissed):
             raise ValueError("Invalid finding dispositions")
@@ -10940,6 +10979,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             "Cannot dispatch while an active verification/inspection is not "
             "proven stopped; reconcile the exact ownership first")
     job_id = uuid.uuid4().hex[:12]
+    retry_attempt = None
     archive = archive or (run_dir / "jobs")
     host = host or (state["host"] if state is not None else "codex")
     authorization_state = grant_state or state
@@ -11034,6 +11074,31 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 "Refusing an incompatible decision route before dispatch; the "
                 "existing route authorization remains unused. Select the pinned "
                 "High route or explicitly configure and authorize a High fallback.")
+    retry_enabled = (isinstance(state, dict)
+                     and isinstance(state.get("retry_ledger"), dict)
+                     and state["retry_ledger"].get("version")
+                     == RETRY_LEDGER_VERSION)
+    if retry_enabled:
+        retry_block = retry_boundary_exhausted(state)
+        if retry_block:
+            reason = retry_block.get("reason_code")
+            message = (
+                f"Dispatch refused by the retry ledger ({reason}); boundary "
+                f"{retry_block.get('boundary_key')} has no automatic redispatch "
+                "remaining. A material plan/amendment change or an explicit "
+                "operator-scoped retry resolution is required.")
+            state["status"] = "blocked"
+            state["pause_reason"] = message
+            if isinstance(state.get("retry_ledger"), dict):
+                state["retry_ledger"]["last_refusal"] = {
+                    "at": now(), "reason_code": reason,
+                    "boundary_key": retry_block.get("boundary_key"),
+                    "role": role, "kind": kind}
+            save(run_dir, state)
+            journal_event(run_dir, state, "retry_ledger_refused",
+                          role=role, kind=kind, reason_code=reason,
+                          boundary_key=retry_block.get("boundary_key"))
+            raise RuntimeError(message)
     authoritative_dir = grant_dir or run_dir
     grant_state_dir = grant_state_dir or authoritative_dir
     ledger_reservation_id = grant_reservation_id or job_id
@@ -11565,6 +11630,50 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         raise RuntimeError(
             "Dispatch not attempted: " + binding_problem
             + f" (diagnostic: {rejection_path})")
+    retry_attempt = None
+    if retry_enabled:
+        # Reserve the exact attempt under the run lock immediately before the
+        # launch boundary (never after a dispatch).  This is the durable budget
+        # the next call is checked against.
+        retry_reservation = reserve_stage_attempt(
+            state, phase=state.get("phase"),
+            batch_index=state.get("batch_index", 0), lane=assignment,
+            job_id=job_id)
+        if not retry_reservation.get("allowed"):
+            reason = retry_reservation.get("reason_code")
+            message = (
+                f"Dispatch refused by the retry ledger ({reason}); no worker was "
+                "launched. Reconcile an uncertain prior attempt or obtain a "
+                "material/operator-scoped retry boundary.")
+            if reservation is not None:
+                try:
+                    release_route_grant(
+                        authorization_state, authoritative_dir, role, route,
+                        "retry ledger refused before launch",
+                        reservation_id=ledger_reservation_id, cfg=cfg,
+                        deadline=deadline, state_dir=grant_state_dir,
+                        proven_no_exec=True)
+                except GrantLedgerTimeout:
+                    pass
+            state["status"] = "blocked"
+            state["pause_reason"] = message
+            if isinstance(state.get("retry_ledger"), dict):
+                state["retry_ledger"]["last_refusal"] = {
+                    "at": now(), "reason_code": reason,
+                    "boundary_key": retry_reservation.get("boundary_key"),
+                    "role": role, "kind": kind}
+            save(run_dir, state)
+            journal_event(run_dir, state, "retry_ledger_refused",
+                          role=role, kind=kind, reason_code=reason,
+                          boundary_key=retry_reservation.get("boundary_key"))
+            raise RuntimeError(message)
+        retry_attempt = retry_reservation.get("attempt")
+        if retry_reservation.get("automatic"):
+            journal_event(run_dir, state, "retry_redispatch_reserved",
+                          role=role, kind=kind, job_id=job_id,
+                          boundary_key=retry_reservation.get("boundary_key"),
+                          attempt_id=(retry_attempt or {}).get("attempt_id"))
+        save(run_dir, state)
     spent_fallback = None
     spent_worker_fallback = None
     if host_fallback_selected or fallback_selected:
@@ -11669,6 +11778,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     try:
         with log:
             spawn_attempted = True
+            if retry_attempt is not None and state is not None:
+                retry_attempt["dispatched"] = True
+                retry_attempt["launched_at"] = now()
+                save(run_dir, state)
             proc, lease_fd = _spawn_guarded(cmd, project, env, log,
                                             launch_file=launch_file,
                                             stdin_data=stdin_data)
@@ -11871,6 +11984,11 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                     state, job, final_snapshot, phase="completion",
                     checkout_sha256=final_checkout_sha)
             job["status"] = "complete"
+            if retry_attempt is not None:
+                record_stage_attempt_outcome(
+                    state, retry_attempt, outcome="complete",
+                    failure_class=None, reason_code="complete",
+                    job_id=job_id, budgeted=False)
             state.setdefault("completed_jobs", []).append(job)
             state["active_job"] = None
             state["retry_session"] = None
@@ -11887,6 +12005,18 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         return report, job
     except BaseException as exc:
         if handled_failure:
+            if retry_attempt is not None and state is not None:
+                # The attempt already persisted a containment/source failure.
+                # Close the reservation so recovery does not re-reserve it; it
+                # is not a retry-budget failure because reconciliation, not a
+                # redispatch, is the supported next step.
+                record_stage_attempt_outcome(
+                    state, retry_attempt, outcome="failed",
+                    failure_class="deterministic",
+                    reason_code="containment_or_source_failure",
+                    job_id=job_id, stopped=False, source_intact=False,
+                    budgeted=False)
+                save(run_dir, state)
             raise
         prelaunch_transport = (isinstance(exc, OSError)
                                and getattr(exc, "errno", None) == errno.E2BIG)
@@ -12041,6 +12171,22 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             "error": str(exc), "status": job["status"], "at": now(),
             "source": _source_identity_view(failure_source),
             "checkout_sha256": failure_checkout_sha})
+        if retry_attempt is not None and state is not None:
+            classification = classify_dispatch_failure(
+                exc, spawned=spawn_attempted, stopped=stopped)
+            if job.get("source_mutation") or isinstance(job.get("permission_blocked"), dict):
+                classification = {**classification,
+                                  "failure_class": "deterministic",
+                                  "reason_code": "containment_or_authority_failure",
+                                  "budgeted": False}
+            record_stage_attempt_outcome(
+                state, retry_attempt, outcome=classification["outcome"],
+                failure_class=classification["failure_class"],
+                reason_code=classification["reason_code"], job_id=job_id,
+                stopped=stopped,
+                source_intact=(bool(mutation.get("mutated") is False)
+                               and failure_snapshot is not None),
+                budgeted=classification["budgeted"])
         if state is not None:
             state.setdefault("failed_jobs", []).append(job)
             # Clear active identity only when the relevant execution is proven
@@ -16112,6 +16258,12 @@ def escalate_to_diagnose(run_dir, state, report, *, source="implementer_escalati
 
 
 def handle_repair(run_dir, state, cfg, reason):
+    if not isinstance(reason, str) or not reason.strip():
+        # A correction without substantive text would launch an implement cycle
+        # with no instruction.  Stay at the report boundary instead.
+        raise ValueError(
+            "A repair/correction requires non-empty corrective text; no "
+            "implement cycle was started")
     state["check_progress"] = None
     state.pop("single_batch_verification", None)
     state["corrections"] += 1
@@ -16315,7 +16467,15 @@ def _review_plan_guard(state):
                 "new plan before review or acceptance", code="plan_not_approved",
                 details={"plan_version": version,
                          "batch_index": state.get("batch_index", 0)})
-    elif int(state.get("amendment_epoch", 0) or 0) > 0:
+    blocker = _plan_confirmation_blocker(state)
+    if blocker:
+        raise VerificationEvidenceRejected(
+            blocker["message"], code=blocker["code"],
+            details={"plan_version": version,
+                     "plan_revision": blocker.get("plan_revision"),
+                     "amendment_epoch": blocker.get("amendment_epoch"),
+                     "batch_index": state.get("batch_index", 0)})
+    if not isinstance(authority, dict) and int(state.get("amendment_epoch", 0) or 0) > 0:
         # An amendment advanced the authority epoch.  A plan restored without a
         # matching authority record cannot be the versioned replan.
         raise VerificationEvidenceRejected(
@@ -21072,7 +21232,20 @@ def advance(run_dir, state, cfg, deadline=None):
         state["diagnosis_reason"] = None
         state.pop("verification_interrupted", None)
         if state["plan_approval"]:
-            pause_with(run_dir, state, "Review plan in state.json, then use approve-plan", "awaiting_plan_approval")
+            state["consultation_request"] = _new_consultation_request(state)
+            run_id = state.get("id")
+            pause_with(
+                run_dir, state,
+                ("Plan approval is required. Present the proposal with "
+                 "orchestrator_consult, then the operator accepts with "
+                 f"`operator: approve-plan {run_id} --confirm approve-plan:{run_id}` "
+                 "from an interactive terminal"),
+                "awaiting_plan_approval")
+            journal_event(run_dir, state, "consultation_requested",
+                          request_id=state["consultation_request"]["id"],
+                          proposal_sha256=state["consultation_request"]["proposal_sha256"],
+                          plan_revision=state.get("plan_revision", 0),
+                          amendment_epoch=state.get("amendment_epoch", 0))
         else:
             save(run_dir, state)
         return
@@ -23470,6 +23643,7 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
                            "reported_cache_write_tokens": None, "sources": [],
                            "reported_provider_cost": None,
                            "cost_status": "unavailable"},
+                 "retry_ledger": {"version": 1, "boundaries": {}},
                  "model_routes": selection["routes"]}
         if handoff is not None:
             state["plan"] = plan
@@ -23479,14 +23653,32 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
                 "plan_version": state["plan_version"],
                 "plan_revision": state["plan_revision"],
                 "amendment_epoch": 0, "authority_epoch": 0,
-                "approved": True, "source": "approved_handoff",
+                # An imported handoff names the proposal; it is not consent.
+                # ``authorize_handoff`` requests confirmation and never sets
+                # approval before the protected terminal action runs.
+                "approved": False, "source": "approved_handoff_pending_confirmation",
                 "recorded_at": now()}
             state["approved_handoff"] = {k: v for k, v in handoff.items() if k != "plan"}
+            target_phase = "explore" if require_explorer else "implement"
             state["handoff_authorization"] = {
-                "explicit_user_authorization": True,
+                "version": 2,
+                "requested": True,
+                "confirmed": False,
+                "explicit_user_authorization": False,
                 "file": str(Path(handoff_path).expanduser().resolve()),
-                "sha256": hashlib.sha256(handoff_bytes).hexdigest(), "at": now()}
-            state["phase"] = "explore" if require_explorer else "implement"
+                "sha256": hashlib.sha256(handoff_bytes).hexdigest(),
+                "handoff_sha256": state["plan_version"],
+                "plan_revision": state["plan_revision"],
+                "amendment_epoch": 0,
+                "target_phase": target_phase,
+                "at": now()}
+            state["phase"] = "plan"
+            state["status"] = "awaiting_plan_approval"
+            state["consultation_request"] = _new_consultation_request(state)
+            state["pause_reason"] = (
+                "Imported handoff awaits operator confirmation before worker "
+                f"admission: operator: approve-plan {identifier} --confirm "
+                f"approve-plan:{identifier}")
         save(folder, state)
         atomic_json(folder / "control.json", {"action": "run"})
         try:
@@ -24224,8 +24416,9 @@ def _record_launch_missing(folder, state, target, identity, evidence, *,
 
 def modify(run_id, action, role=None, retry_verification=False,
            launch_missing=False, evidence=None, confirmation=None):
+    authorization = None
     if action in HUMAN_ONLY_ACTIONS:
-        require_human_operator(action, run_id, confirmation)
+        authorization = require_human_operator(action, run_id, confirmation)
     if action == "cancel":
         _operator_action_allowed("cancel")
     if launch_missing:
@@ -24241,7 +24434,8 @@ def modify(run_id, action, role=None, retry_verification=False,
         # The supervisor may have saved another checkpoint since the first read.
         folder, state = load(run_id)
         launch = modify_locked(folder, state, run_id, action, role, retry_verification,
-                               launch_missing=launch_missing, evidence=evidence)
+                               launch_missing=launch_missing, evidence=evidence,
+                               authorization=authorization)
     if action == "reconcile":
         # CLI-facing confirmation only; MCP calls reconcile_run directly so the
         # JSON-RPC stdout stream stays protocol-clean.
@@ -24250,51 +24444,190 @@ def modify(run_id, action, role=None, retry_verification=False,
         detach(run_id)
 
 
-def modify_locked(folder, state, run_id, action, role=None, retry_verification=False,
-                  launch_missing=False, evidence=None):
-    if action == "approve-plan":
-        if state["status"] != "awaiting_plan_approval":
-            raise RuntimeError("Run is not awaiting plan approval")
-        ensure_checkout_lease(state, adopt_legacy=True)
-        authority = state.get("plan_authority")
-        if isinstance(authority, dict):
-            approval = {
-                "plan_version": state.get("plan_version"),
-                "plan_revision": state.get("plan_revision", 0),
-                "amendment_epoch": state.get("amendment_epoch", 0),
-                "approved_at": now(),
-            }
-            authority.update({
-                "approved": True,
-                "approval": approval,
-                "approved_plan_version": state.get("plan_version"),
-                "approved_plan_revision": state.get("plan_revision", 0),
-                "approved_amendment_epoch": state.get("amendment_epoch", 0),
-                "approved_authority_epoch": state.get("authority_epoch", 0),
-                "approved_at": approval["approved_at"]})
-        state["status"] = "running"
-        state["pause_reason"] = None
-        preflight = permission_preflight(state, config(), Path(state["project"]))
+def record_plan_approval(state, *, source, authorization=None, consult_id=None):
+    """Bind a human plan approval to exact run, checkout and proposal identity.
+
+    The durable approval is deliberately redundant with the historical
+    ``approved_*`` fields so older readers keep working.  The versioned
+    ``approval_kind``/``proposal_sha256``/checkout binding lets admission and
+    review reject a stale or replayed confirmation.
+    """
+    project = os.path.realpath(str(state.get("project")))
+    lease = state.get("project_lease") if isinstance(state.get("project_lease"),
+                                                      dict) else {}
+    request = state.get("consultation_request")
+    request = request if isinstance(request, dict) else {}
+    plan = state.get("plan")
+    proposal_sha = (content_hash(plan) if plan is not None
+                    else state.get("plan_version"))
+    authorization = authorization if isinstance(authorization, dict) else {}
+    approval = {
+        "version": 2,
+        "approval_kind": "plan",
+        "confirmed": True,
+        "run_id": state.get("id"),
+        "checkout": {"canonical_path": project,
+                     "lease_id": lease.get("lease_id"),
+                     "checkout_key": lease.get("checkout_key")},
+        "proposal_sha256": proposal_sha,
+        "plan_version": state.get("plan_version"),
+        "plan_revision": state.get("plan_revision", 0),
+        "amendment_epoch": state.get("amendment_epoch", 0),
+        "authority_epoch": state.get("authority_epoch", 0),
+        "consult_id": consult_id or request.get("id"),
+        "approved_at": now(),
+        "source": source,
+        "actor": authorization.get("actor"),
+        "method": authorization.get("method"),
+        "confirmation_sha256": authorization.get("confirmation_sha256"),
+    }
+    authority = state.get("plan_authority")
+    authority = dict(authority) if isinstance(authority, dict) else {}
+    authority.update({
+        "plan_version": state.get("plan_version"),
+        "plan_revision": state.get("plan_revision", 0),
+        "amendment_epoch": state.get("amendment_epoch", 0),
+        "authority_epoch": state.get("authority_epoch", 0),
+        "approved": True,
+        "approval": approval,
+        "approved_plan_version": state.get("plan_version"),
+        "approved_plan_revision": state.get("plan_revision", 0),
+        "approved_amendment_epoch": state.get("amendment_epoch", 0),
+        "approved_authority_epoch": state.get("authority_epoch", 0),
+        "approved_at": approval["approved_at"],
+        "source": source,
+        "recorded_at": now(),
+    })
+    state["plan_authority"] = authority
+    return approval
+
+
+def _plan_confirmation_blocker(state):
+    """Why the current plan approval is not confirmed, or None.
+
+    Read-only.  It is used by review/recovery and again under the run lock
+    immediately before dispatch, so a gate created or amended after a preview
+    can never be admitted by a stale status projection.
+    """
+    plan = state.get("plan")
+    plan_sha = content_hash(plan) if plan is not None else state.get("plan_version")
+    handoff = state.get("handoff_authorization")
+    if isinstance(handoff, dict) and int(handoff.get("version", 0) or 0) >= 2:
+        if not handoff.get("requested"):
+            return None
+        if (int(handoff.get("plan_revision", -1)) != int(state.get("plan_revision", 0))
+                or int(handoff.get("amendment_epoch", -1))
+                != int(state.get("amendment_epoch", 0))):
+            return {"code": "plan_changed",
+                    "message": ("The imported handoff belongs to a superseded plan "
+                                "revision or amendment epoch; confirm the current "
+                                "plan again"),
+                    "plan_revision": handoff.get("plan_revision"),
+                    "amendment_epoch": handoff.get("amendment_epoch")}
+        if handoff.get("handoff_sha256") and plan_sha and \
+                handoff.get("handoff_sha256") != plan_sha:
+            return {"code": "plan_changed",
+                    "message": ("The imported handoff proposal digest changed; "
+                                "confirm the current plan again"),
+                    "plan_revision": state.get("plan_revision", 0),
+                    "amendment_epoch": state.get("amendment_epoch", 0)}
+        if (not handoff.get("confirmed")
+                or not handoff.get("explicit_user_authorization")):
+            return {"code": "handoff_confirmation_required",
+                    "message": ("The imported handoff has not been confirmed by an "
+                                "interactive operator; approve the plan in the "
+                                "operator terminal before worker admission"),
+                    "plan_revision": handoff.get("plan_revision"),
+                    "amendment_epoch": handoff.get("amendment_epoch")}
+    authority = state.get("plan_authority")
+    approval = authority.get("approval") if isinstance(authority, dict) else None
+    if isinstance(approval, dict):
+        if approval.get("approval_kind") == "plan" and approval.get("confirmed") is False:
+            return {"code": "plan_not_approved",
+                    "message": ("The recorded plan approval is unconfirmed; obtain "
+                                "the interactive operator confirmation"),
+                    "plan_revision": approval.get("plan_revision"),
+                    "amendment_epoch": approval.get("amendment_epoch")}
+        if approval.get("proposal_sha256") and plan_sha and \
+                approval.get("proposal_sha256") != plan_sha:
+            return {"code": "plan_changed",
+                    "message": ("The plan approval digest belongs to different plan "
+                                "content; obtain a fresh plan approval"),
+                    "plan_revision": state.get("plan_revision", 0),
+                    "amendment_epoch": state.get("amendment_epoch", 0)}
+        if (int(approval.get("plan_revision", -1)) != int(state.get("plan_revision", 0))
+                or int(approval.get("amendment_epoch", -1))
+                != int(state.get("amendment_epoch", 0))):
+            return {"code": "plan_changed",
+                    "message": ("The plan approval belongs to a superseded revision "
+                                "or amendment epoch; obtain a fresh plan approval"),
+                    "plan_revision": approval.get("plan_revision"),
+                    "amendment_epoch": approval.get("amendment_epoch")}
+    return None
+
+
+def _approve_plan_transition_locked(folder, state, run_id, *,
+                                    authorization=None,
+                                    source="operator:approve-plan",
+                                    consult_id=None):
+    if state.get("status") != "awaiting_plan_approval":
+        raise RuntimeError("Run is not awaiting plan approval")
+    ensure_checkout_lease(state, adopt_legacy=True)
+    blocker = _plan_confirmation_blocker(state)
+    # The stored gate itself is the pending confirmation.  Only a genuinely
+    # stale/unconfirmed prior approval is refused here.
+    if blocker and blocker.get("code") == "plan_changed":
+        raise RuntimeError(blocker["message"])
+    approval = record_plan_approval(
+        state, source=source, authorization=authorization, consult_id=consult_id)
+    handoff = state.get("handoff_authorization")
+    if isinstance(handoff, dict) and int(handoff.get("version", 0) or 0) >= 2:
+        handoff.update({
+            "confirmed": True,
+            "explicit_user_authorization": True,
+            "confirmed_at": approval["approved_at"],
+            "confirmed_by": (authorization or {}).get("actor"),
+            "confirmed_source": source,
+            "approval_proposal_sha256": approval["proposal_sha256"]})
+        target = handoff.get("target_phase")
+        if target in {"plan", "explore", "implement"}:
+            state["phase"] = target
+    state["status"] = "running"
+    state["pause_reason"] = None
+    preflight = permission_preflight(state, config(), Path(state["project"]))
+    save(folder, state)
+    if not preflight.get("ok"):
+        state["status"] = "blocked"
+        state["pause_reason"] = _preflight_block_reason(
+            preflight,
+            "Plan approved, but dispatch is blocked by known missing "
+            "authority/configuration:")
         save(folder, state)
-        if not preflight.get("ok"):
-            state["status"] = "blocked"
-            state["pause_reason"] = _preflight_block_reason(
-                preflight,
-                "Plan approved, but dispatch is blocked by known missing "
-                "authority/configuration:")
-            save(folder, state)
-            journal_event(folder, state, "plan_approved_blocked",
-                          plan_version=state.get("plan_version"),
-                          plan_revision=state.get("plan_revision", 0),
-                          amendment_epoch=state.get("amendment_epoch", 0),
-                          missing=len(preflight.get("missing") or []))
-            return False
-        atomic_json(folder / "control.json", {"action": "run"})
-        journal_event(folder, state, "plan_approved",
+        journal_event(folder, state, "plan_approved_blocked",
                       plan_version=state.get("plan_version"),
                       plan_revision=state.get("plan_revision", 0),
-                      amendment_epoch=state.get("amendment_epoch", 0))
-        return True
+                      amendment_epoch=state.get("amendment_epoch", 0),
+                      missing=len(preflight.get("missing") or []))
+        return False
+    atomic_json(folder / "control.json", {"action": "run"})
+    journal_event(folder, state, "plan_approved",
+                  plan_version=state.get("plan_version"),
+                  plan_revision=state.get("plan_revision", 0),
+                  amendment_epoch=state.get("amendment_epoch", 0),
+                  approval_kind=approval["approval_kind"],
+                  proposal_sha256=approval["proposal_sha256"],
+                  consult_id=approval.get("consult_id"),
+                  source=source)
+    return True
+
+
+def modify_locked(folder, state, run_id, action, role=None, retry_verification=False,
+                  launch_missing=False, evidence=None, authorization=None,
+                  consult_id=None):
+    if action == "approve-plan":
+        return _approve_plan_transition_locked(
+            folder, state, run_id, authorization=authorization,
+            source="operator:approve-plan", consult_id=consult_id)
     if action == "approve-fallback":
         if state.get("active_job") or state.get("active_check"):
             raise RuntimeError("Reconcile the in-flight operation before authorizing a fallback")
@@ -25475,6 +25808,414 @@ def _finished_dispatch_recovery_ready(run_dir, state):
     return bool(inspection.get("stopped"))
 
 
+RETRY_LEDGER_VERSION = 1
+# The budget covers a logical boundary as a whole: the initial dispatch plus at
+# most one automatic redispatch.  Polling, resume, a new job id or changed
+# wording cannot add to it.
+RETRY_ATTEMPT_BUDGET = 2
+
+
+def retry_boundary_key(state, *, phase=None, batch_index=None, lane=None):
+    phase = phase if phase is not None else state.get("phase")
+    batch = state.get("batch_index", 0) if batch_index is None else batch_index
+    key = (f"{phase}|{batch}|{state.get('plan_revision', 0)}"
+           f"|{state.get('amendment_epoch', 0)}")
+    if lane:
+        key += f"|{lane}"
+    return key
+
+
+def _retry_ledger(state):
+    ledger = state.get("retry_ledger")
+    if (not isinstance(ledger, dict)
+            or ledger.get("version") != RETRY_LEDGER_VERSION):
+        ledger = {"version": RETRY_LEDGER_VERSION, "boundaries": {}}
+        state["retry_ledger"] = ledger
+    if not isinstance(ledger.get("boundaries"), dict):
+        ledger["boundaries"] = {}
+    return ledger
+
+
+def _retry_boundary(state, *, phase=None, batch_index=None, lane=None, create=False):
+    key = retry_boundary_key(state, phase=phase, batch_index=batch_index, lane=lane)
+    if create:
+        ledger = _retry_ledger(state)
+        boundary = ledger["boundaries"].setdefault(key, {})
+    else:
+        ledger = state.get("retry_ledger")
+        if not isinstance(ledger, dict):
+            return key, None
+        boundary = (ledger.get("boundaries") or {}).get(key)
+        if not isinstance(boundary, dict):
+            return key, None
+    boundary.setdefault("version", RETRY_LEDGER_VERSION)
+    boundary.setdefault("attempts", [])
+    boundary.setdefault("exhausted", False)
+    boundary.setdefault("auto_redispatches", 0)
+    boundary.setdefault("created_at", now())
+    if not isinstance(boundary.get("attempts"), list):
+        boundary["attempts"] = []
+    return key, boundary
+
+
+def retry_boundary_exhausted(state, *, phase=None, batch_index=None, lane=None):
+    """Read-only exhausted/pending view of the current logical boundary."""
+    key, boundary = _retry_boundary(
+        state, phase=phase, batch_index=batch_index, lane=lane)
+    if boundary is None:
+        return None
+    if boundary.get("exhausted"):
+        return {"reason_code": "retry_exhausted", "boundary_key": key,
+                "auto_redispatches": boundary.get("auto_redispatches", 0),
+                "attempts": list(boundary.get("attempts") or []),
+                "operator_action": (f"operator: review-retry-boundary "
+                                    f"{state.get('id')}")}
+    pending = [item for item in boundary.get("attempts") or []
+               if item.get("outcome") is None and item.get("dispatched")]
+    if pending:
+        return {"reason_code": "attempt_pending_recovery", "boundary_key": key,
+                "recover": pending[-1],
+                "operator_action": "orchestrator_reconcile"}
+    return None
+
+
+def _last_retry_failure(state, *, phase=None, batch_index=None, lane=None):
+    _, boundary = _retry_boundary(
+        state, phase=phase, batch_index=batch_index, lane=lane)
+    if boundary is None:
+        return None
+    failures = [item for item in boundary.get("attempts") or []
+                if item.get("budgeted")]
+    return failures[-1] if failures else None
+
+
+def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
+                          job_id=None, attempt_id=None, at=None):
+    """Reserve the next typed attempt atomically, before any launch.
+
+    The caller holds the run lock.  A reserved-but-not-launched record is
+    recovered rather than duplicated; a dispatched record without an outcome
+    must be reconciled before any further attempt.
+    """
+    key, boundary = _retry_boundary(
+        state, phase=phase, batch_index=batch_index, lane=lane, create=True)
+    attempts = boundary["attempts"]
+    unfinished = [item for item in attempts if item.get("outcome") is None]
+    if unfinished:
+        last = unfinished[-1]
+        if not last.get("dispatched"):
+            last["recovered_at"] = at or now()
+            last["recovered_count"] = int(last.get("recovered_count", 0)) + 1
+            boundary["updated_at"] = at or now()
+            return {"allowed": True, "reason_code": "reservation_recovered",
+                    "boundary_key": key, "attempt": last, "recovered": True,
+                    "automatic": False}
+        return {"allowed": False, "reason_code": "attempt_pending_recovery",
+                "boundary_key": key, "recover": last, "automatic": False}
+    if boundary.get("exhausted"):
+        return {"allowed": False, "reason_code": "retry_exhausted",
+                "boundary_key": key, "automatic": False,
+                "attempts": list(attempts)}
+    budgeted = [item for item in attempts if item.get("budgeted")]
+    deterministic = [item for item in budgeted
+                     if item.get("failure_class") == "deterministic"]
+    if deterministic:
+        boundary["exhausted"] = True
+        boundary["exhausted_reason"] = "deterministic_failure"
+        boundary["updated_at"] = at or now()
+        return {"allowed": False, "reason_code": "retry_exhausted",
+                "boundary_key": key, "automatic": False,
+                "failure_class": "deterministic",
+                "attempts": list(attempts)}
+    transient = [item for item in budgeted
+                 if item.get("failure_class") in {"transient", "rate_limit"}]
+    if transient:
+        if any(item.get("stopped") is not True
+               or item.get("source_intact") is not True for item in transient):
+            return {"allowed": False, "reason_code": "recovery_unproven",
+                    "boundary_key": key, "automatic": False,
+                    "attempts": list(attempts)}
+        if len(transient) >= RETRY_ATTEMPT_BUDGET:
+            boundary["exhausted"] = True
+            boundary["exhausted_reason"] = "retry_budget"
+            boundary["updated_at"] = at or now()
+            return {"allowed": False, "reason_code": "retry_exhausted",
+                    "boundary_key": key, "automatic": False,
+                    "attempts": list(attempts)}
+    record = {
+        "attempt_id": attempt_id or uuid.uuid4().hex[:16],
+        "at": at or now(),
+        "boundary_key": key,
+        "failure_class": None,
+        "reason_code": "reserved",
+        "dispatched": False,
+        "job_id": job_id,
+        "outcome": None,
+        "budgeted": None,
+    }
+    attempts.append(record)
+    automatic = bool(transient)
+    if automatic:
+        boundary["auto_redispatches"] = int(boundary.get("auto_redispatches", 0)) + 1
+    boundary["updated_at"] = at or now()
+    return {"allowed": True,
+            "reason_code": ("redispatch_reserved" if automatic
+                            else "attempt_reserved"),
+            "boundary_key": key, "attempt": record, "automatic": automatic}
+
+
+def record_stage_attempt_outcome(state, attempt, *, outcome="complete",
+                                 failure_class=None, reason_code="complete",
+                                 job_id=None, stopped=None, source_intact=None,
+                                 budgeted=None, at=None):
+    """Record the typed outcome of one reserved attempt."""
+    if not isinstance(attempt, dict):
+        return None
+    key = attempt.get("boundary_key") or retry_boundary_key(state)
+    ledger = state.get("retry_ledger")
+    boundary = ((ledger.get("boundaries") or {}).get(key)
+                if isinstance(ledger, dict) else None)
+    if not isinstance(boundary, dict):
+        return None
+    record = next((item for item in boundary.get("attempts") or []
+                   if item.get("attempt_id") == attempt.get("attempt_id")), None)
+    if record is None:
+        return None
+    record.update({
+        "outcome": outcome,
+        "failure_class": failure_class,
+        "reason_code": reason_code,
+        "job_id": job_id or record.get("job_id"),
+        "finished_at": at or now(),
+        "stopped": stopped if stopped is not None else record.get("stopped"),
+        "source_intact": (source_intact if source_intact is not None
+                          else record.get("source_intact")),
+    })
+    if budgeted is None:
+        budgeted = failure_class in {"transient", "rate_limit", "deterministic"}
+    record["budgeted"] = bool(budgeted)
+    if failure_class == "deterministic" and budgeted:
+        boundary["exhausted"] = True
+        boundary["exhausted_reason"] = "deterministic_failure"
+    elif outcome == "complete":
+        boundary["last_complete_at"] = record["finished_at"]
+    failures = [item for item in boundary.get("attempts") or []
+                if item.get("budgeted")]
+    transient = [item for item in failures
+                 if item.get("failure_class") in {"transient", "rate_limit"}]
+    if len(transient) >= RETRY_ATTEMPT_BUDGET:
+        boundary["exhausted"] = True
+        boundary["exhausted_reason"] = "retry_budget"
+    boundary["updated_at"] = record["finished_at"]
+    return record
+
+
+def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
+                         reason, actor=None, at=None):
+    """Explicit scoped operator resolution: start a fresh boundary.
+
+    Only this helper resets an exhausted budget; ordinary resume/reconcile
+    deliberately do not.
+    """
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("A retry-boundary reset requires a written reason")
+    key, boundary = _retry_boundary(
+        state, phase=phase, batch_index=batch_index, lane=lane, create=True)
+    history = boundary.setdefault("resets", [])
+    history.append({"at": at or now(), "reason": reason.strip(),
+                    "actor": actor or _operator_actor(),
+                    "attempts": list(boundary.get("attempts") or []),
+                    "exhausted": bool(boundary.get("exhausted"))})
+    boundary["attempts"] = []
+    boundary["exhausted"] = False
+    boundary["exhausted_reason"] = None
+    boundary["auto_redispatches"] = 0
+    boundary["reset_at"] = at or now()
+    boundary["reset_reason"] = reason.strip()
+    boundary["updated_at"] = at or now()
+    return {"ok": True, "boundary_key": key, "boundary": boundary}
+
+
+def classify_dispatch_failure(exc, *, spawned, stopped=None):
+    """Classify one failed dispatch for the retry ledger.
+
+    Deterministic is the conservative default; only an explicit rate limit,
+    whole-stage timeout or ordinary subprocess/OS failure gets a transient
+    class.  An interruption neither earns nor consumes budget.
+    """
+    if isinstance(exc, InterruptedError):
+        return {"failure_class": None, "reason_code": "interrupted",
+                "budgeted": False, "outcome": "interrupted"}
+    if not spawned:
+        return {"failure_class": "deterministic",
+                "reason_code": "prelaunch_failure", "budgeted": False,
+                "outcome": "failed"}
+    message = str(exc).casefold()
+    if "rate_limited" in message or "rate limit" in message:
+        return {"failure_class": "rate_limit", "reason_code": "rate_limited",
+                "budgeted": True, "outcome": "failed"}
+    if isinstance(exc, (TimeoutError, OSError, subprocess.SubprocessError)):
+        return {"failure_class": "transient", "reason_code": "transient_error",
+                "budgeted": True, "outcome": "failed"}
+    # Admission/containment/source/permission failures are deterministic but
+    # are not retry-budget candidates: they stay with their existing
+    # preflight/reconcile gates and must not masquerade as a paid retry.
+    admission_tokens = (
+        "permission", "authorization", "credential", "source_integrity",
+        "read-only", "read only", "preflight", "binding",
+        "source changed", "candidate changed")
+    if any(token in message for token in admission_tokens):
+        return {"failure_class": "deterministic",
+                "reason_code": "admission_failure", "budgeted": False,
+                "outcome": "failed"}
+    deterministic_tokens = ("contract_version", "invalid", "report", "schema")
+    if any(token in message for token in deterministic_tokens):
+        return {"failure_class": "deterministic",
+                "reason_code": "deterministic_error", "budgeted": True,
+                "outcome": "failed"}
+    return {"failure_class": "deterministic",
+            "reason_code": "deterministic_error", "budgeted": True,
+            "outcome": "failed"}
+
+
+def _decision_payload(state, *, action, reason_code, cls, prerequisites=None,
+                      capability=None, attempt_owner=None):
+    return {
+        "action": action,
+        "reason_code": reason_code,
+        "class": cls,
+        "bounded": True,
+        "prerequisites": list(prerequisites or []),
+        "capability": capability,
+        "boundary": {
+            "status": state.get("status"),
+            "phase": state.get("phase"),
+            "batch_index": state.get("batch_index", 0),
+            "plan_version": state.get("plan_version"),
+            "plan_revision": state.get("plan_revision", 0),
+            "amendment_epoch": state.get("amendment_epoch", 0),
+            "attempt_owner": attempt_owner,
+            "retry_boundary": retry_boundary_key(state),
+        },
+    }
+
+
+def decision_view(state, *, attempt_owner=None):
+    """One typed admission/recovery projection shared by every read path.
+
+    Additive to the existing ``next_action`` strings: callers may keep using
+    the established action while a machine-readable reason code, class,
+    prerequisites and boundary are also available.
+    """
+    action = next_action_for(state, attempt_owner=attempt_owner)
+    status = state.get("status")
+    if status in FINAL_STATES or action == "none":
+        return _decision_payload(state, action="none", reason_code="terminal",
+                                 cls="none", attempt_owner=attempt_owner)
+    retry = retry_boundary_exhausted(state)
+    if retry:
+        if retry.get("reason_code") == "attempt_pending_recovery":
+            return _decision_payload(
+                state, action="orchestrator_reconcile",
+                reason_code="reconcile_uncertain", cls="reconcile",
+                prerequisites=["proven_stopped_execution"],
+                attempt_owner=attempt_owner)
+        return _decision_payload(
+            state,
+            action=retry.get("operator_action")
+            or f"operator: review-retry-boundary {state.get('id')}",
+            reason_code="retry_exhausted", cls="retry_exhausted",
+            prerequisites=["operator_review_of_retry_boundary"],
+            attempt_owner=attempt_owner)
+    conflict = None
+    if status == "checkout_conflict":
+        conflict = state.get("checkout_conflict") or {"kind": "conflict"}
+    else:
+        try:
+            conflict = checkout_conflict(state)
+        except (OSError, ValueError, RuntimeError):
+            conflict = None
+    if conflict or action == "orchestrator_runs":
+        return _decision_payload(
+            state, action="orchestrator_runs", reason_code="checkout_conflict",
+            cls="lease", prerequisites=["explicit_operator_checkout_resolution"],
+            capability="interactive_operator_terminal", attempt_owner=attempt_owner)
+    if status in {"awaiting_plan_approval", "needs_fallback_approval"}:
+        confirmation = f"approve-plan:{state.get('id')}"
+        return _decision_payload(
+            state, action=action, reason_code="approval_required",
+            cls="human_authorization",
+            prerequisites=["interactive_operator_terminal", "exact_confirmation",
+                           confirmation],
+            capability="interactive_operator_terminal", attempt_owner=attempt_owner)
+    if action == "orchestrator_status":
+        return _decision_payload(state, action=action,
+                                 reason_code="monitor_attempt", cls="monitor",
+                                 attempt_owner=attempt_owner)
+    if action == "orchestrator_reconcile":
+        uncertain = (status == "uncertain"
+                     or (state.get("active_job") or {}).get("status") == "uncertain"
+                     or (state.get("active_check") or {}).get("status") == "uncertain")
+        return _decision_payload(
+            state, action=action,
+            reason_code=("reconcile_uncertain" if uncertain
+                         else "reconcile_stopped"),
+            cls="reconcile", prerequisites=["proven_stopped_execution"],
+            attempt_owner=attempt_owner)
+    if action == "orchestrator_consult":
+        return _decision_payload(
+            state, action=action, reason_code="consultation_required",
+            cls="consultation",
+            prerequisites=["interactive_operator_terminal"],
+            capability="interactive_operator_terminal", attempt_owner=attempt_owner)
+    if str(action).startswith("operator:"):
+        if "authorize-route" in str(action) or "switch-role" in str(action):
+            reason_code, cls = "route_authorization_required", "human_authorization"
+        elif "approve-fallback" in str(action):
+            reason_code, cls = "approval_required", "human_authorization"
+        else:
+            reason_code, cls = "approval_required", "human_authorization"
+        return _decision_payload(
+            state, action=action, reason_code=reason_code, cls=cls,
+            prerequisites=["interactive_operator_terminal"],
+            capability="interactive_operator_terminal", attempt_owner=attempt_owner)
+    if str(action).startswith("prerequisite:"):
+        return _decision_payload(
+            state, action=action, reason_code="prerequisite_missing",
+            cls="prerequisite", attempt_owner=attempt_owner)
+    if status == "rate_limited":
+        return _decision_payload(
+            state, action=action, reason_code="rate_limited",
+            cls="retry_stage", prerequisites=["bounded_cooldown"],
+            attempt_owner=attempt_owner)
+    if status in {"paused", "blocked", "uncertain"}:
+        pause_reason = str(state.get("pause_reason") or "").casefold()
+        if ("source" in pause_reason
+                and ("changed" in pause_reason or "boundary" in pause_reason
+                     or "drift" in pause_reason)):
+            return _decision_payload(
+                state, action=action, reason_code="source_changed",
+                cls="resume", prerequisites=["restore_or_approve_current_source"],
+                attempt_owner=attempt_owner)
+        last = _last_retry_failure(state)
+        if last and last.get("failure_class") == "deterministic":
+            return _decision_payload(
+                state, action=action, reason_code="deterministic_error",
+                cls="retry_stage", prerequisites=["material_change_or_operator_resolution"],
+                attempt_owner=attempt_owner)
+        if last and last.get("failure_class") in {"transient", "rate_limit"}:
+            return _decision_payload(
+                state, action=action, reason_code="transient_error",
+                cls="retry_stage", prerequisites=["proven_stopped_and_intact_source"],
+                attempt_owner=attempt_owner)
+        return _decision_payload(state, action=action,
+                                 reason_code="retry_transient", cls="retry_stage",
+                                 attempt_owner=attempt_owner)
+    return _decision_payload(state, action=action or "orchestrator_stage",
+                             reason_code="advance", cls="advance",
+                             attempt_owner=attempt_owner)
+
+
 def next_action_for(state, *, attempt_owner=None):
     """One current continuation action shared by stage, status and recovery.
 
@@ -25539,9 +26280,9 @@ def next_action_for(state, *, attempt_owner=None):
     if conflict:
         return "orchestrator_runs"
     if status == "awaiting_plan_approval":
-        # The user asked for consultation, so the answer belongs in the
-        # controlling conversation. A terminal `approve-plan` remains available
-        # but is no longer the required path.
+        # The chat may present and discuss the proposal, but only the protected
+        # interactive `approve-plan` path can accept it.  The typed decision in
+        # decision_view() adds the required capability/prerequisite.
         return "orchestrator_consult"
     if status == "needs_fallback_approval":
         return ("operator: approve-fallback "
@@ -25580,14 +26321,16 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
         return {"action": "none", "phase": state.get("phase"), "agent": None,
                 "agent_label": "Complete", "task": "Run is complete.",
                 "expected": "No further action.", "batch": batch,
-                "started_at": None, "role": None, "model": None, "effort": None}
+                "started_at": None, "role": None, "model": None, "effort": None,
+                "decision": decision_view(state, attempt_owner=attempt_owner)}
     if state.get("status") == "checkout_conflict":
         return {"action": "orchestrator_runs", "phase": state.get("phase"),
                 "agent": None, "agent_label": "Checkout conflict",
                 "task": state.get("pause_reason") or "Resolve checkout ownership.",
                 "expected": "An explicit operator resolution, not another stage.",
                 "batch": batch, "started_at": None, "role": None,
-                "model": None, "effort": None}
+                "model": None, "effort": None,
+                "decision": decision_view(state, attempt_owner=attempt_owner)}
     if attempt_owner == "active" and isinstance(started, dict) and started:
         # A foreground call owns this attempt.  Report the captured attempt,
         # never the pending phase's route or the mutable pin.  The continuation
@@ -25617,14 +26360,16 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
             "billing": route.get("billing"),
             "route_source": route.get("route_source"),
             "config_route_differs": route.get("differs_from_configured"),
-            "expected_phase": state.get("phase")}
+            "expected_phase": state.get("phase"),
+            "decision": decision_view(state, attempt_owner=attempt_owner)}
     if state.get("status") in PAUSED_STATES or state.get("active_job") or state.get("active_check"):
         return {"action": next_action_for(state, attempt_owner=attempt_owner),
                 "phase": state.get("phase"),
                 "agent": None, "agent_label": "Paused",
                 "task": state.get("pause_reason") or "Resume or reconcile the run.",
                 "expected": "A safe, verified next state.", "batch": batch,
-                "started_at": None, "role": None, "model": None, "effort": None}
+                "started_at": None, "role": None, "model": None, "effort": None,
+                "decision": decision_view(state, attempt_owner=attempt_owner)}
     stage = state.get("phase")
     role = stage_agent_role(stage)
     route = effective_route(state, role)
@@ -25643,7 +26388,8 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
             "route_effective": route.get("effective"),
             "route_source": route.get("source"),
             "config_route_differs": route.get("differs_from_configured"),
-            "expected_phase": stage}
+            "expected_phase": stage,
+            "decision": decision_view(state, attempt_owner=attempt_owner)}
 
 
 def stage_outcome(status, error=None):
@@ -27581,6 +28327,7 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
                          if state.get("verification") is None else None),
             "recovery_classification": recovery_classification(
                 state, attempt_owner=attempt_owner),
+            "decision": decision_view(state, attempt_owner=attempt_owner),
             "progression": progression_view(state, attempt_owner=attempt_owner),
             "consultation": consultation_view(state),
             "execution_environment": execution_environment(
@@ -27629,6 +28376,9 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
         # loses admission must remain byte-for-byte intact.
         return _checkout_conflict_payload(folder, state, exc)
     cfg = config()
+    # Read-only preview decision.  It is never authoritative: admission
+    # recomputes the same decision under the run lock immediately below.
+    preview_decision = decision_view(state, attempt_owner=None)
     with exclusive(folder):
         folder, state = load(run_id)
         try:
@@ -27680,6 +28430,40 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             return stage_payload(folder, state, state.get("phase"), None,
                                  "Run cannot execute", "A running run is required", 0.0,
                                  error=f"unexpected status {state.get('status')!r}")
+        # Recheck the confirmation/authority boundary under the run lock.  A
+        # gate or amendment created after the read-only preview must refuse
+        # here, before any worker/model dispatch or acceptance call.
+        confirmation_blocker = _plan_confirmation_blocker(state)
+        if confirmation_blocker:
+            target_status = ("awaiting_plan_approval"
+                             if state.get("plan")
+                             and (state.get("plan_approval")
+                                  or (state.get("handoff_authorization") or {}).get(
+                                      "requested"))
+                             else "blocked")
+            pause_with(folder, state, confirmation_blocker["message"], target_status)
+            return stage_payload(folder, state, state.get("phase"), None,
+                                 "Plan confirmation required",
+                                 "Interactive operator approval", 0.0,
+                                 error=confirmation_blocker["message"])
+        # Recompute the typed admission decision under exclusive(folder).  This
+        # is the authoritative admission projection, not the pre-lock preview.
+        admission_decision = decision_view(state, attempt_owner=None)
+        admission_blockers = {"approval_required", "consultation_required",
+                              "checkout_conflict", "source_changed",
+                              "route_authorization_required",
+                              "prerequisite_missing", "retry_exhausted",
+                              "lease_contended"}
+        if (admission_decision.get("reason_code") in admission_blockers
+                or admission_decision.get("action") != "orchestrator_stage"):
+            reason = (state.get("pause_reason")
+                      or "A blocker appeared between the stage preview "
+                         f"({preview_decision.get('action')}) and admission "
+                         f"({admission_decision.get('reason_code')}); no dispatch "
+                         "was attempted")
+            return stage_payload(folder, state, state.get("phase"), None,
+                                 "Admission blocked",
+                                 "Resolve the current blocker", 0.0, error=reason)
         stage = state.get("phase")
         if expected_phase and stage != expected_phase:
             return stage_payload(folder, state, stage, stage_agent_role(stage),
@@ -27822,7 +28606,8 @@ def start_run(*, project, goal=None, goal_file=None, host=None,
             "skills": _skill_summary(state),
             "parallel_permission": state.get("parallel_permission"),
             "permission_preflight": state.get("permission_preflight"),
-            "run_dir": str(folder), "next_action": "orchestrator_stage",
+            "run_dir": str(folder), "next_action": next_action_for(state),
+            "decision": decision_view(state),
             "execution_environment": execution_environment(state["project"]),
             "progression": progression_view(state),
             "next": next_stage_preview(state)}
@@ -28001,6 +28786,7 @@ def status_run(run_id):
         "progress_line": _progress_line(state),
         "recovery_classification": recovery_classification(
             state, attempt_owner=attempt_owner),
+        "decision": decision_view(state, attempt_owner=attempt_owner),
         "progression": progression_view(state, attempt_owner=attempt_owner),
         "consultation": consultation_view(state),
         "execution_environment": execution_environment(state.get("project")),
@@ -28696,7 +29482,8 @@ def approve_plan_run(run_id, confirmation=None):
     folder, state = load(run_id)
     with exclusive(folder):
         folder, state = load(run_id)
-        modify_locked(folder, state, run_id, "approve-plan")
+        modify_locked(folder, state, run_id, "approve-plan",
+                      authorization=authorization)
         folder, state = load(run_id)
         state["human_authorization"] = authorization
         save(folder, state)
@@ -29692,15 +30479,115 @@ def apply_default_change(role, spec, confirmation=None, *,
                      "A new run reads the new default at creation.")}
 
 
+CONSULTATION_REQUEST_VERSION = 1
+MAX_CONSULTATION_DISCUSSION = 100
+
+
+def _consultation_proposal_sha(state):
+    plan = state.get("plan")
+    if plan is not None:
+        return content_hash(plan)
+    return state.get("plan_version")
+
+
+def _new_consultation_request(state, *, at=None):
+    """Server-originated one-time request bound to the displayed proposal."""
+    return {
+        "version": CONSULTATION_REQUEST_VERSION,
+        "id": uuid.uuid4().hex[:12],
+        "proposal_sha256": _consultation_proposal_sha(state),
+        "plan_version": state.get("plan_version"),
+        "plan_revision": state.get("plan_revision", 0),
+        "amendment_epoch": state.get("amendment_epoch", 0),
+        "run_id": state.get("id"),
+        "created_at": at or now(),
+        "expires_at": None,
+    }
+
+
+def _ensure_consultation_request(state):
+    request = state.get("consultation_request")
+    if (isinstance(request, dict)
+            and request.get("version") == CONSULTATION_REQUEST_VERSION):
+        return request
+    request = _new_consultation_request(state)
+    state["consultation_request"] = request
+    return request
+
+
+def _consultation_request_current(state, request=None):
+    request = request if request is not None else state.get("consultation_request")
+    if not isinstance(request, dict):
+        return False
+    return (
+        request.get("run_id") == state.get("id")
+        and request.get("proposal_sha256") == _consultation_proposal_sha(state)
+        and request.get("plan_version") == state.get("plan_version")
+        and int(request.get("plan_revision", -1)) == int(state.get("plan_revision", 0))
+        and int(request.get("amendment_epoch", -1))
+        == int(state.get("amendment_epoch", 0)))
+
+
+def _record_consultation_discussion(state, text, decision, request):
+    entry = {
+        "id": uuid.uuid4().hex[:8],
+        "response": text,
+        "decision": decision,
+        "channel": "controlling_conversation",
+        "relayed_by": "coordinator",
+        "at": now(),
+        "request_id": (request or {}).get("id"),
+        "proposal_sha256": (request or {}).get("proposal_sha256"),
+        "plan_version": state.get("plan_version"),
+        "plan_revision": state.get("plan_revision", 0),
+        "amendment_epoch": state.get("amendment_epoch", 0),
+        "note": ("Recorded discussion only. A coordinator-supplied reply carries "
+                 "no approval authority; accepting an unchanged plan needs the "
+                 "interactive operator terminal."),
+    }
+    history = state.setdefault("consultation_discussion", [])
+    history.append(entry)
+    if len(history) > MAX_CONSULTATION_DISCUSSION:
+        del history[:-MAX_CONSULTATION_DISCUSSION]
+    return entry
+
+
+def _consultation_refusal(state, code, *, message=None):
+    run_id = state.get("id")
+    confirmation = f"approve-plan:{run_id}"
+    return {
+        "ok": False,
+        "run_id": run_id,
+        "refusal": {
+            "code": code,
+            "retryable": False,
+            "prerequisite": ("interactive operator terminal"
+                             if code == "human_confirmation_required"
+                             else "current plan consultation request"),
+            "confirmation": confirmation,
+            "message": message,
+        },
+        "next_action": (f"operator: approve-plan {run_id} --confirm {confirmation}"
+                        if code == "human_confirmation_required"
+                        else "orchestrator_status"),
+        "status": state.get("status"),
+        "consultation": consultation_view(state),
+        "consultation_request": state.get("consultation_request"),
+    }
+
+
 def consultation_view(state):
     record = state.get("consultation")
     record = record if isinstance(record, dict) else {}
+    request = state.get("consultation_request")
     required = bool(state.get("plan_approval"))
     current = (state.get("plan_version"), state.get("plan_revision", 0),
                state.get("amendment_epoch", 0))
     answered = (record.get("plan_version"), record.get("plan_revision"),
                 record.get("amendment_epoch"))
-    stale = bool(record.get("answered_at")) and answered != current
+    request_current = _consultation_request_current(state, request)
+    stale = ((bool(record.get("answered_at")) and answered != current)
+             or (required and isinstance(request, dict) and not request_current))
     if not required:
         status = "not_requested"
     elif stale:
@@ -29711,25 +30598,38 @@ def consultation_view(state):
         status = "answered"
     else:
         status = "pending"
+    run_id = state.get("id")
+    accept_action = (f"operator: approve-plan {run_id} --confirm approve-plan:{run_id}"
+                     if required else None)
     return {"required": required, "status": status,
             "plan_version": current[0], "plan_revision": current[1],
             "amendment_epoch": current[2],
+            "proposal_sha256": _consultation_proposal_sha(state),
+            "request": request,
+            "request_current": request_current,
             "answered_at": record.get("answered_at"),
             "decision": record.get("decision"),
             "response": record.get("response"),
             "channel": record.get("channel"),
             "stale": stale,
+            "requires_interactive_terminal": required,
+            "accept_action": accept_action,
+            "discussion_count": len(state.get("consultation_discussion") or []),
             "next_action": ("orchestrator_consult" if status == "awaiting_user"
                             else None)}
 
 
-def answer_consultation(run_id, response, decision=None):
+def answer_consultation(run_id, response, decision=None, confirmation=None):
     """Record the user's exact reply to an explicit plan consultation.
 
-    The reply is captured in the controlling conversation.  ``accept`` admits
-    the unchanged plan without a separate terminal command; any other reply is
-    a material requirement change and goes through the existing amendment and
-    replanning machinery, which versions the plan and invalidates stale work.
+    ``orchestrator_consult`` may present the proposal and record discussion, but
+    it never carries human authority.  Accepting an unchanged plan requires the
+    protected interactive operator path (TTY + exact typed confirmation), so a
+    coordinator/model cannot manufacture plan consent.  Any other reply is a
+    material requirement change and follows the existing amendment/replan path.
+
+    Host-mediated elicitation is not implemented for any supported client yet;
+    the terminal action is the supported consent path.
     """
     if not isinstance(response, str) or not response.strip():
         raise ValueError("The user's consultation response is required")
@@ -29746,53 +30646,80 @@ def answer_consultation(run_id, response, decision=None):
             "progress automatically and a gate cannot be created after the fact")
     if state.get("status") != "awaiting_plan_approval":
         raise RuntimeError("The run is not awaiting a consultation response")
-    record = {"version": 1, "id": uuid.uuid4().hex[:8], "response": text,
-              "decision": decision, "channel": "controlling_conversation",
-              "relayed_by": "coordinator",
-              "plan_version": state.get("plan_version"),
-              "plan_revision": state.get("plan_revision", 0),
-              "amendment_epoch": state.get("amendment_epoch", 0),
-              "answered_at": now(),
-              "note": ("The exact user response is authoritative. The supervisor "
-                       "decides whether the plan changed; the coordinator only "
-                       "relays it.")}
+    record = None
     with exclusive(folder):
         folder, state = load(run_id)
         if state.get("status") != "awaiting_plan_approval":
             raise RuntimeError(
                 "The run left the consultation gate before the response was recorded")
-        if (record["plan_version"] != state.get("plan_version")
-                or record["plan_revision"] != state.get("plan_revision", 0)
-                or record["amendment_epoch"] != state.get("amendment_epoch", 0)):
-            raise RuntimeError(
-                "This consultation response is stale: it answers a different plan "
-                "revision or amendment epoch. Ask again against the current plan")
-        state["consultation"] = record
-        state.setdefault("consultation_history", []).append(dict(record))
-        save(folder, state)
-        journal_event(folder, state, "consultation_answered",
-                      consultation_id=record["id"], decision=decision,
-                      plan_version=record["plan_version"],
-                      plan_revision=record["plan_revision"],
-                      amendment_epoch=record["amendment_epoch"])
+        request = _ensure_consultation_request(state)
+        if not _consultation_request_current(state, request):
+            discussion = _record_consultation_discussion(state, text, decision, request)
+            save(folder, state)
+            journal_event(folder, state, "consultation_discussion_recorded",
+                          discussion_id=discussion["id"], decision=decision,
+                          request_id=request.get("id"), stale=True)
+            return _consultation_refusal(
+                state, "consultation_stale",
+                message=("This reply answers a different proposal digest, plan "
+                         "revision or amendment epoch; ask again against the "
+                         "current plan"))
+        if decision == "amend":
+            record = {"version": 1, "id": uuid.uuid4().hex[:8], "response": text,
+                      "decision": decision, "channel": "controlling_conversation",
+                      "relayed_by": "coordinator",
+                      "request_id": request.get("id"),
+                      "proposal_sha256": request.get("proposal_sha256"),
+                      "plan_version": state.get("plan_version"),
+                      "plan_revision": state.get("plan_revision", 0),
+                      "amendment_epoch": state.get("amendment_epoch", 0),
+                      "answered_at": now(),
+                      "note": ("The exact user response is authoritative. The "
+                               "supervisor decides whether the plan changed; the "
+                               "coordinator only relays it.")}
+            state["consultation"] = record
+            state.setdefault("consultation_history", []).append(dict(record))
+            save(folder, state)
+            journal_event(folder, state, "consultation_answered",
+                          consultation_id=record["id"], decision=decision,
+                          plan_version=record["plan_version"],
+                          plan_revision=record["plan_revision"],
+                          amendment_epoch=record["amendment_epoch"])
+        else:
+            discussion = _record_consultation_discussion(state, text, decision, request)
+            try:
+                authorization = require_human_operator(
+                    "approve-plan", run_id, confirmation)
+            except RuntimeError as exc:
+                save(folder, state)
+                journal_event(folder, state, "consultation_refused",
+                              refusal="human_confirmation_required",
+                              discussion_id=discussion["id"],
+                              request_id=request.get("id"))
+                return _consultation_refusal(
+                    state, "human_confirmation_required", message=str(exc))
+            record = {"version": 1, "id": uuid.uuid4().hex[:8], "response": text,
+                      "decision": "accept", "channel": "interactive_operator_terminal",
+                      "relayed_by": "operator",
+                      "request_id": request.get("id"),
+                      "proposal_sha256": request.get("proposal_sha256"),
+                      "plan_version": state.get("plan_version"),
+                      "plan_revision": state.get("plan_revision", 0),
+                      "amendment_epoch": state.get("amendment_epoch", 0),
+                      "answered_at": now(),
+                      "authorization": authorization}
+            state["consultation"] = record
+            state.setdefault("consultation_history", []).append(dict(record))
+            _approve_plan_transition_locked(
+                folder, state, run_id, authorization=authorization,
+                source="user_consultation_accept", consult_id=record["id"])
     if decision == "amend":
         amended = amend_run(run_id, text, architect_review=True,
                             kind="requirement")
         amended["consultation"] = record
         amended["decision"] = "amend"
         return amended
-    with exclusive(folder):
-        folder, state = load(run_id)
-        modify_locked(folder, state, run_id, "approve-plan")
-        folder, state = load(run_id)
-        authority = state.get("plan_authority")
-        if isinstance(authority, dict):
-            authority["source"] = "user_consultation_accept"
-            approval = authority.get("approval")
-            if isinstance(approval, dict):
-                approval["channel"] = "controlling_conversation"
-                approval["consultation_id"] = record["id"]
-            save(folder, state)
+    folder, state = load(run_id)
     return {"ok": True, "run_id": run_id, "decision": "accept",
             "consultation": record, "status": state.get("status"),
             "phase": state.get("phase"),
@@ -30001,7 +30928,7 @@ def grant_check_exception(run_id, argv, *, reason, authorized_by,
                      "deployment, credential or external-access action.")}
 
 
-def recovery_classification(state, *, attempt_owner=None):
+def _recovery_classification_body(state, *, attempt_owner=None):
     """Bounded classification of what may happen next, and by whom.
 
     The classification is derived from the same :func:`next_action_for`
@@ -30101,6 +31028,18 @@ def recovery_classification(state, *, attempt_owner=None):
     return {"class": "advance", "bounded": True,
             "next_action": action or "orchestrator_stage",
             "reason": "No intervention is required; continue automatically"}
+
+
+def recovery_classification(state, *, attempt_owner=None):
+    """Recovery class plus the shared typed admission decision."""
+    result = _recovery_classification_body(state, attempt_owner=attempt_owner)
+    decision = decision_view(state, attempt_owner=attempt_owner)
+    result["action"] = decision["action"]
+    result["reason_code"] = decision["reason_code"]
+    result["prerequisites"] = decision.get("prerequisites") or []
+    result["boundary"] = decision.get("boundary")
+    result["decision"] = decision
+    return result
 
 
 def progression_view(state, *, attempt_owner=None):
@@ -30232,16 +31171,15 @@ MCP_TOOLS = [
      "follow the saved next_action.",
      "inputSchema": _schema({"limit": {"type": "integer", "default": 20}}, [])},
     {"name": "orchestrator_consult", "description":
-     "Record the user's exact answer to an explicit plan consultation in the "
-     "controlling conversation. Accepting an unchanged plan needs no terminal "
-     "command; any other answer is a material amendment that replans. Ordinary "
-     "runs never consult.",
+     "Present the proposal and record the user's exact reply as discussion. "
+     "This tool carries NO consent authority: accepting an unchanged plan is "
+     "refused here and requires the protected interactive operator terminal "
+     "`approve-plan <run> --confirm approve-plan:<run>`. Any other answer is a "
+     "material amendment that replans. Ordinary runs never consult.",
      "inputSchema": _schema({
          "run_id": {"type": "string"},
          "response": {"type": "string",
-                      "description": "The user's verbatim reply"},
-         "decision": {"type": "string", "enum": ["accept", "amend"],
-                      "description": "Omit to let the supervisor classify the exact reply"}},
+                      "description": "The user's verbatim reply"}},
          ["run_id", "response"])},
     {"name": "orchestrator_models", "description":
      "Configure Models: the effective provider, model, supported effort or "
@@ -30306,8 +31244,10 @@ def _mcp_tool_call(name, arguments, *, on_admit=None):
     if name == "orchestrator_runs":
         return list_runs(int(arguments.get("limit", 20)))
     if name == "orchestrator_consult":
-        return answer_consultation(arguments["run_id"], arguments["response"],
-                                   arguments.get("decision"))
+        # No coordinator/model-supplied decision or confirmation is accepted
+        # over MCP.  The reply is discussion; an accept attempt returns the
+        # typed human-confirmation refusal and the gate stays closed.
+        return answer_consultation(arguments["run_id"], arguments["response"])
     if name == "orchestrator_models":
         return model_configuration(arguments.get("run_id"))
     if name == "orchestrator_check_exceptions":
@@ -30711,11 +31651,14 @@ def main(argv=None):
     mo.add_argument("run_id", nargs="?")
     mo.add_argument("--run")
     co = subs.add_parser("consult", help="Record the user's exact answer to an explicit plan "
-                                         "consultation in the controlling conversation")
+                                         "consultation; accepting needs --confirm from an "
+                                         "interactive operator terminal")
     co.add_argument("run_id")
     co.add_argument("--response", required=True, help="The user's verbatim reply")
     co.add_argument("--decision", choices=("accept", "amend"),
                     help="Omit to let the supervisor classify the exact reply")
+    co.add_argument("--confirm",
+                    help="Required to accept: approve-plan:<run> typed by the operator")
     sd = subs.add_parser("set-default", help="Human-only validated future-run default "
                                               "change: preview, then apply with a backup")
     sd.add_argument("--role", required=True,
@@ -30941,9 +31884,11 @@ def main(argv=None):
             print(json.dumps(model_configuration(opts.run or opts.run_id),
                              ensure_ascii=False, indent=2))
         elif opts.command == "consult":
-            print(json.dumps(answer_consultation(opts.run_id, opts.response,
-                                                 opts.decision),
-                             ensure_ascii=False, indent=2))
+            result = answer_consultation(opts.run_id, opts.response,
+                                         opts.decision, opts.confirm)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            if not result.get("ok", True):
+                return 2
         elif opts.command == "set-default":
             spec = _route_spec_from_argument(opts.route)
             if opts.apply:

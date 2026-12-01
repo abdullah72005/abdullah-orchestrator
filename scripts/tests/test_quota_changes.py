@@ -34,7 +34,7 @@ class QuotaChanges(unittest.TestCase):
                           review={'status': 'complete', 'findings': []})
         self.real_verification()
         verdict = {'verdict': 'approved', 'reason': 'inspected', 'inspected': ['app.py'],
-                   'dismissed_findings': []}
+                   'correction': '', 'dismissed_findings': []}
         real_checks = orc.run_checks
         with patch.object(orc, 'run_checks', wraps=real_checks) as checks, \
                 patch.object(orc, 'strong_call', return_value=verdict) as strong:
@@ -101,7 +101,7 @@ class QuotaChanges(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stale'):
             orc.validate_handoff(handoff, self.project, True, 'Add a feature')
 
-    def test_explicit_handoff_start_persists_and_skips_planning(self):
+    def _begin_handoff(self):
         goal = self.root / 'goal.txt'
         goal.write_text('Add a feature')
         handoff = self.root / 'handoff.json'
@@ -109,13 +109,52 @@ class QuotaChanges(unittest.TestCase):
         args = SimpleNamespace(project=str(self.project), goal_file=str(goal), approved_handoff=str(handoff),
                                authorize_handoff=True, plan_approval=False, require_explorer=False,
                                skip_doctor=True, host='codex', background=False)
-        with patch.object(orc, 'DEFAULT_STATE', self.root / 'new-runs'), patch.object(orc, 'serve') as serve, contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(orc, 'DEFAULT_STATE', self.root / 'new-runs'), \
+                patch.object(orc, 'serve') as serve, \
+                contextlib.redirect_stdout(io.StringIO()):
             orc.begin(args)
-            state = orc.read_json(next((self.root / 'new-runs').glob('*/state.json')))
+            folder = next((self.root / 'new-runs').glob('*/state.json')).parent
+            state = orc.read_json(folder / 'state.json')
         serve.assert_called_once()
-        self.assertEqual(state['phase'], 'implement')
-        self.assertTrue(state['handoff_authorization']['explicit_user_authorization'])
+        return folder, state
+
+    def test_explicit_handoff_start_persists_and_requires_confirmation(self):
+        _, state = self._begin_handoff()
+        # Authorizing the handoff imports the proposal and requests
+        # confirmation; it is not consent and must not skip the gate.
+        self.assertEqual(state['phase'], 'plan')
+        self.assertEqual(state['status'], 'awaiting_plan_approval')
+        authorization = state['handoff_authorization']
+        self.assertEqual(authorization['version'], 2)
+        self.assertTrue(authorization['requested'])
+        self.assertFalse(authorization['confirmed'])
+        self.assertFalse(authorization['explicit_user_authorization'])
+        self.assertFalse(state['plan_authority']['approved'])
+        self.assertIn('approve-plan', state['pause_reason'])
         self.assertEqual(state['approved_handoff']['execution_restrictions'], 'No deploy')
+
+    def test_confirmed_handoff_approval_then_allows_implement(self):
+        folder, state = self._begin_handoff()
+        run_id = state['id']
+        authorization = {'actor': 'test-operator', 'method': 'interactive-tty-confirmation',
+                         'action': 'approve-plan', 'run_id': run_id, 'at': orc.now()}
+        with patch.object(orc, 'DEFAULT_STATE', self.root / 'new-runs'), \
+                patch.object(orc, 'require_human_operator', return_value=authorization), \
+                patch.object(orc, 'permission_preflight',
+                             return_value={'ok': True, 'missing': []}):
+            orc.approve_plan_run(run_id, f'approve-plan:{run_id}')
+        state = orc.read_json(folder / 'state.json')
+        self.assertEqual(state['status'], 'running')
+        self.assertEqual(state['phase'], 'implement')
+        self.assertTrue(state['handoff_authorization']['confirmed'])
+        self.assertTrue(state['handoff_authorization']['explicit_user_authorization'])
+        self.assertTrue(state['plan_authority']['approved'])
+        self.assertEqual(state['plan_authority']['approval']['approval_kind'], 'plan')
+        with patch.object(orc, 'DEFAULT_STATE', self.root / 'new-runs'), \
+                patch.object(orc, 'advance') as advance:
+            result = orc.stage_run(run_id)
+        advance.assert_called_once()
+        self.assertTrue(result['ok'])
 
     def test_handoff_detects_source_change_after_required_exploration(self):
         self.state.update(phase='implement', handoff_authorization={'explicit_user_authorization':True},
@@ -170,7 +209,7 @@ class QuotaChanges(unittest.TestCase):
             'evidence_version': final_evidence['evidence_version'],
             'record_sha256': orc._sha256_file(Path(final_evidence['path']))}
         verdict = {'verdict': 'approved', 'reason': 'inspected', 'inspected': ['app.py'],
-                   'dismissed_findings': []}
+                   'correction': '', 'dismissed_findings': []}
         binding = orc.make_decision_binding(
             self.state, self.project, [batch_ref, self.state['verification']])
         jobdir = self.rundir / 'jobs' / 'decision-recovered'
@@ -195,7 +234,8 @@ class QuotaChanges(unittest.TestCase):
     def test_consumed_blocked_decision_gets_new_evidence_aware_call(self):
         plan = {'batches': [{'title': 'one', 'checks': [['true']]}]}
         verdict = {'verdict': 'approved', 'reason': 'inspected',
-                   'inspected': ['app.py'], 'dismissed_findings': []}
+                   'inspected': ['app.py'], 'correction': '',
+                   'dismissed_findings': []}
         self.state.update(
             phase='accept', status='blocked', plan=plan,
             review={'status': 'complete', 'findings': []},
@@ -221,7 +261,7 @@ class QuotaChanges(unittest.TestCase):
                           review={'status': 'complete', 'findings': [finding]})
         self.real_verification()
         verdict = {'verdict': 'approved', 'reason': 'inspected', 'inspected': ['app.py'],
-                   'dismissed_findings': []}
+                   'correction': '', 'dismissed_findings': []}
         with patch.object(orc, 'strong_call', return_value=verdict):
             orc.advance(self.rundir, self.state, self.cfg)
         self.assertEqual(self.state['status'], 'blocked')

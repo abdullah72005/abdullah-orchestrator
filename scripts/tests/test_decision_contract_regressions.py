@@ -99,6 +99,9 @@ class DecisionReportContract(unittest.TestCase):
     def _decide(self, payload):
         fakebin = self._fake_cli()
         self.state["contract_version_required"] = 2
+        # Each subtest is an isolated contract case, not a real redispatch of
+        # the same exhausted boundary.
+        self.state["retry_ledger"] = {"version": 1, "boundaries": {}}
         orc.save(self.rundir, self.state)
         env = {"PATH": f"{fakebin}{os.pathsep}{os.environ['PATH']}",
                "FAKE_DECISION": json.dumps(payload), "OPENAI_API_KEY": ""}
