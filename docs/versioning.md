@@ -65,7 +65,8 @@ schema ordering.
 | `v3.1.0-audit-candidate.1` | Internal v3.1 audit candidate | Preserved; never moved |
 | `final-audit-baseline`, `final-hardening-checkpoint` | Internal checkpoints | Preserved; never moved |
 | **`v1.0.0`** | **First public release** | Immutable release tag |
-| **`v1.2.4`** | **Controlling-chat turn continuity and one current status projection** | Release tag and GitHub Release published |
+| **`v1.2.5`** | **Attempt-bound refusal recovery, continuation and saved route/fallback recovery** | Published on `main`; tag and GitHub Release not yet published |
+| `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
 | `v1.2.3` | Bounded Reviewer handoffs and quiet-Implementer observation | Previous release tag and GitHub Release published |
 | **`v1.2.2`** | **Antigravity, autonomous progression and bounded test fan-out** | Previous release tag and GitHub Release |
 | `v1.2.1` | Verified parallel orchestration | Historical; published on `main` without a tag |

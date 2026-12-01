@@ -4,16 +4,33 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] — 1.2.5
+## [1.2.5] — 2026-12-01
 
-Bind a displayed preflight refusal to the attempt that produced it instead of a
-bounded-tail legacy fallback, keep older refusals as audit evidence, and align
-recap and launch continuity with the current attempt-aware action. Document
-reattachment after a host-ended turn and the exact permission boundary.
+**Published on `main`; not yet tagged or published as a GitHub Release.** The
+repair was Architect-approved at
+`20d60b6bb4cb59c4a2fd671f7ee1825bcd8a2e2f` (`20d60b6`). Public product version is
+`1.2.5`. Internal identifiers are unchanged: supervisor protocol `3.1.0`,
+state/config schema `3`, worker report contract `2`, verification evidence `2`.
 
-- Diagnose an unbound or stale OpenCode route as a `route_binding` recovery
-  step, not an impossible `authorize-route` grant, and carry the exact binding
-  preview to the bounded status line and structured payload.
+- Bind a displayed preflight refusal to the attempt that produced it instead of
+  a bounded-tail legacy fallback, keep older refusals as audit evidence, and
+  align recap and launch continuity with the current attempt-aware action.
+  Attribute a legacy refusal only while the paused state still names the same
+  reason, and treat a preflight rejection missing from the bounded journal tail
+  as absence of evidence rather than a current blocker.
+- Keep the controlling chat in one turn through routine stages: after every
+  stage or status result, send the milestone in commentary and take the saved
+  `next_action` in the same turn. Reattach after a host-ended turn with
+  `orchestrator_runs` then `orchestrator_status` and follow the returned action;
+  routine corrections, verification, review and acceptance are not approval
+  requests, and a genuine gate names the exact protected action and preserved
+  boundary.
+- Recover saved routes. Diagnose an unbound or stale OpenCode route as a
+  `route_binding` recovery step, not an impossible `authorize-route` grant, and
+  carry the exact binding preview to the bounded status line and structured
+  payload. Recognize the durable v1.2.4 route-refusal shape with corroborating
+  migration or refresh evidence and offer one guarded Resume instead of a stale
+  blocker.
 - Include the CLI's typed `--confirm` (and any required attestation input) in
   advertised route grants, and re-evaluate persisted evidence so a recorded
   grant advances to one guarded Resume instead of repeating the grant.
@@ -22,7 +39,29 @@ reattachment after a host-ended turn and the exact permission boundary.
   refresh makes it historical across status, stage and recap.
 - Permit read-only `switch-role` preview with the sensitive flag off and a
   command-scoped `--refresh-binding` opt-in for same provider/model/effort/
-  billing rebinds under the existing interactive confirmation and backup.
+  billing rebinds under the existing interactive confirmation and backup. A
+  `--fallback` refresh targets only the persisted fallback slot and preserves
+  the primary route and its grants.
+- Recover saved fallbacks. Bind fallback approval and fallback-only grants to a
+  durable per-role generation bumped by every changed fallback binding, so a
+  refresh back to byte-identical material cannot revive earlier authority while
+  the primary route and unrelated role grants stay valid. Resolve host and
+  worker fallback material from one authoritative saved slot across status,
+  preflight, viability and dispatch; an absent saved slot or role pin becomes a
+  configuration prerequisite before any primary preflight or launch, including
+  when a caller supplies nested fallback material. Keep retired approval and
+  grant records auditable and unconsumed, and advertise the exact role-scoped
+  `approve-worker-fallback` command and matching fallback grant.
+
+**Verification:** focused v1.2.5 checks cover attempt-bound Reviewer and
+preflight refusals, continuation and reattachment, legacy route recovery,
+saved-route and fallback selection, generation-bound fallback authority,
+missing-slot admission, grant-slot separation and the combined recovery
+lifecycle. A scripted fixture reached an **approved** Architect verdict with
+**zero "continue" messages**. Ordinary Codex desktop acceptance with the normally
+installed v1.2.5 skill remains open; CLI, direct MCP and scripted fixtures
+establish supervisor behavior only. No tests were rerun for the release metadata
+alone.
 
 ## [1.2.4] — 2026-11-29
 
@@ -899,6 +938,7 @@ state schema `2`, config schema `2`, verification evidence `2`.
   issue/PR templates.
 
 [Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
+[1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
 [1.2.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4
 [1.2.3]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.3
 [1.2.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.2
