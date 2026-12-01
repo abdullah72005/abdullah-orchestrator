@@ -100,7 +100,8 @@
       "declared": [],
       "required": [],
       "heuristic": true,
-      "exclude": []
+      "exclude": [],
+      "disposable": []
     },
     "environment_names": [
       "PATH",
