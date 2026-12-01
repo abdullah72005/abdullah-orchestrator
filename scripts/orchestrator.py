@@ -3851,6 +3851,13 @@ def _route_binding_preview_action(state, role, route, *, fallback=False):
     return action
 
 
+def _fallback_approval_action(state, role):
+    """Exact one-shot worker-fallback approval command and typed confirmation."""
+    run_id = state.get("id", "<run>")
+    return (f"orchestrator.py approve-worker-fallback {run_id} "
+            f"--role {role} --confirm approve-worker-fallback:{run_id}")
+
+
 def _route_grant_action(state, role, route, *, fallback=False):
     """Exact authorize-route command, including the CLI's typed confirmation."""
     run_id = state.get("id", "<run>")
@@ -4074,14 +4081,13 @@ def _grant_entry_owning_reservation(state, run_dir, role, route,
     if not reservation_id or not isinstance(state, dict):
         return None
     sha = route_authorization_sha(route)
-    generation = _role_generation(state, role)
     try:
         ledger = load_grant_ledger(run_dir)
     except RuntimeError:
         return None
     for entry in reversed(state.get("route_authorizations", [])):
         if (entry.get("role") != role or entry.get("route_sha256") != sha
-                or entry.get("role_generation", 0) != generation):
+                or not _route_entry_generation_current(state, entry)):
             continue
         grant = (ledger.get("grants") or {}).get(entry.get("id"))
         if not isinstance(grant, dict):
@@ -4375,9 +4381,11 @@ def route_authorization_status(state, role, route, *, run_dir=None,
         if entry.get("role") != role or entry.get("route_sha256") != sha:
             continue
         generation = _role_generation(state, role)
-        if entry.get("role_generation", 0) != generation:
+        if not _route_entry_generation_current(state, entry):
             # A role switch invalidates grants issued for the earlier route
             # generation, even if an A→B→A switch returns to identical bytes.
+            # A fallback refresh likewise retires fallback-only authority for
+            # the former binding, including after A→B→A restores the bytes.
             continue
         used = int(entry.get("used", 0))
         grant = (ledger or {}).get("grants", {}).get(entry.get("id"))
@@ -4677,7 +4685,7 @@ def reserve_route_grant(state, run_dir, role, route, *, reservation_id=None,
         reversed(state.get("route_authorizations", [])))
     for entry in entries:
         if (entry.get("role") == role and entry.get("route_sha256") == sha
-                and entry.get("role_generation", 0) == _role_generation(state, role)):
+                and _route_entry_generation_current(state, entry)):
             used, grant = _reserve_in_ledger(
                 run_dir, entry, reservation_id, role, sha, cfg=cfg,
                 deadline=deadline, cancel=cancel, metadata=metadata)
@@ -4707,7 +4715,7 @@ def release_route_grant(state, run_dir, role, route, reason, *, reservation_id=N
         reversed(state.get("route_authorizations", [])))
     for entry in entries:
         if (entry.get("role") == role and entry.get("route_sha256") == sha
-                and entry.get("role_generation", 0) == _role_generation(state, role)):
+                and _route_entry_generation_current(state, entry)):
             used, grant = _release_in_ledger(
                 run_dir, entry, reservation_id, reason, cfg=cfg,
                 deadline=deadline, cancel=cancel, proven_no_exec=proven_no_exec)
@@ -4764,7 +4772,7 @@ def mark_route_grant_launched(state, run_dir, role, route, *, reservation_id,
     sha = route_authorization_sha(route)
     for entry in reversed(state.get("route_authorizations", [])):
         if (entry.get("role") != role or entry.get("route_sha256") != sha
-                or entry.get("role_generation", 0) != _role_generation(state, role)):
+                or not _route_entry_generation_current(state, entry)):
             continue
         try:
             ledger = load_grant_ledger(run_dir, run_id=entry.get("run_id"))
@@ -6038,6 +6046,44 @@ def _role_generation(state, role):
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _fallback_generation(state, role):
+    """Durable per-role generation of the configured worker fallback binding.
+
+    A fallback refresh may later restore byte-identical route material.  The
+    binding generation then keeps former fallback-only approval and grant
+    records retired across that round trip, while primary grants remain bound
+    to the unchanged role generation.  Legacy runs start at zero.
+    """
+    if role is None:
+        return 0
+    generations = (state or {}).get("fallback_generations")
+    if not isinstance(generations, dict):
+        return 0
+    value = generations.get(role, 0)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _route_entry_generation_current(state, entry):
+    """Whether a route grant entry belongs to its durable route generation.
+
+    Primary entries follow the role generation.  A fallback entry also follows
+    the fallback binding generation, so a later refresh that restores the same
+    route bytes cannot revive authority retired by an earlier refresh.
+    """
+    if not isinstance(entry, dict):
+        return False
+    role = entry.get("role")
+    if entry.get("role_generation", 0) != _role_generation(state, role):
+        return False
+    if entry.get("selected_route") == "fallback":
+        return (entry.get("fallback_generation", 0)
+                == _fallback_generation(state, role))
+    return True
 
 
 def _adopt_config_policy(state):
@@ -10795,6 +10841,12 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     worker_fallback = (authorization_state.get("worker_fallback_authorization")
                        if authorization_state else None)
     configured_fallback = route.get("fallback_route")
+    if not isinstance(configured_fallback, dict) and worker_fallback:
+        # The persisted pin owns the configured fallback slot even when a
+        # caller hands over a primary route view without it.  Never let that
+        # omission silently dispatch the primary past pending consent.
+        if isinstance(pinned, dict):
+            configured_fallback = pinned.get("fallback_route")
     fallback_selected = False
     if (worker_fallback and worker_fallback.get("role") == role
             and isinstance(configured_fallback, dict)):
@@ -10806,6 +10858,15 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 raise RuntimeError(
                     "Worker fallback authorization belongs to an earlier role "
                     "generation; re-approve the exact reviewed route")
+            if (int(worker_fallback.get("fallback_generation") or 0)
+                    != _fallback_generation(authorization_state, role)):
+                # The fallback binding changed, even though a later refresh may
+                # have restored identical bytes.  Never dispatch the primary in
+                # place of a fallback that still needs fresh consent.
+                raise RuntimeError(
+                    "Worker fallback authorization belongs to an earlier "
+                    "fallback binding; re-approve the exact configured fallback "
+                    "route before dispatch")
             route = copy.deepcopy(configured_fallback)
             fallback_selected = True
         else:
@@ -20123,6 +20184,11 @@ def _pending_fallback_route(state, role, cfg, project=None):
                 and worker.get("role_generation") != generation):
             return None, ("Worker fallback authorization belongs to an earlier "
                           "role generation")
+        if (int(worker.get("fallback_generation") or 0)
+                != _fallback_generation(state, role)):
+            return None, ("Worker fallback authorization belongs to an earlier "
+                          "fallback binding; the refreshed fallback needs fresh "
+                          "explicit approval")
         return configured, None
     return None, None
 
@@ -20242,11 +20308,12 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             if fallback_problem is not None:
                 add({
                     "kind": "fallback_authorization", "role": role,
-                    "action": "re-approve the exact configured fallback route",
+                    "selected_route": "fallback",
+                    "action": _fallback_approval_action(state, role),
                     "reason": fallback_problem,
-                    "resolution": "Clear the stale one-shot consent and obtain "
-                                  "explicit approval for the exact route the pending "
-                                  "dispatch will use."}, blocking)
+                    "resolution": ("Approve the exact configured fallback route "
+                                   "for one dispatch; the approval itself is not a "
+                                   "billing grant.")}, blocking)
                 continue
             fallback_executable = _route_executable_problem(role, fallback_route)
             if fallback_executable:
@@ -23193,6 +23260,8 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
                  "host_fallback_route": selection["record"].get("host_fallback_route"),
                  "role_generations": {role: 0 for role in
                                       ("architect", "explorer", "implementer", "reviewer")},
+                 "fallback_generations": {role: 0 for role in
+                                          ("explorer", "implementer", "reviewer")},
                  "role_switches": [],
                  "explorer_policy": policy,
                  "ordinary_planning_trial": trial,
@@ -24574,7 +24643,15 @@ def effective_route(state, role):
             and worker_fallback.get("role_generation") in (None, generation)
             and isinstance(configured.get("fallback_route"), dict)):
         effective = copy.deepcopy(configured["fallback_route"])
-        source = "approved_worker_fallback"
+        # A refresh can leave the old approval fingerprint behind; keep the
+        # pending fallback boundary visible instead of implying the primary
+        # will dispatch silently.
+        bound = (worker_fallback.get("route_sha256")
+                 == route_authorization_sha(effective))
+        same_binding = (int(worker_fallback.get("fallback_generation") or 0)
+                        == _fallback_generation(state, role))
+        source = ("approved_worker_fallback" if bound and same_binding
+                  else "pending_worker_fallback_consent")
     trial = state.get("ordinary_planning_trial") or {}
     if (role == "architect" and trial.get("enabled") and trial.get("state") == "pending"
             and state.get("phase") == "plan" and state.get("plan") is None
@@ -25985,6 +26062,55 @@ def _current_preflight_requirement(state, item, folder):
     Returns ``None`` when this exact item is now satisfied.
     """
     kind = str(item.get("kind") or "")
+    if kind == "fallback_authorization":
+        role = item.get("role")
+        if not isinstance(role, str) or not role:
+            return item
+        try:
+            fallback = _pending_fallback_route(
+                state, role, config(),
+                Path(state["project"]) if state.get("project") else None)
+            route, problem = fallback
+        except (OSError, ValueError, KeyError, TypeError,
+                subprocess.SubprocessError) as exc:
+            route, problem = None, str(exc)
+        if route is not None and not problem:
+            # The exact one-shot approval is recorded; do not advertise it again.
+            # Continue with the next recorded fallback prerequisite without a
+            # live provider probe from read-only status.
+            if (route.get("provider") == "opencode"
+                    and not _valid_routing_pin(route)):
+                return {
+                    "kind": "route_binding", "role": role,
+                    "selected_route": "fallback",
+                    "routing_fingerprint": route.get("routing_fingerprint"),
+                    "action": _route_binding_preview_action(
+                        state, role, route, fallback=True),
+                    "reason": ("the refreshed fallback route still needs its "
+                               "material binding")}
+            if _route_grant_required(route):
+                try:
+                    authorization = route_authorization_status(
+                        state, role, route, run_dir=folder)
+                except (RuntimeError, ValueError) as exc:
+                    authorization = {"authorized": False, "reason": str(exc)}
+                if not authorization.get("authorized"):
+                    return {
+                        "kind": "route_grant", "role": role,
+                        "selected_route": "fallback",
+                        "action": _route_grant_action(
+                            state, role, route, fallback=True),
+                        "reason": (authorization.get("reason") or
+                                   "the pending fallback route requires a "
+                                   "matching exact-route grant")}
+            return None
+        return {
+            "kind": "fallback_authorization", "role": role,
+            "selected_route": "fallback",
+            "action": _fallback_approval_action(state, role),
+            "reason": (_safe_progress_text(problem, 240)
+                       or _safe_progress_text(item.get("reason"), 240)
+                       or "the configured worker fallback needs explicit approval")}
     if kind not in {"route_binding", "route_grant"}:
         return item
     role = item.get("role")
@@ -26070,12 +26196,14 @@ def _resume_preflight_blocker(state, folder=None):
             folder = run_path(state["id"])
         except ValueError:
             folder = None
+    items = []
     for item in missing:
         if not isinstance(item, dict):
             continue
         current = _current_preflight_requirement(state, item, folder)
-        if current is None:
-            continue
+        if isinstance(current, dict):
+            items.append(current)
+    for current in items:
         action = current.get("action")
         if not isinstance(action, str) or not action.strip():
             continue
@@ -28457,6 +28585,8 @@ def authorize_route_run(run_id, role, max_dispatches=1, attestation=None,
             "run_id": run_id,
             "role_generation": _role_generation(state, role),
             "selected_route": "fallback" if fallback else "primary",
+            "fallback_generation": (_fallback_generation(state, role)
+                                    if fallback else None),
             "primary_route_sha256": route_authorization_sha(primary),
             "actor": authorization["actor"],
             "method": authorization["method"],
@@ -28516,6 +28646,7 @@ def approve_worker_fallback_run(run_id, role, confirmation=None):
         state["worker_fallback_authorization"] = {
             "role": role, "route_sha256": route_authorization_sha(fallback),
             "role_generation": _role_generation(state, role),
+            "fallback_generation": _fallback_generation(state, role),
             "approved_at": now(), "limit": "one dispatch",
             "authorization": authorization,
             "fallback_route": {key: fallback.get(key) for key in
@@ -28828,18 +28959,41 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
         routes = state.setdefault("model_routes", {})
         if fallback:
             # Refresh only the persisted fallback slot.  The primary selection,
-            # its generation and its grants stay untouched; a fallback approval
-            # tied to the old fingerprint or generation is revalidated by the
-            # existing preflight guards rather than silently reused.
+            # its generation and its grants stay untouched; fallback-only
+            # authority is retired through its own durable binding generation so
+            # a later refresh back to identical bytes cannot revive it.
             parent = routes.get(role)
             if not isinstance(parent, dict):
                 raise RuntimeError(f"Run has no pinned {role} route")
+            previous_fallback = parent.get("fallback_route")
+            changed_binding = (
+                not isinstance(previous_fallback, dict)
+                or (route_authorization_sha(previous_fallback)
+                    != route_authorization_sha(proposed))
+                or (previous_fallback.get("routing_fingerprint")
+                    != proposed.get("routing_fingerprint")))
             parent["fallback_route"] = proposed
-            approval = state.get("worker_fallback_authorization")
-            if (isinstance(approval, dict) and approval.get("role") == role
-                    and approval.get("route_sha256")
-                    != route_authorization_sha(proposed)):
-                invalidated["fallback_consent"] = "reapproval_required"
+            if changed_binding:
+                new_fallback_generation = _fallback_generation(state, role) + 1
+                state.setdefault("fallback_generations", {})[role] = (
+                    new_fallback_generation)
+                invalidated["fallback_generation"] = new_fallback_generation
+                approval = state.get("worker_fallback_authorization")
+                if isinstance(approval, dict) and approval.get("role") == role:
+                    # Keep the historical record readable, but it no longer
+                    # selects or authorizes a dispatch.
+                    invalidated["fallback_consent"] = "reapproval_required"
+                retired = [
+                    entry for entry in state.get("route_authorizations", [])
+                    if isinstance(entry, dict)
+                    and entry.get("role") == role
+                    and entry.get("selected_route") == "fallback"
+                    and entry.get("fallback_generation", 0)
+                    != new_fallback_generation]
+                if retired:
+                    # Retired, never consumed: usage and the ledger stay as
+                    # audit evidence for the earlier binding.
+                    invalidated["fallback_grants"] = len(retired)
         else:
             routes[role] = proposed
             state.setdefault("role_generations", {})[role] = generation
@@ -28915,6 +29069,7 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
             "role": role, "at": now(),
             "selected_route": fresh["selected_route"],
             "prior_generation": prior_generation, "new_generation": generation,
+            "fallback_generation": _fallback_generation(state, role),
             "prior_route": fresh["previous_route"],
             "new_route": fresh["proposed_route"],
             "previous_routing_fingerprint":
@@ -28945,7 +29100,8 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
                      or previous_rejection.get("classification"))
                  in ROUTE_REFUSAL_CODES
                  or _legacy_route_refusal(previous_rejection) is not None))
-        if repaired_refusal or isinstance(state.get("permission_preflight"), dict):
+        if (fallback or repaired_refusal
+                or isinstance(state.get("permission_preflight"), dict)):
             # Project the next current gate immediately: a rebound route may
             # still need its exact-route grant before Resume can succeed.
             try:

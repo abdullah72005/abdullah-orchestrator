@@ -2200,10 +2200,14 @@ class LaunchEvidenceTests(ProgressFixture):
         self.assertEqual(route["fallback_route"]["routing_fingerprint"],
                          fallback["routing_fingerprint"])
         self.assertEqual(orc._role_generation(state, "reviewer"), 0)
+        self.assertEqual(orc._fallback_generation(state, "reviewer"), 1)
         self.assertEqual(applied["record"]["selected_route"], "fallback")
         # The old fallback approval fingerprint cannot silently continue.
         next_status = orc.status_run(self.run_id)
-        self.assertIn("re-approve", next_status["next_action"])
+        self.assertIn("approve-worker-fallback", next_status["next_action"])
+        self.assertIn(f"--role reviewer", next_status["next_action"])
+        self.assertIn(f"--confirm approve-worker-fallback:{self.run_id}",
+                      next_status["next_action"])
         self.assertIn("fallback", next_status["next_action"].lower())
 
     def test_dispatch_refusal_identifies_the_fallback_slot(self):

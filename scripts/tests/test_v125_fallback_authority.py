@@ -1,0 +1,351 @@
+"""v1.2.5 fallback binding generation and exact continuation authority.
+
+A worker fallback refresh must retire fallback-only authority durably, even
+when a later refresh restores byte-identical route material.  The public
+continuation must name the exact approval command and advance once it is
+recorded instead of repeating a stale action.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import test_live_stage_progress as progress
+
+orc = progress.orc
+_records = progress._records
+
+
+class FallbackAuthorityTests(progress.ProgressFixture):
+    """Disposable Review boundary with an approved worker fallback slot."""
+
+    def _rewrite(self, **updates):
+        path = self.folder / "state.json"
+        state = json.loads(path.read_text())
+        state.update(updates)
+        path.write_text(json.dumps(state))
+        return state
+
+    def _bound_reviewer_route(self, *, billing="api", effort="high"):
+        route = {"provider": "opencode", "worker_provider": "opencode-go",
+                 "model": "opencode-go/deepseek-v4.1-flash",
+                 "effort": effort, "billing": billing}
+        route["routing_fingerprint"] = orc.routing_fingerprint(
+            route, self.cfg, project=self.project, role="reviewer")
+        return route
+
+    def _refresh_catalogue(self):
+        return {"state": "confirmed", "source": "test", "models": {
+            "opencode-go/deepseek-v4.1-flash": {
+                "id": "opencode-go/deepseek-v4.1-flash",
+                "provider": "opencode-go",
+                "variants": ["low", "high", "max"]}}}
+
+    def _apply_fallback(self, route, *, apply=True):
+        spec = orc._route_preview_spec("reviewer", route)
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()):
+            preview = orc.preview_role_switch(
+                self.run_id, "reviewer", spec, fallback=True)
+        self.assertEqual(preview["selected_route"], "fallback")
+        if not apply:
+            return preview, None
+        with patch.object(orc, "model_catalogue",
+                          return_value=self._refresh_catalogue()), \
+                patch.object(orc.sys.stdin, "isatty", return_value=True):
+            applied = orc.switch_role_run(
+                self.run_id, "reviewer", spec,
+                preview["expected_confirmation"], fallback=True)
+        return preview, applied
+
+    def _grant_entry(self, role, route, *, selected="primary", count=1,
+                     fallback_generation=None):
+        return {"id": f"grant-{role}-{selected}",
+                "role": role,
+                "route_sha256": orc.route_authorization_sha(route),
+                "max_dispatches": count, "used": 0,
+                "attestation": "reviewed api endpoint",
+                "actor": {"user": "tester"}, "at": orc.now(),
+                "role_generation": 0,
+                "selected_route": selected,
+                "fallback_generation": (fallback_generation
+                                        if selected == "fallback" else None)}
+
+    def _approval(self, route, *, fallback_generation=0, sha=None):
+        return {"role": "reviewer",
+                "route_sha256": sha or orc.route_authorization_sha(route),
+                "role_generation": 0,
+                "fallback_generation": fallback_generation,
+                "approved_at": orc.now(), "limit": "one dispatch"}
+
+    def _fallback_boundary(self, *, primary, fallback, approval=None,
+                           grants=None):
+        explorer_route = orc.model_route(
+            self.cfg, "codex", "explorer", project=self.project)
+        self.state = self._rewrite(
+            status="paused", phase="review",
+            pause_reason="Route selection refreshed; resume the run to "
+                         "revalidate the pending stage.",
+            active_job=None, active_check=None,
+            model_routes={"reviewer": {**primary, "fallback_route": fallback},
+                          "explorer": explorer_route},
+            route_authorizations=grants or [],
+            worker_fallback_authorization=approval,
+            permission_preflight=None)
+        return explorer_route
+
+    def _fallback_approval_action(self, role="reviewer"):
+        return (f"operator: orchestrator.py approve-worker-fallback {self.run_id} "
+                f"--role {role} "
+                f"--confirm approve-worker-fallback:{self.run_id}")
+
+    def _fallback_grant_action(self):
+        return (f"operator: orchestrator.py authorize-route {self.run_id} "
+                f"--role reviewer --fallback --confirm "
+                f"authorize-route:{self.run_id}")
+
+    def _assert_public_action(self, action):
+        token = ("approve-worker-fallback" if "approve-worker-fallback" in action
+                 else "authorize-route" if "authorize-route" in action else None)
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["next_action"], action)
+        self.assertEqual(status["next"]["action"], action)
+        self.assertEqual(status["stage_progress"]["next_action"], action)
+        self.assertEqual(status["progression"]["next_action"], action)
+        if token:
+            self.assertIn("operator", status["status_line"]["detail"].lower())
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertEqual(recap["next_action"], action)
+            if token:
+                self.assertIn(token, recap["text"])
+        self.assertEqual(orc.stage_run(self.run_id)["next_action"], action)
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
+
+    def _record_approval(self):
+        with patch.object(orc.sys.stdin, "isatty", return_value=True):
+            return orc.approve_worker_fallback_run(
+                self.run_id, "reviewer",
+                confirmation=f"approve-worker-fallback:{self.run_id}")
+
+    def _record_grant(self):
+        with patch.object(orc.sys.stdin, "isatty", return_value=True):
+            return orc.authorize_route_run(
+                self.run_id, "reviewer",
+                confirmation=f"authorize-route:{self.run_id}", fallback=True)
+
+    def _assert_refresh_never_launched(self):
+        records = _records(self.folder)
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched" for row in records))
+        self.assertEqual(
+            len([row for row in records if row.get("event") == "role_switched"]),
+            2)
+        history = Path(self.env["FAKE_HISTORY"])
+        self.assertFalse(history.exists(), history)
+
+    def test_return_to_the_same_fallback_bytes_keeps_old_authority_retired(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback_a = self._bound_reviewer_route(effort="high")
+        fallback_b = self._bound_reviewer_route(effort="max")
+        old_approval = self._approval(fallback_a, fallback_generation=None)
+        old_fallback_grant = self._grant_entry(
+            "reviewer", fallback_a, selected="fallback")
+        primary_grant = self._grant_entry("reviewer", primary)
+        explorer = self._fallback_boundary(
+            primary=primary, fallback=fallback_a, approval=old_approval,
+            grants=[primary_grant, old_fallback_grant])
+        explorer_grant = self._grant_entry("explorer", explorer)
+        state = orc.load(self.run_id)[1]
+        state["route_authorizations"].append(explorer_grant)
+        orc.save(self.folder, state)
+        primary_sha = orc.route_authorization_sha(primary)
+        old_sha = orc.route_authorization_sha(fallback_a)
+
+        # Material A -> B: the persisted fallback slot changes and fallback-only
+        # authority gets a new durable generation.
+        _, applied = self._apply_fallback(fallback_b)
+        self.assertTrue(applied["applied"])
+        self.assertEqual(
+            applied["invalidated"].get("fallback_consent"), "reapproval_required")
+        self.assertEqual(applied["invalidated"].get("fallback_grants"), 1)
+        folder, state = orc.load(self.run_id)
+        route = state["model_routes"]["reviewer"]
+        self.assertEqual(route["fallback_route"]["effort"], "max")
+        self.assertEqual(route["routing_fingerprint"],
+                         primary["routing_fingerprint"])
+        self.assertEqual(route["effort"], "low")
+        self.assertEqual(orc._role_generation(state, "reviewer"), 0)
+        self.assertEqual(orc._fallback_generation(state, "reviewer"), 1)
+        # Historical records stay auditable and the unused grant is not consumed.
+        self.assertEqual(state["worker_fallback_authorization"]["route_sha256"],
+                         old_sha)
+        self.assertEqual(state["route_authorizations"][1]["used"], 0)
+        self.assertIsNone(state.get("worker_fallback_authorization", {}).get(
+            "consumed_at"))
+        self._assert_public_action(self._fallback_approval_action())
+
+        # Material B -> A restores the original bytes but not the authority.
+        preview, applied = self._apply_fallback(fallback_a)
+        self.assertEqual(preview["proposed_routing_fingerprint"],
+                         fallback_a["routing_fingerprint"])
+        self.assertTrue(applied["applied"])
+        folder, state = orc.load(self.run_id)
+        current_fallback = state["model_routes"]["reviewer"]["fallback_route"]
+        self.assertEqual(orc.route_authorization_sha(current_fallback), old_sha)
+        self.assertEqual(orc._fallback_generation(state, "reviewer"), 2)
+        configured, problem = orc._pending_fallback_route(
+            state, "reviewer", self.cfg, self.project)
+        self.assertIsNone(configured)
+        self.assertIn("earlier fallback binding", problem)
+        fallback_status = orc.route_authorization_status(
+            state, "reviewer", current_fallback, run_dir=folder)
+        self.assertFalse(fallback_status["authorized"])
+        self.assertTrue(orc.route_authorization_status(
+            state, "reviewer", primary, run_dir=folder)["authorized"])
+        self.assertTrue(orc.route_authorization_status(
+            state, "explorer", explorer, run_dir=folder)["authorized"])
+        self.assertEqual(
+            [entry["used"] for entry in state["route_authorizations"]],
+            [0, 0, 0])
+        # The pending fallback boundary is advertised instead of Resume/stage.
+        self._assert_public_action(self._fallback_approval_action())
+        self._assert_refresh_never_launched()
+
+        # A stale approval can never fall through to primary dispatch.
+        self.synthetic_start(attempt="fallback-attempt", stage="review",
+                             role="reviewer")
+        state = orc.load(self.run_id)[1]
+        with patch.object(orc._STAGE_CONTEXT, "attempt", "fallback-attempt",
+                          create=True), \
+                self.assertRaisesRegex(RuntimeError, "earlier fallback binding"):
+            orc.call_model(self.folder, state, self.cfg, "reviewer", "reviewer",
+                           "Review the refreshed fallback", self.project,
+                           host="codex", route=primary)
+        self.assertFalse(Path(self.env["FAKE_HISTORY"]).exists())
+
+    def test_approval_recorder_advances_the_continuation_to_the_fallback_grant(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback = self._bound_reviewer_route(effort="high")
+        self._fallback_boundary(
+            primary=primary, fallback=fallback,
+            approval=self._approval(fallback, sha="0" * 64))
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        self._assert_public_action(self._fallback_approval_action())
+
+        recorded = self._record_approval()
+        authorization = recorded["worker_fallback_authorization"]
+        self.assertEqual(authorization["fallback_generation"], 0)
+        self.assertEqual(authorization["route_sha256"],
+                         orc.route_authorization_sha(fallback))
+        self.assertTrue(any(
+            row.get("event") == "worker_fallback_approved"
+            for row in _records(self.folder)))
+        # The satisfied approval is replaced by the next recorded prerequisite.
+        self._assert_public_action(self._fallback_grant_action())
+
+        grant = self._record_grant()
+        self.assertEqual(grant["grant"]["selected_route"], "fallback")
+        self.assertEqual(grant["grant"]["fallback_generation"], 0)
+        self.assertEqual(grant["grant"]["used"], 0)
+        self._assert_public_action("orchestrator_resume")
+
+        # One guarded Resume revalidates the Review boundary without launching.
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+        self.assertEqual(orc.status_run(self.run_id)["next_action"],
+                         "orchestrator_stage")
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
+
+    def test_retired_fallback_grant_is_not_offered_again_after_a_refresh(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback_a = self._bound_reviewer_route(effort="high")
+        fallback_b = self._bound_reviewer_route(effort="max")
+        old_grant = self._grant_entry("reviewer", fallback_a, selected="fallback")
+        self._fallback_boundary(
+            primary=primary, fallback=fallback_a,
+            approval=self._approval(fallback_a), grants=[old_grant])
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        # The approval is current, so the exact fallback grant is advertised.
+        self._assert_public_action(self._fallback_grant_action())
+
+        self._apply_fallback(fallback_b)
+        folder, state = orc.load(self.run_id)
+        self.assertEqual(orc._fallback_generation(state, "reviewer"), 1)
+        self.assertEqual(state["route_authorizations"][0]["used"], 0)
+        action = orc.status_run(self.run_id)["next_action"]
+        self.assertIn("approve-worker-fallback", action)
+        self.assertNotIn("authorize-route", action)
+        self.assertEqual(
+            orc.route_authorization_status(
+                state, "reviewer",
+                state["model_routes"]["reviewer"]["fallback_route"],
+                run_dir=folder)["authorized"], False)
+
+        # A fresh approval for the new binding is the only way forward; the
+        # retired grant is not silently revived by that approval.
+        self._record_approval()
+        self._assert_public_action(self._fallback_grant_action())
+
+    def test_go_fallback_advances_to_resume_without_a_paid_grant(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback = self._bound_reviewer_route(billing="go", effort="high")
+        explorer = self._fallback_boundary(
+            primary=primary, fallback=fallback,
+            approval=self._approval(fallback))
+        self.state = self._rewrite(
+            permission_preflight={
+                "version": 1, "ok": False, "missing": [{
+                    "kind": "fallback_authorization", "role": "reviewer",
+                    "action": "re-approve the exact configured fallback route",
+                    "reason": "recorded before the approval"}]},
+            pause_reason=("Resume not started: known authority/configuration is "
+                          "still missing: fallback_authorization (reviewer)"))
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["next_action"], "orchestrator_resume")
+        self.assertNotIn("approve-worker-fallback", status["next_action"])
+        self.assertNotIn("authorize-route", status["next_action"])
+        self.assertEqual(status["status_line"]["lifecycle"], "paused")
+        for detail in ("quick", "developer"):
+            recap = orc.recap_run(self.run_id, detail=detail)
+            self.assertEqual(recap["next_action"], "orchestrator_resume")
+            self.assertNotIn("approve-worker-fallback", recap["text"])
+        self.assertEqual(orc.stage_run(self.run_id)["next_action"],
+                         "orchestrator_resume")
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "running")
+        self.assertEqual(orc.status_run(self.run_id)["next_action"],
+                         "orchestrator_stage")
+        self.assertTrue(explorer["routing_fingerprint"])
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
+
+    def test_stale_or_mismatched_approval_blocks_without_offering_the_grant(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback = self._bound_reviewer_route(effort="high")
+        valid_grant = self._grant_entry("reviewer", fallback, selected="fallback")
+        self._fallback_boundary(
+            primary=primary, fallback=fallback,
+            approval=self._approval(fallback, sha="1" * 64),
+            grants=[valid_grant])
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        action = orc.status_run(self.run_id)["next_action"]
+        self.assertIn("approve-worker-fallback", action)
+        self.assertNotIn("authorize-route", action)
+        payload = orc.stage_payload(self.folder, orc.load(self.run_id)[1],
+                                    "review", "reviewer", "Review the candidate",
+                                    "A verdict", 1.0)
+        self.assertEqual(payload["next_action"], action)
+        self.assertIn("approve-worker-fallback", json.dumps(payload["launch"]))
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))

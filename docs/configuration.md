@@ -463,8 +463,12 @@ policy and absent/active-attempt guards, but does not require editing the shared
 sensitive flag. A material selection change keeps the normal sensitive `--apply`
 path. Add `--fallback` when the stale binding belongs to the configured fallback
 slot; the refresh then changes only that slot, preserves the primary route and
-its grants, and leaves any fallback approval or grant tied to the old
-fingerprint to the existing re-approval/authorization guards.
+its grants, and advances that role's durable fallback binding generation.
+Fallback-only approval and grant records stay auditable but are retired, so a
+later refresh back to byte-identical material cannot revive them; the next
+continuation advertises the exact `approve-worker-fallback` command (and then
+the exact fallback `authorize-route --fallback` grant when billing requires
+one). The primary route and unrelated role grants stay valid.
 
 A Reviewer switch discards pending review/decision authority and repeats review
 on the pinned evidence. For a batch whose effective risk policy exempts
