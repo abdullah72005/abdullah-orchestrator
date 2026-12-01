@@ -188,6 +188,8 @@ class ReviewerPacketProofTests(ReleaseFixture):
         cmd, env, output_format = orc.cli_command(
             "codex", "reviewer", route, prompt, jpath,
             prepared={"context": {"dialect": "v2"}, "env": {}})
+        cmd, executable_problem = orc.bind_exact_executable(cmd, route, {})
+        self.assertIsNone(executable_problem, executable_problem)
         problem = orc.transport_space_error(
             cmd, env, prompt=prompt if output_format == "jsonl" else None,
             lease_fds=2)
@@ -270,7 +272,9 @@ class ReviewerPacketProofTests(ReleaseFixture):
         self.assertEqual(data["delta_index"]["read_paths"],
                          [f"{root.name}/delta/index.json"])
         self.assertEqual(len(data["verification"]["commands"]), 3)
-        self.assertEqual(cmd[:3], ["opencode", "run", "--auto"])
+        self.assertTrue(Path(cmd[0]).is_absolute())
+        self.assertEqual(Path(cmd[0]).name, "opencode")
+        self.assertEqual(cmd[1:3], ["run", "--auto"])
         self.assertIn("--standalone", cmd)
         self.assertIn("--agent", cmd)
         self.assertEqual(cmd[cmd.index("--agent") + 1], "abdullah-reviewer")
@@ -347,7 +351,9 @@ class ReviewerPacketProofTests(ReleaseFixture):
         self.assertNotIn("files", data["delta_index"])
         self.assertEqual(data["review_evidence"]["projection_sha256"],
                          projection["projection_sha256"])
-        self.assertEqual(cmd[:3], ["opencode", "run", "--auto"])
+        self.assertTrue(Path(cmd[0]).is_absolute())
+        self.assertEqual(Path(cmd[0]).name, "opencode")
+        self.assertEqual(cmd[1:3], ["run", "--auto"])
         dispatch = list((scratch / "jobs").glob("*/dispatch.json"))
         self.assertTrue(dispatch)
         packet = json.loads(dispatch[0].read_bytes())["review_packet"]
