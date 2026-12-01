@@ -10972,13 +10972,12 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     configured_fallback = route.get("fallback_route")
     if fallback_slot == "worker":
         # The authoritative run pin owns a saved worker fallback slot.  A
-        # caller's stale nested route never decides the material for a recorded
-        # one-shot approval; a pin that lacks the slot keeps it unresolved.
+        # caller's nested route never supplies material for a recorded one-shot
+        # approval, even when the saved role pin is absent entirely.
+        configured_fallback = None
         pinned_material = _worker_fallback_material(authorization_state, role)
         if isinstance(pinned_material, dict):
             configured_fallback = copy.deepcopy(pinned_material)
-        elif isinstance(pinned, dict):
-            configured_fallback = None
     if fallback_slot == "worker" and not isinstance(configured_fallback, dict):
         # The saved worker approval selects a fallback slot that has no material.
         # Stop before primary preflight, grant lookup or reservation; the saved
@@ -20400,10 +20399,34 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
     roles = {"architect", "implementer", "reviewer"}
     if state.get("require_explorer") or state.get("explorer_policy"):
         roles.add("explorer")
+    worker_approval = state.get("worker_fallback_authorization")
+    if (isinstance(worker_approval, dict)
+            and worker_approval.get("role") in {"explorer", "implementer",
+                                                "reviewer"}):
+        # A saved one-shot approval still needs a viable slot even when the
+        # role has no other pending exploration work.
+        roles.add(worker_approval["role"])
     effective_routes = {}
     for role in sorted(roles):
         route = routes.get(role)
         if not isinstance(route, dict):
+            # A saved one-shot worker approval still owns this role even when
+            # the whole saved role pin is absent.  Resume must surface the
+            # unresolved slot instead of reporting the run runnable.
+            slot, action, operator = _fallback_requirement_action(state, role)
+            if slot == "worker":
+                _, problem = _pending_fallback_route(state, role, cfg, project)
+                item = {
+                    "kind": "fallback_authorization", "role": role,
+                    "selected_route": "worker", "action": action,
+                    "reason": (problem or
+                               f"No complete fallback route is configured for {role}"),
+                    "resolution": ("Configure the exact saved fallback slot "
+                                   "before any dispatch; the caller's route view "
+                                   "cannot supply it.")}
+                if not operator:
+                    item["operator"] = False
+                add(item, pending_role(role))
             continue
         blocking = pending_role(role)
         parallel_relevant = False

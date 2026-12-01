@@ -658,6 +658,94 @@ class FallbackAuthorityTests(progress.ProgressFixture):
             self.assertIsNone(final.get("worker_fallback_authorization"),
                               (caller is primary, captured))
 
+    def test_saved_worker_approval_requires_an_authoritative_slot(self):
+        primary = {"provider": "codex", "model": "fixture-review-primary",
+                   "effort": "low", "billing": "subscription"}
+        saved = {"provider": "codex", "model": "fixture-review-fallback",
+                 "effort": "high", "billing": "subscription"}
+        stale = {"provider": "codex", "model": "fixture-review-stale",
+                 "effort": "max", "billing": "subscription"}
+        explorer = orc.model_route(self.cfg, "codex", "explorer",
+                                   project=self.project)
+        caller = copy.deepcopy(primary)
+        caller["fallback_route"] = stale
+        shapes = (
+            ("valid", {"reviewer": {**primary, "fallback_route": saved},
+                       "explorer": explorer}, True),
+            ("role_without_slot", {"reviewer": copy.deepcopy(primary),
+                                   "explorer": explorer}, False),
+            ("no_role_record", {"explorer": explorer}, False),
+        )
+        for name, routes, runnable in shapes:
+            self._rewrite(
+                status="blocked", phase="review", active_job=None,
+                active_check=None, permission_preflight=None, host="codex",
+                model_routes=routes, route_authorizations=[],
+                worker_fallback_authorization=self._approval(saved))
+            resumed = orc.resume_run(self.run_id)
+            status = orc.status_run(self.run_id)
+            if runnable:
+                self.assertEqual(resumed["status"], "running", name)
+            else:
+                self.assertEqual(resumed["status"], "blocked", name)
+                action = status["next_action"]
+                self.assertTrue(action.startswith("prerequisite:"),
+                                (name, action))
+                self.assertIn("No complete fallback route is configured",
+                              action, name)
+                stage = orc.stage_run(self.run_id)
+                self.assertEqual(stage["next_action"], action, name)
+
+            captured = []
+            calls = []
+
+            def fake_preflight(role, route, cfg=None, project=None, state=None,
+                               **kwargs):
+                captured.append(copy.deepcopy(route))
+                return {"ok": True, "authorization": {}, "reasons": [],
+                        "role": role, "provider": route.get("provider"),
+                        "classification": "subscription",
+                        "route_sha256": orc.route_authorization_sha(route)}
+
+            with patch.object(orc, "_opencode_validated_dialect",
+                              return_value={"dialect": None}), \
+                    patch.object(orc, "_route_identity_recheck",
+                                 return_value=None), \
+                    patch.object(orc, "route_preflight",
+                                 side_effect=fake_preflight), \
+                    patch.object(orc, "reserve_route_grant",
+                                 side_effect=lambda *a, **k: calls.append(
+                                     "reserve")), \
+                    patch.object(orc, "_spawn_guarded",
+                                 side_effect=RuntimeError("stop before launch")):
+                if runnable:
+                    with self.assertRaisesRegex(RuntimeError,
+                                                "stop before launch"):
+                        orc.call_model(self.folder, orc.load(self.run_id)[1],
+                                       self.cfg, "reviewer", "reviewer",
+                                       "Review the candidate", self.project,
+                                       host="codex", route=caller)
+                    self.assertEqual(len(captured), 1, name)
+                    self.assertEqual(captured[0]["model"], saved["model"], name)
+                    self.assertEqual(captured[0]["effort"], "high", name)
+                    self.assertIsNone(orc.load(self.run_id)[1].get(
+                        "worker_fallback_authorization"), name)
+                else:
+                    with self.assertRaisesRegex(
+                            RuntimeError,
+                            "No complete fallback route is configured"):
+                        orc.call_model(self.folder, orc.load(self.run_id)[1],
+                                       self.cfg, "reviewer", "reviewer",
+                                       "Review the candidate", self.project,
+                                       host="codex", route=caller)
+                    self.assertEqual(captured, [], name)
+                    self.assertEqual(calls, [], name)
+                    self.assertIsInstance(orc.load(self.run_id)[1].get(
+                        "worker_fallback_authorization"), dict, name)
+            self.assertFalse(any(
+                row.get("activity") == "worker_launched"
+                for row in _records(self.folder)), name)
+
     def test_same_material_primary_grant_cannot_satisfy_the_fallback_slot(self):
         route = self._bound_reviewer_route(effort="high")
         primary_grant = self._grant_entry("reviewer", route)
