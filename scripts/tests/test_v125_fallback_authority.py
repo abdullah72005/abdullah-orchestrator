@@ -403,6 +403,14 @@ class FallbackAuthorityTests(progress.ProgressFixture):
         self.assertIsNone(problem)
         self.assertEqual(selected["model"], "gpt-5.1-codex-fallback")
         self.assertIsInstance(state.get("worker_fallback_authorization"), dict)
+        # Status and the stage preview resolve the same selected host route.
+        status = orc.status_run(self.run_id)
+        self.assertEqual(status["route"]["provider"], "codex")
+        self.assertEqual(status["route"]["model"], "gpt-5.1-codex-fallback")
+        self.assertEqual(status["route"]["route_source"], "approved_fallback")
+        self.assertEqual(status["next"]["provider"], "codex")
+        self.assertEqual(status["next"]["model"], "gpt-5.1-codex-fallback")
+        self.assertEqual(status["next"]["route_source"], "approved_fallback")
 
         # Dispatch keeps the same host slot and spends only its one-shot consent.
         captured = []
@@ -448,6 +456,85 @@ class FallbackAuthorityTests(progress.ProgressFixture):
         self.assertEqual(item["selected_route"], "host")
         self.assertNotIn("approve-fallback", item["action"])
         self.assertIn("reconcile", item["action"])
+
+    def test_host_consent_without_a_configured_model_shows_the_prerequisite(self):
+        primary = self._bound_reviewer_route(effort="low")
+        fallback = self._bound_reviewer_route(effort="high")
+        self._fallback_boundary(
+            primary=primary, fallback=fallback,
+            approval=self._approval(fallback))
+        self._rewrite(
+            status="blocked", phase="review", active_job=None, active_check=None,
+            host="codex", host_fallback_route={"model": ""},
+            fallback_authorization=self._host_approval())
+
+        no_fallback = copy.deepcopy(self.cfg)
+        fallback_settings = no_fallback.get("fallback")
+        if isinstance(fallback_settings, dict):
+            for host in ("codex", "claude", "antigravity"):
+                if isinstance(fallback_settings.get(host), dict):
+                    fallback_settings[host]["model"] = None
+        with patch.object(orc, "config", return_value=no_fallback):
+            resumed = orc.resume_run(self.run_id)
+            self.assertEqual(resumed["status"], "blocked")
+            action = orc.status_run(self.run_id)["next_action"]
+        self.assertTrue(action.startswith("prerequisite:"), action)
+        self.assertNotIn("approve-fallback", action)
+        self.assertIn("Fallback model must be explicitly configured", action)
+
+        # Once the pinned host model exists, the exact approval is viable and
+        # the real recorder advances the run.
+        self._rewrite(host_fallback_route=self._host_fallback_route())
+        with patch.object(orc, "config", return_value=no_fallback):
+            action = orc.status_run(self.run_id)["next_action"]
+        self.assertEqual(action, self._host_approval_action())
+        recorded = self._record_host_approval()
+        self.assertEqual(recorded["status"], "running")
+        self.assertEqual(orc.status_run(self.run_id)["route"]["model"],
+                         "gpt-5.1-codex-fallback")
+
+    def test_worker_consent_without_a_configured_slot_blocks_before_primary(self):
+        primary = self._bound_reviewer_route(effort="high")
+        explorer = orc.model_route(self.cfg, "codex", "explorer",
+                                   project=self.project)
+        self._rewrite(
+            status="blocked", phase="review", active_job=None, active_check=None,
+            permission_preflight=None,
+            model_routes={"reviewer": primary, "explorer": explorer},
+            route_authorizations=[],
+            worker_fallback_authorization=self._approval(primary, sha="3" * 64))
+
+        resumed = orc.resume_run(self.run_id)
+        self.assertEqual(resumed["status"], "blocked")
+        status = orc.status_run(self.run_id)
+        action = status["next_action"]
+        self.assertTrue(action.startswith("prerequisite:"), action)
+        self.assertIn("No complete fallback route is configured", action)
+        self.assertNotIn("approve-worker-fallback", action)
+        stage = orc.stage_run(self.run_id)
+        self.assertEqual(stage["next_action"], action)
+        self.assertEqual(stage["next"]["model"],
+                         status["next"]["model"])
+
+        calls = []
+        with patch.object(orc, "route_preflight",
+                          side_effect=lambda *a, **k: calls.append("preflight")), \
+                patch.object(orc, "reserve_route_grant",
+                             side_effect=lambda *a, **k: calls.append("reserve")), \
+                patch.object(orc, "_spawn_guarded",
+                             side_effect=lambda *a, **k: calls.append("spawn")):
+            with self.assertRaisesRegex(
+                    RuntimeError, "No complete fallback route is configured"):
+                orc.call_model(self.folder, orc.load(self.run_id)[1], self.cfg,
+                               "reviewer", "reviewer",
+                               "Review the candidate", self.project,
+                               host="codex", route=primary)
+        self.assertEqual(calls, [])
+        final = orc.load(self.run_id)[1]
+        self.assertIsInstance(final.get("worker_fallback_authorization"), dict)
+        self.assertFalse(any(
+            row.get("activity") == "worker_launched"
+            for row in _records(self.folder)))
 
     def test_same_material_primary_grant_cannot_satisfy_the_fallback_slot(self):
         route = self._bound_reviewer_route(effort="high")

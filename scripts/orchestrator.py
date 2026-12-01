@@ -3894,13 +3894,33 @@ def _host_fallback_approval_prerequisite(state, role):
     if role != expected:
         return (f"stage {state.get('phase') or 'unknown'} needs role "
                 f"{expected or 'none'}; got {role}")
+    settings = state.get("host_fallback_route") or {}
+    if not settings.get("model"):
+        try:
+            settings = config()["fallback"][state.get("host") or "codex"]
+        except (ValueError, KeyError, TypeError, OSError):
+            settings = {}
+    if not settings.get("model"):
+        return (f"configure fallback.{state.get('host') or 'codex'}.model: "
+                "Fallback model must be explicitly configured")
+    return None
+
+
+def _worker_fallback_approval_prerequisite(state, role):
+    """Why the exact worker approval entry point cannot run yet, if any."""
+    if state.get("active_job") or state.get("active_check"):
+        return "reconcile the in-flight operation before authorizing a fallback"
+    route = ((state or {}).get("model_routes") or {}).get(role) or {}
+    if not isinstance(route, dict) or not isinstance(
+            route.get("fallback_route"), dict):
+        return f"No complete fallback route is configured for {role}"
     return None
 
 
 def _fallback_requirement_action(state, role):
     """Exact action for one pending fallback slot, or its prerequisite.
 
-    The selected slot decides which approval is validated and consumed.  A host
+    The selected slot decides which approval is validated and consumed.  An
     approval that the existing entry point would reject advertises the blocking
     prerequisite instead of an unusable command.
     """
@@ -3910,6 +3930,10 @@ def _fallback_requirement_action(state, role):
         if prerequisite:
             return slot, prerequisite, False
         return slot, _host_fallback_approval_action(state, role), True
+    if slot == "worker":
+        prerequisite = _worker_fallback_approval_prerequisite(state, role)
+        if prerequisite:
+            return slot, prerequisite, False
     return slot, _fallback_approval_action(state, role), True
 
 
@@ -10929,6 +10953,14 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         # omission silently dispatch the primary past pending consent.
         if isinstance(pinned, dict):
             configured_fallback = pinned.get("fallback_route")
+    if fallback_slot == "worker" and not isinstance(configured_fallback, dict):
+        # The saved worker approval selects a fallback slot that has no material.
+        # Stop before primary preflight, grant lookup or reservation; the saved
+        # approval stays untouched for a later configured dispatch.
+        raise RuntimeError(
+            f"No complete fallback route is configured for {role}; the saved "
+            "worker fallback approval cannot select a dispatch. Configure the "
+            "exact fallback slot rather than spending the primary route")
     fallback_selected = False
     # The host slot is always selected first.  An unselected worker approval is
     # never validated, never replaces the selected route and never spent.
@@ -24722,34 +24754,35 @@ def effective_route(state, role):
         return {"configured": None, "effective": None, "source": "supervisor"}
     generation = (state.get("role_generations") or {}).get(role, 0)
     source = "pinned"
-    fallback = state.get("fallback_authorization") or {}
-    if (fallback.get("role") == role
-            and fallback.get("role_generation") in (None, generation)):
-        selected = state.get("host_fallback_route") or {}
-        if not selected.get("model"):
-            try:
-                selected = config()["fallback"][state.get("host") or "codex"]
-            except (ValueError, KeyError, TypeError, OSError):
-                selected = {}
-        if selected.get("model"):
-            effective = {"provider": state.get("host"), "model": selected["model"],
-                         "effort": selected.get("effort"),
-                         "billing": "subscription"}
-            source = "approved_fallback"
-    worker_fallback = state.get("worker_fallback_authorization") or {}
-    if (worker_fallback.get("role") == role
-            and worker_fallback.get("role_generation") in (None, generation)
-            and isinstance(configured.get("fallback_route"), dict)):
-        effective = copy.deepcopy(configured["fallback_route"])
-        # A refresh can leave the old approval fingerprint behind; keep the
-        # pending fallback boundary visible instead of implying the primary
-        # will dispatch silently.
-        bound = (worker_fallback.get("route_sha256")
-                 == route_authorization_sha(effective))
-        same_binding = (int(worker_fallback.get("fallback_generation") or 0)
-                        == _fallback_generation(state, role))
-        source = ("approved_worker_fallback" if bound and same_binding
-                  else "pending_worker_fallback_consent")
+    slot = _fallback_authorization_slot(state, role)
+    if slot == "host":
+        fallback = state.get("fallback_authorization") or {}
+        if fallback.get("role_generation") in (None, generation):
+            selected = state.get("host_fallback_route") or {}
+            if not selected.get("model"):
+                try:
+                    selected = config()["fallback"][state.get("host") or "codex"]
+                except (ValueError, KeyError, TypeError, OSError):
+                    selected = {}
+            if selected.get("model"):
+                effective = {"provider": state.get("host"), "model": selected["model"],
+                             "effort": selected.get("effort"),
+                             "billing": "subscription"}
+                source = "approved_fallback"
+    if slot == "worker":
+        worker_fallback = state.get("worker_fallback_authorization") or {}
+        if (worker_fallback.get("role_generation") in (None, generation)
+                and isinstance(configured.get("fallback_route"), dict)):
+            effective = copy.deepcopy(configured["fallback_route"])
+            # A refresh can leave the old approval fingerprint behind; keep the
+            # pending fallback boundary visible instead of implying the primary
+            # will dispatch silently.
+            bound = (worker_fallback.get("route_sha256")
+                     == route_authorization_sha(effective))
+            same_binding = (int(worker_fallback.get("fallback_generation") or 0)
+                            == _fallback_generation(state, role))
+            source = ("approved_worker_fallback" if bound and same_binding
+                      else "pending_worker_fallback_consent")
     trial = state.get("ordinary_planning_trial") or {}
     if (role == "architect" and trial.get("enabled") and trial.get("state") == "pending"
             and state.get("phase") == "plan" and state.get("plan") is None
