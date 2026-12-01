@@ -288,20 +288,233 @@ def _fsync_directory(path: Path):
         os.close(descriptor)
 
 
+# Durable state is created restrictive from the first write.  Existing paths
+# are tightened best-effort: a filesystem that refuses chmod is not a reason to
+# lose a committed checkpoint, but the failure is reported in state below.
+STATE_DIR_MODE = 0o700
+STATE_FILE_MODE = 0o600
+
+
+def _restrict_mode(path, mode):
+    """Best-effort mode tightening; returns an error string when it fails."""
+    try:
+        os.chmod(path, mode)
+    except OSError as exc:
+        return f"{path}: {exc.__class__.__name__}: {exc}"
+    return None
+
+
+def _secure_dir(path):
+    path = Path(path)
+    error = None
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
+    except OSError as exc:
+        error = f"{path}: {exc.__class__.__name__}: {exc}"
+    error = _restrict_mode(path, STATE_DIR_MODE) or error
+    return error
+
+
+def _secure_file(path):
+    return _restrict_mode(path, STATE_FILE_MODE)
+
+
 def atomic_json(path: Path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".state-", delete=False) as stream:
-        json.dump(value, stream, ensure_ascii=False, sort_keys=True, indent=2)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-        tmp = Path(stream.name)
-    os.replace(tmp, path)
+    """Write one JSON object atomically; never leak the temporary file."""
+    path = Path(path)
+    _secure_dir(path.parent)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".state-", delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump(value, stream, ensure_ascii=False, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        _secure_file(tmp)
+        os.replace(tmp, path)
+        tmp = None
+        _secure_file(path)
+    finally:
+        # dump/fsync/replace can fail; a leftover NamedTemporaryFile would
+        # otherwise accumulate unreadable partial state forever.
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     _fsync_directory(path.parent)
 
 
 def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _state_digest(value):
+    """Deterministic digest of a state generation for the previous-generation file."""
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Bounded advisory locks (run ownership, checkout lease, journal, audit)
+# ---------------------------------------------------------------------------
+LOCK_POLL_SECONDS = 0.05
+DEFAULT_LOCK_WAIT_SECONDS = 5.0
+
+# Writable state needs advisory-lock semantics.  DrvFs/SMB mounts that report
+# ``flock`` as unsupported would silently allow two writers to interleave, so
+# the capability is probed once per directory and writable state is refused
+# early with a relocation instruction instead of proceeding unsafely.
+_LOCK_CAPABILITY = {}
+
+
+class RunLockContended(RuntimeError):
+    """A bounded lock stayed busy; the caller can safely retry later."""
+
+    def __init__(self, message, *, reason="run_lock_held", retryable=True,
+                 lock=None, timeout=None):
+        super().__init__(message)
+        self.reason = reason
+        self.retryable = retryable
+        self.lock = lock
+        self.timeout = timeout
+
+    def as_dict(self):
+        return {"ok": False, "reason": self.reason, "retryable": self.retryable,
+                "lock": self.lock, "timeout": self.timeout, "error": str(self),
+                "next_action": "orchestrator_status"}
+
+
+class LeaseLockTimeout(RunLockContended):
+    """The checkout lease registry lock exceeded its finite wait."""
+
+    def __init__(self, message, *, lock=None, timeout=None):
+        super().__init__(message, reason="lease_lock_timeout", lock=lock,
+                         timeout=timeout)
+
+
+_HELD_LOCKS = threading.local()
+
+
+def _held_locks():
+    held = getattr(_HELD_LOCKS, "keys", None)
+    if held is None:
+        held = _HELD_LOCKS.keys = set()
+    return held
+
+
+@contextlib.contextmanager
+def _held_lock_scope(kind, key):
+    """Fail fast on accidental same-thread nested acquisition.
+
+    A second ``flock`` on the same lock from one thread self-deadlocks (or
+    succeeds when the descriptor is shared); neither is a truthful ownership
+    result.  Different threads and processes still exclude normally.
+    """
+    held = _held_locks()
+    token = (kind, key)
+    if token in held:
+        raise RuntimeError(
+            f"nested lock acquisition refused: {kind} lock {key!r} is already "
+            "held by this thread")
+    held.add(token)
+    try:
+        yield
+    finally:
+        held.discard(token)
+
+
+def _require_lock_capability(directory):
+    """Refuse writable state on a filesystem without advisory-lock semantics."""
+    key = str(Path(directory))
+    if key in _LOCK_CAPABILITY:
+        return _LOCK_CAPABILITY[key]
+    probe = Path(directory) / ".flock-probe"
+    supported, detail = True, None
+    try:
+        fd = os.open(probe, os.O_RDWR | os.O_CREAT, STATE_FILE_MODE)
+    except OSError as exc:
+        _LOCK_CAPABILITY[key] = (False, f"cannot create a lock probe: {exc}")
+        return _LOCK_CAPABILITY[key]
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError as exc:
+            supported, detail = False, f"{exc.__class__.__name__}: {exc}"
+    finally:
+        os.close(fd)
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+    if not supported:
+        detail = (
+            "Writable orchestrator state requires advisory flock support, which "
+            f"{directory} does not provide ({detail}). Move state to a Linux "
+            "filesystem (for example set ABDULLAH_STATE_DIR to a directory under "
+            "~/.local/state) instead of running with unsafe concurrent writers.")
+    _LOCK_CAPABILITY[key] = (supported, detail)
+    return _LOCK_CAPABILITY[key]
+
+
+def _bounded_flock(stream, wait, *, poll=LOCK_POLL_SECONDS):
+    """Acquire one exclusive flock, waiting at most ``wait`` seconds."""
+    wait = max(0.0, float(wait))
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("lock wait timed out")
+            time.sleep(min(poll, max(0.001, remaining)))
+
+
+@contextlib.contextmanager
+def _file_lock(path, *, kind, key, wait=DEFAULT_LOCK_WAIT_SECONDS):
+    """Serialize one append/replace boundary with a bounded exclusive flock."""
+    path = Path(path)
+    _secure_dir(path.parent)
+    supported, detail = _require_lock_capability(path.parent)
+    if not supported:
+        raise RuntimeError(detail)
+    with _held_lock_scope(kind, key):
+        with path.open("a+") as stream:
+            try:
+                _bounded_flock(stream, wait)
+            except TimeoutError as exc:
+                raise RunLockContended(
+                    f"{kind} lock stayed busy for {wait:.2f}s; retry after the "
+                    "current owner finishes",
+                    lock=str(key), timeout=wait) from exc
+            _secure_file(path)
+            yield
+
+
+def _append_jsonl(path, record, *, lock_path, kind, key):
+    """One locked, single-write JSONL append with fsync.
+
+    The record is encoded and written with one ``os.write`` while the append
+    lock is held, so concurrent writers cannot interleave or split records.
+    """
+    path = Path(path)
+    data = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode(
+        "utf-8")
+    with _file_lock(lock_path, kind=kind, key=key):
+        _secure_dir(path.parent)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, STATE_FILE_MODE)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _secure_file(path)
 
 
 def read_execution_record(path: Path):
@@ -555,12 +768,105 @@ def run_path(run_id):
     return DEFAULT_STATE / run_id
 
 
+STATE_GENERATION_FILE = "state.previous.json"
+STATE_GENERATION_VERSION = 1
+
+
+def _read_state_file(path):
+    """(state, error) for one state file; a non-object is unreadable state."""
+    try:
+        value = read_json(Path(path))
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, ValueError, TypeError) as exc:
+        return None, f"{exc.__class__.__name__}: {exc}"
+    if not isinstance(value, dict):
+        return None, "state.json is not a JSON object"
+    return value, None
+
+
+def _previous_generation(folder):
+    """The validated previous generation, or None when it is unusable."""
+    record = _safe_read(Path(folder) / STATE_GENERATION_FILE)
+    if not isinstance(record, dict):
+        return None
+    if record.get("version") != STATE_GENERATION_VERSION:
+        return None
+    generation = record.get("generation")
+    state = record.get("state")
+    digest = record.get("digest")
+    if not isinstance(generation, int) or generation < 0:
+        return None
+    if not isinstance(state, dict) or not isinstance(digest, str):
+        return None
+    if _state_digest(state) != digest:
+        return None
+    return record
+
+
+def _write_previous_generation(folder, current, generation):
+    """Persist a validated prior generation before replacing state.json."""
+    record = {"version": STATE_GENERATION_VERSION, "generation": generation,
+              "digest": _state_digest(current),
+              "saved_at": current.get("updated_at"),
+              "state": current}
+    path = Path(folder) / STATE_GENERATION_FILE
+    atomic_json(path, record)
+    saved = _safe_read(path)
+    if (not isinstance(saved, dict) or saved.get("digest") != record["digest"]
+            or saved.get("generation") != generation):
+        raise RuntimeError(
+            f"previous state generation at {path} failed validation after write")
+
+
 def save(path, state):
+    path = Path(path)
     if not _recorded_config_policy(state):
         _adopt_config_policy(state)
-    _sync_grant_usage(state, Path(path))
+    _sync_grant_usage(state, path)
+    warnings = []
+    error = _secure_dir(path)
+    if error:
+        warnings.append(error)
+    supported, detail = _require_lock_capability(path)
+    if not supported:
+        raise RuntimeError(detail)
     state["updated_at"] = now()
+    current, _current_error = _read_state_file(path / "state.json")
+    previous_generation = 0
+    if isinstance(current, dict) and current.get("id") in {None, state.get("id")}:
+        try:
+            previous_generation = max(0, int(current.get("generation") or 0))
+        except (TypeError, ValueError):
+            previous_generation = 0
+        try:
+            _write_previous_generation(path, current, previous_generation)
+        except (OSError, ValueError, RuntimeError) as exc:
+            warnings.append(f"previous generation not preserved: {exc}")
+    try:
+        declared = int(state.get("generation"))
+    except (TypeError, ValueError):
+        declared = None
+    generation = max(previous_generation + 1, (declared or 0) + 1)
+    state["generation"] = generation
+    if warnings:
+        state["durability_warnings"] = warnings[-5:]
+    else:
+        state.pop("durability_warnings", None)
     atomic_json(path / "state.json", state)
+    recovery = state.get("generation_recovery")
+    if isinstance(recovery, dict) and not recovery.get("journaled"):
+        try:
+            journal_event(path, state, "state_generation_recovered",
+                          generation=recovery.get("generation"),
+                          digest=recovery.get("digest"),
+                          source=recovery.get("source"),
+                          corrupt_state=recovery.get("corrupt_state"))
+            recovery["journaled"] = True
+            recovery["journaled_at"] = now()
+            atomic_json(path / "state.json", state)
+        except (OSError, ValueError, RuntimeError):
+            pass
     if (state.get("status") in FINAL_STATES and not state.get("active_job")
             and not state.get("active_check")):
         try:
@@ -570,19 +876,69 @@ def save(path, state):
 
 
 def load(run_id):
+    """Load current state, recovering a validated older generation if needed.
+
+    Recovery is never silent: the unreadable artifact is preserved as a
+    diagnostic, the returned state carries ``recovery_required`` and dispatch
+    stays blocked until ownership is re-established explicitly.
+    """
     path = run_path(run_id)
-    return path, read_json(path / "state.json")
+    state, error = _read_state_file(path / "state.json")
+    if isinstance(state, dict):
+        return path, state
+    previous = _previous_generation(path)
+    if previous is None:
+        if error and error != "missing":
+            raise RuntimeError(
+                f"Run state at {path / 'state.json'} is unreadable or corrupt "
+                f"({error}); inspect it before recovery")
+        raise FileNotFoundError(path / "state.json")
+    recovered = copy.deepcopy(previous["state"])
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    corrupt_copy = path / f"state.corrupt-{stamp}.json"
+    corrupt_state = None
+    if (path / "state.json").exists():
+        try:
+            os.replace(path / "state.json", corrupt_copy)
+            corrupt_state = str(corrupt_copy)
+            _secure_file(corrupt_copy)
+        except OSError:
+            corrupt_state = str(path / "state.json")
+    recovered["generation"] = previous["generation"]
+    recovered["generation_recovery"] = {
+        "detected_at": now(), "source": str(path / STATE_GENERATION_FILE),
+        "generation": previous["generation"], "digest": previous["digest"],
+        "corrupt_state": corrupt_state, "error": error}
+    recovered["recovery_required"] = True
+    return path, recovered
 
 
 @contextlib.contextmanager
 def exclusive(path: Path, blocking=False):
-    path.mkdir(parents=True, exist_ok=True)
-    with (path / "supervisor.lock").open("a+") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        except BlockingIOError as err:
-            raise RuntimeError("Another supervisor owns this run") from err
-        yield
+    """Per-run supervisor lock with a typed, retryable contention result.
+
+    Non-blocking by default; ``blocking=True`` performs a finite bounded wait
+    instead of waiting forever.  Same-thread nested acquisition fails fast.
+    """
+    path = Path(path)
+    _secure_dir(path)
+    supported, detail = _require_lock_capability(path)
+    if not supported:
+        raise RuntimeError(detail)
+    lock_path = path / "supervisor.lock"
+    key = str(lock_path.absolute())
+    wait = DEFAULT_LOCK_WAIT_SECONDS if blocking else 0.0
+    with _held_lock_scope("run", key):
+        with lock_path.open("a+") as stream:
+            try:
+                _bounded_flock(stream, wait)
+            except TimeoutError as err:
+                reason = "run_lock_timeout" if blocking else "run_lock_held"
+                raise RunLockContended(
+                    "Another supervisor owns this run", reason=reason,
+                    lock=key, timeout=wait) from err
+            _secure_file(lock_path)
+            yield
 
 
 def git(project: Path, args):
@@ -616,6 +972,10 @@ class CheckoutOwnedError(RuntimeError):
 def _identity_alive(identity):
     """Best-effort liveness for a recorded registry owner (not a job claim)."""
     if not isinstance(identity, dict):
+        return False
+    boot = identity.get("boot_id")
+    current_boot = _boot_identity()
+    if boot and current_boot and boot != current_boot:
         return False
     pid = identity.get("pid")
     if not pid:
@@ -662,18 +1022,32 @@ def _processes_for_job(job_id):
     return _processes_with_env("ABDULLAH_JOB_ID", job_id)
 
 
+def _process_record_owned(stat):
+    """A process record proves identity only when it carries a start time."""
+    if not isinstance(stat, dict):
+        return False
+    return bool(stat.get("pid")) and (stat.get("starttime") is not None
+                                      or stat.get("pid_start") is not None)
+
+
 def _merge_process_stats(*groups):
-    """Deduplicate process records by PID and start time."""
+    """Deduplicate process records by PID and start time.
+
+    A record with only a PID is retained as a diagnostic but is explicitly
+    marked ``owned: False`` so no caller can mistake it for a proven identity.
+    """
     seen = set()
     merged = []
     for group in groups:
-        for stat in group or []:
-            if not isinstance(stat, dict) or not stat.get("pid"):
+        for original in group or []:
+            if not isinstance(original, dict) or not original.get("pid"):
                 continue
-            key = (stat.get("pid"), stat.get("starttime") or stat.get("pid_start"))
+            key = (original.get("pid"), original.get("starttime") or original.get("pid_start"))
             if key in seen:
                 continue
             seen.add(key)
+            stat = dict(original)
+            stat["owned"] = _process_record_owned(stat)
             merged.append(stat)
     return merged
 
@@ -856,12 +1230,30 @@ def checkout_identity(project: Path):
 
 
 @contextlib.contextmanager
-def _lease_lock(key):
+def _lease_lock(key, *, wait=None):
+    """Finite, typed lock around one checkout registry key.
+
+    The registry is looked up by key, not by project path, so the lock must
+    cover every create/activate/recover/release mutation of that key.
+    """
     root = leases_root()
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / f"{key}.lock").open("a+") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        yield
+    _secure_dir(root)
+    supported, detail = _require_lock_capability(root)
+    if not supported:
+        raise RuntimeError(detail)
+    path = root / f"{key}.lock"
+    timeout = DEFAULT_LOCK_WAIT_SECONDS if wait is None else max(0.0, float(wait))
+    with _held_lock_scope("checkout", key):
+        with path.open("a+") as stream:
+            try:
+                _bounded_flock(stream, timeout)
+            except TimeoutError as exc:
+                raise LeaseLockTimeout(
+                    f"Checkout lease lock stayed busy for {timeout:.2f}s; retry "
+                    "after the current owner finishes", lock=key,
+                    timeout=timeout) from exc
+            _secure_file(path)
+            yield
 
 
 def _lease_path(key):
@@ -905,26 +1297,99 @@ def _conflict_resolution(owner_id=None, run_id=None, kind="conflict"):
     return " ".join(commands)
 
 
-def find_checkout_conflicts(identity, *, exclude_run=None):
-    """Find non-final runs or marked final survivors using this checkout."""
+CHECKOUT_CONFLICT_SCAN_LIMIT = 500
+CHECKOUT_CONFLICT_GIT_BUDGET_SECONDS = 3.0
+CHECKOUT_CONFLICT_LOCKED_GIT_BUDGET_SECONDS = 1.0
+
+
+def _recorded_checkout_identity(state, project):
+    """Authoritative checkout identity persisted with the run's own lease.
+
+    Reusing it means the common (post-adoption) case needs no Git subprocess
+    per historical run, so the lease lock is never held across unbounded Git
+    calls.  Legacy runs without a recorded lease still fall back to Git.
+    """
+    lease = state.get("project_lease") if isinstance(state, dict) else None
+    if not isinstance(lease, dict):
+        return None
+    key, inode = lease.get("checkout_key"), lease.get("inode")
+    if not isinstance(key, str) or not key or not isinstance(inode, str) or not inode:
+        return None
+    return {"key": key, "path": lease.get("project") or str(project),
+            "inode": inode}
+
+
+def _same_project_path(first, second):
+    try:
+        return Path(first).resolve() == Path(second).resolve()
+    except (OSError, RuntimeError):
+        return str(first) == str(second)
+
+
+def find_checkout_conflicts(identity, *, exclude_run=None,
+                            git_budget=None):
+    """Find non-final runs or marked final survivors using this checkout.
+
+    Lookup is bounded: persisted lease identity avoids Git, the number of run
+    directories is capped, and the remaining Git fallback has a finite budget.
+    Exhausting either bound fails closed instead of silently admitting a
+    checkout that might already be in use.
+    """
     conflicts = []
     root = Path(DEFAULT_STATE)
     if not root.is_dir():
         return conflicts
-    for child in root.iterdir():
-        if not child.is_dir() or child.name == exclude_run:
-            continue
+    children = sorted((child for child in root.iterdir()
+                       if child.is_dir() and child.name != exclude_run),
+                      key=lambda child: child.name)
+    if len(children) > CHECKOUT_CONFLICT_SCAN_LIMIT:
+        raise RuntimeError(
+            f"Checkout conflict lookup exceeded its bound of "
+            f"{CHECKOUT_CONFLICT_SCAN_LIMIT} run directories under {root}; "
+            "archive finished runs before admitting another checkout owner")
+    budget = (CHECKOUT_CONFLICT_GIT_BUDGET_SECONDS if git_budget is None
+              else max(0.0, float(git_budget)))
+    deadline = time.monotonic() + budget
+    cache = {}
+    for child in children:
         state = _safe_read(child / "state.json")
         if not isinstance(state, dict):
             continue
         project = state.get("project")
         if not project:
             continue
-        try:
-            other = checkout_identity(Path(project))
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            continue
-        if other["key"] != identity["key"]:
+        recorded = _recorded_checkout_identity(state, project)
+        if recorded is not None:
+            if (recorded["key"] != identity["key"]
+                    and not _same_project_path(recorded["path"], identity["path"])):
+                continue
+            other_key = recorded["key"]
+        else:
+            path_key = str(project)
+            if path_key in cache:
+                other = cache[path_key]
+            else:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Checkout conflict lookup exceeded its "
+                        f"{budget:.2f}s Git budget while inspecting legacy run "
+                        f"{child.name}; inspect/archive legacy runs or persist "
+                        "their checkout identity before admitting a new owner")
+                try:
+                    other = checkout_identity(Path(project))
+                except (OSError, ValueError, RuntimeError,
+                        subprocess.SubprocessError):
+                    other = None
+                cache[path_key] = other
+            if isinstance(other, dict) and other.get("key"):
+                other_key = other["key"]
+            elif _same_project_path(project, identity["path"]):
+                # A legacy same-path run whose identity cannot be read is a
+                # conflict, not evidence that the checkout is free.
+                other_key = identity["key"]
+            else:
+                continue
+        if other_key != identity["key"]:
             continue
         if (state.get("status") in FINAL_STATES and not state.get("active_job")
                 and not state.get("active_check")):
@@ -1019,7 +1484,9 @@ def acquire_checkout_lease(project: Path, run_id, lease_id=None):
                     owner=existing, state="conflict",
                     resolution=_conflict_resolution(owner_id, run_id, "conflict"))
             # final owner without active work: replace below.
-        conflicts = find_checkout_conflicts(identity, exclude_run=run_id)
+        conflicts = find_checkout_conflicts(
+            identity, exclude_run=run_id,
+            git_budget=CHECKOUT_CONFLICT_LOCKED_GIT_BUDGET_SECONDS)
         if conflicts:
             kind = "containment" if any(item.get("status") == "final_containment"
                                         for item in conflicts) else "conflict"
@@ -1035,12 +1502,18 @@ def acquire_checkout_lease(project: Path, run_id, lease_id=None):
                   "owner_identity": owner_identity, "created_at": now(),
                   "updated_at": now()}
         atomic_json(path, record)
+        _append_lease_audit(identity, {
+            "action": "lease_acquired", "at": now(), "actor": _operator_actor(),
+            "run_id": run_id, "lease_id": lease_id, "status": "initializing",
+            "owner_identity": owner_identity, "project": identity["path"],
+            "inode": identity["inode"], "previous": existing if isinstance(existing, dict) else None})
         return {key: record[key] for key in
                 ("run_id", "lease_id", "project", "checkout_key", "inode",
                  "status", "created_at")}
 
 
 def activate_checkout_lease(project, run_id, lease_id):
+    """Transition an initializing lease to active with a durable audit record."""
     identity = checkout_identity(project)
     with _lease_lock(identity["key"]):
         path = _lease_path(identity["key"])
@@ -1055,9 +1528,118 @@ def activate_checkout_lease(project, run_id, lease_id):
                 "Checkout lease generation changed during run creation",
                 owner=record, state="orphaned",
                 resolution=_conflict_resolution(run_id, run_id, "orphaned"))
+        previous_status = record.get("status")
         record.update({"status": "active", "activated_at": now(), "updated_at": now()})
+        transitions = record.setdefault("transitions", [])
+        if isinstance(transitions, list):
+            transitions.append({"from": previous_status, "to": "active",
+                                "at": now(), "lease_id": lease_id})
         atomic_json(path, record)
+        _append_lease_audit(identity, {
+            "action": "lease_activated", "at": now(), "actor": _operator_actor(),
+            "run_id": run_id, "lease_id": lease_id,
+            "previous_status": previous_status, "status": "active",
+            "owner_identity": record.get("owner_identity"),
+            "project": identity["path"]})
         return record
+
+
+def _inode_parts(inode):
+    """(device, inode) for a ``dev:ino`` identity; None for path fallbacks."""
+    if not isinstance(inode, str) or ":" not in inode:
+        return None
+    device, _, node = inode.partition(":")
+    if not device.isdigit() or not node.isdigit():
+        return None
+    return device, node
+
+
+def _apply_rebound_lease(state, lease, identity):
+    lease.update({"checkout_key": identity["key"], "inode": identity["inode"],
+                  "project": identity["path"]})
+    state["project_lease"] = lease
+    return lease
+
+
+def _device_only_rebind_allowed(state, identity, lease):
+    """A WSL/DrvFs remount may change st_dev while path and inode stay stable.
+
+    Rebind is allowed only for exactly that case, with exclusive recorded
+    ownership, verified containment and no competing run.  Anything else keeps
+    the existing protected recovery route.
+    """
+    run_id = state.get("id")
+    if not _same_project_path(lease.get("project"), identity["path"]):
+        return False, "the checkout path changed"
+    old = _inode_parts(lease.get("inode"))
+    new = _inode_parts(identity.get("inode"))
+    if not old or not new:
+        return False, "a stable path+inode identity is unavailable"
+    if old[0] == new[0]:
+        return False, "the filesystem device number did not change"
+    if old[1] != new[1] or new[1] == "0":
+        return False, "the checkout inode changed"
+    record = _lease_record(lease.get("checkout_key"))
+    if not isinstance(record, dict) or record.get("run_id") != run_id:
+        return False, "the previous registry record is not owned by this run"
+    if (record.get("lease_id") and lease.get("lease_id")
+            and record.get("lease_id") != lease.get("lease_id")):
+        return False, "the registry lease generation changed"
+    if _state_containment_survivors(state, run_id):
+        return False, "marked processes still carry this run's identity"
+    try:
+        conflicts = find_checkout_conflicts(identity, exclude_run=run_id)
+    except RuntimeError as exc:
+        return False, str(exc)
+    if conflicts:
+        return False, "another run claims the same checkout"
+    return True, None
+
+
+def _rebind_checkout_lease(state, identity, lease):
+    """Move one run's lease record to the remounted checkout key."""
+    run_id = state.get("id")
+    old_key, new_key = lease.get("checkout_key"), identity["key"]
+    keys = sorted({old_key, new_key})
+    with contextlib.ExitStack() as stack:
+        for key in keys:
+            stack.enter_context(_lease_lock(key))
+        old_path = _lease_path(old_key)
+        record = _safe_read(old_path)
+        if not isinstance(record, dict) or record.get("run_id") != run_id:
+            raise CheckoutOwnedError(
+                "Cannot rebind: the recorded checkout lease is not owned by this run",
+                owner=record or {}, state="identity_changed",
+                resolution=_conflict_resolution(run_id, run_id, "conflict"))
+        occupant = _safe_read(_lease_path(new_key))
+        if (isinstance(occupant, dict)
+                and occupant.get("run_id") not in {None, run_id}):
+            raise CheckoutOwnedError(
+                "Cannot rebind: the remounted checkout key is owned by another run",
+                owner=occupant, state="conflict",
+                resolution=_conflict_resolution(occupant.get("run_id"), run_id,
+                                                "conflict"))
+        record = dict(record)
+        record.update({"checkout_key": new_key, "inode": identity["inode"],
+                       "project": identity["path"], "updated_at": now(),
+                       "rebound_from_key": old_key, "rebound_at": now()})
+        transitions = record.setdefault("transitions", [])
+        if isinstance(transitions, list):
+            transitions.append({"from": old_key, "to": new_key,
+                                "reason": "device_number_change", "at": now()})
+        atomic_json(_lease_path(new_key), record)
+        if new_key != old_key:
+            try:
+                old_path.unlink()
+            except OSError:
+                pass
+    _append_lease_audit(identity, {
+        "action": "lease_rebound", "at": now(), "actor": _operator_actor(),
+        "run_id": run_id, "lease_id": record.get("lease_id"),
+        "from_key": old_key, "to_key": new_key,
+        "previous_inode": lease.get("inode"), "inode": identity["inode"],
+        "reason": "device_number_change", "project": identity["path"]})
+    return record
 
 
 def ensure_checkout_lease(state, *, adopt_legacy=True):
@@ -1070,11 +1652,21 @@ def ensure_checkout_lease(state, *, adopt_legacy=True):
     lease = state.get("project_lease")
     if isinstance(lease, dict) and lease.get("checkout_key"):
         if lease.get("checkout_key") != identity["key"]:
-            raise CheckoutOwnedError(
-                "Stored checkout lease does not match the current checkout identity "
-                "(path, st_dev/st_ino, or a WSL remount changed); refuse to execute",
-                state="identity_changed",
-                resolution="Inspect the checkout and run `orchestrator.py adopt <run>` after resolving identity.")
+            record = _lease_record(identity["key"])
+            if isinstance(record, dict) and record.get("run_id") == run_id:
+                # A previous rebind already moved the registry; re-sync state.
+                _apply_rebound_lease(state, lease, identity)
+            else:
+                allowed, reason = _device_only_rebind_allowed(state, identity, lease)
+                if not allowed:
+                    raise CheckoutOwnedError(
+                        "Stored checkout lease does not match the current checkout "
+                        "identity (path, st_dev/st_ino, or a WSL remount changed); "
+                        f"refuse to execute ({reason})",
+                        state="identity_changed",
+                        resolution="Inspect the checkout and run `orchestrator.py adopt <run>` after resolving identity.")
+                _rebind_checkout_lease(state, identity, lease)
+                _apply_rebound_lease(state, lease, identity)
         record = _lease_record(identity["key"])
         if not isinstance(record, dict) or record.get("run_id") != run_id:
             return acquire_checkout_lease(Path(project), run_id, lease.get("lease_id"))
@@ -1124,6 +1716,15 @@ def release_checkout_lease(state):
             path.unlink()
         except OSError:
             pass
+        try:
+            _append_lease_audit(identity, {
+                "action": "lease_released", "at": now(),
+                "actor": _operator_actor(), "run_id": run_id,
+                "lease_id": record.get("lease_id"),
+                "status": state.get("status"),
+                "project": identity["path"]})
+        except (OSError, ValueError, RuntimeError):
+            pass
 
 
 def checkout_conflict(state):
@@ -1170,13 +1771,12 @@ def checkout_status(project):
 
 
 def _append_lease_audit(identity, entry):
+    """Locked, single-write audit trail for one checkout registry key."""
     audit = leases_root() / "audit"
-    audit.mkdir(parents=True, exist_ok=True)
+    _secure_dir(audit)
     path = audit / f"{identity['key']}.jsonl"
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    _append_jsonl(path, entry, lock_path=audit / f"{identity['key']}.lock",
+                  kind="lease_audit", key=identity["key"])
     return str(path)
 
 
@@ -2390,7 +2990,9 @@ def _opencode_contain_owned_inspection(record):
     inspection = inspect_execution(record, run_id=None, include_run=False)
     containment = None
     if inspection.get("survivors"):
-        containment = _terminate_pids(inspection["survivors"])
+        containment = _contain_processes(
+            inspection["survivors"], owner=record,
+            evidence=_identity_evidence(record))
         inspection = inspect_execution(record, run_id=None, include_run=False)
     return inspection, containment
 
@@ -2460,6 +3062,7 @@ def _opencode_run_bounded(argv, cwd, env, timeout, *, cancel=None, deadline=None
                 record.update({
                     "pid": proc.pid, "pid_start": identity.get("pid_start"),
                     "pgid": identity.get("pgid"), "sid": identity.get("sid"),
+                    "boot_id": identity.get("boot_id"),
                     "process": identity, "launch": launch,
                     "status": "running"})
                 _opencode_inspection_owner(ownership, record)
@@ -5068,13 +5671,25 @@ def assert_state_compatible(state):
 
 
 def checkout_recover(project, owner_id, reason, acknowledge):
-    """Explicitly clear an orphaned/stale registry record after evidence review."""
+    """Explicitly clear an orphaned/stale registry record after evidence review.
+
+    Ownership is re-validated under the owner's run lock immediately before the
+    registry entry is removed, so a live owner that started work between the
+    first read and the unlink is never stripped of its lease.  Lock order is
+    established run -> checkout at the removal step; the registry lock is held
+    only for reads before it.
+    """
     _operator_action_allowed("checkout-recover")
     reason = (reason or "").strip()
     acknowledge = (acknowledge or "").strip()
     if not reason or not acknowledge:
         raise ValueError("checkout-recover requires --reason and --acknowledge")
     identity = checkout_identity(Path(project))
+    try:
+        owner_dir = run_path(owner_id)
+    except ValueError:
+        owner_dir = Path(DEFAULT_STATE) / str(owner_id)
+    owner_state_path = owner_dir / "state.json"
     with _lease_lock(identity["key"]):
         path = _lease_path(identity["key"])
         record = _safe_read(path)
@@ -5082,43 +5697,59 @@ def checkout_recover(project, owner_id, reason, acknowledge):
             raise RuntimeError("No checkout lease record exists")
         if record.get("run_id") != owner_id:
             raise RuntimeError(f"Registry owner is {record.get('run_id')!r}, not {owner_id!r}")
-        owner_state = _run_state(owner_id)
-        if owner_state is not None:
-            for target in ("active_job", "active_check"):
-                item = owner_state.get(target)
-                if not isinstance(item, dict) or not item:
-                    continue
-                inspection = inspect_execution(item, run_id=owner_id, include_run=False)
-                if not inspection["stopped"]:
+        observed_lease_id = record.get("lease_id")
+    if owner_state_path.exists() and _safe_read(owner_state_path) is None:
+        raise RuntimeError(
+            f"Owner run {owner_id!r} has an unreadable or corrupt state file; "
+            "inspect it before clearing checkout ownership (registry unchanged)")
+    owner_lock = (exclusive(owner_dir, blocking=True)
+                  if owner_dir.is_dir() else contextlib.nullcontext())
+    with owner_lock:
+        owner_state = _safe_read(owner_state_path)
+        with _lease_lock(identity["key"]):
+            path = _lease_path(identity["key"])
+            record = _safe_read(path)
+            if (not isinstance(record, dict) or record.get("run_id") != owner_id
+                    or record.get("checkout_key") != identity["key"]
+                    or record.get("lease_id") != observed_lease_id):
+                raise RuntimeError(
+                    "Checkout lease changed during recovery; inspect and retry")
+            if owner_state is not None:
+                for target in ("active_job", "active_check"):
+                    item = owner_state.get(target)
+                    if not isinstance(item, dict) or not item:
+                        continue
+                    inspection = inspect_execution(item, run_id=owner_id, include_run=False)
+                    if not inspection["stopped"]:
+                        raise RuntimeError(
+                            f"Owner run {owner_id!r} has active or uncertain execution "
+                            f"({target}: {_containment_detail(inspection)}); reconcile/interrupt first")
+                if owner_state.get("status") not in FINAL_STATES:
                     raise RuntimeError(
-                        f"Owner run {owner_id!r} has active or uncertain execution "
-                        f"({target}: {_containment_detail(inspection)}); reconcile/interrupt first")
-            if owner_state.get("status") not in FINAL_STATES:
+                        "Owner run is not final; retire it explicitly with `orchestrator.py retire` "
+                        "or reconcile its execution first")
+                if owner_state.get("active_job") or owner_state.get("active_check"):
+                    raise RuntimeError(
+                        "Owner run still records active work; reconcile or prove termination before recovery")
+            else:
+                owner_identity = record.get("owner_identity") or {"pid": record.get("owner_pid")}
+                if _identity_alive(owner_identity):
+                    raise RuntimeError("Recorded owner process is still alive; retry or interrupt it first")
+            live = _state_containment_survivors(owner_state or {}, owner_id)
+            if live:
                 raise RuntimeError(
-                    "Owner run is not final; retire it explicitly with `orchestrator.py retire` "
-                    "or reconcile its execution first")
-            if owner_state.get("active_job") or owner_state.get("active_check"):
-                raise RuntimeError(
-                    "Owner run still records active work; reconcile or prove termination before recovery")
-        else:
-            owner_identity = record.get("owner_identity") or {"pid": record.get("owner_pid")}
-            if _identity_alive(owner_identity):
-                raise RuntimeError("Recorded owner process is still alive; retry or interrupt it first")
-        live = _state_containment_survivors(owner_state or {}, owner_id)
-        if live:
-            raise RuntimeError(
-                "Processes still carry this run's identity; inspect/terminate them first: " +
-                ", ".join(str(item["pid"]) for item in live))
-        path.unlink()
-        audit_path = _append_lease_audit(identity, {
-            "action": "checkout_recover", "at": now(), "actor": _operator_actor(),
-            "project": identity["path"], "owner": owner_id, "reason": reason,
-            "acknowledge": acknowledge, "record": record,
-            "owner_state_summary": ({key: owner_state.get(key) for key in
-                                     ("id", "status", "phase", "project", "updated_at",
-                                      "active_job", "active_check")}
-                                    if isinstance(owner_state, dict) else None),
-            "registry": str(path)})
+                    "Processes still carry this run's identity; inspect/terminate them first: " +
+                    ", ".join(str(item["pid"]) for item in live))
+            path.unlink()
+            audit_path = _append_lease_audit(identity, {
+                "action": "checkout_recover", "at": now(), "actor": _operator_actor(),
+                "project": identity["path"], "owner": owner_id, "reason": reason,
+                "acknowledge": acknowledge, "record": record,
+                "owner_state_summary": ({key: owner_state.get(key) for key in
+                                         ("id", "status", "phase", "project", "updated_at",
+                                          "active_job", "active_check")}
+                                        if isinstance(owner_state, dict) else None),
+                "registry": str(path)})
     return {"ok": True, "project": identity["path"], "owner": owner_id,
             "audit": audit_path}
 
@@ -5197,22 +5828,40 @@ def retire_run(run_id, reason, acknowledge):
 
 
 def adopt_run(run_id):
-    """Explicitly adopt a legacy run into checkout ownership (writes state)."""
+    """Explicitly adopt a legacy run into checkout ownership (writes state).
+
+    Run lock first, then the checkout lease: the same order used by every other
+    mutation.  State is reloaded under the lock so a concurrent amend/stage is
+    never clobbered by a stale copy, and adoption also re-establishes ownership
+    after a previous-generation recovery.
+    """
     _operator_action_allowed("adopt")
     folder, state = load(run_id)
     if state.get("status") in FINAL_STATES:
         raise RuntimeError("Completed/cancelled run cannot adopt checkout ownership")
-    lease = acquire_checkout_lease(Path(state["project"]), run_id)
-    try:
-        lease = activate_checkout_lease(Path(state["project"]), run_id, lease["lease_id"])
-    except CheckoutOwnedError:
-        release_checkout_lease({"id": run_id, "project": state["project"]})
-        raise
-    state["project_lease"] = lease
-    if state.get("explorer_policy") not in {"none", "on_demand", "required"}:
-        state["explorer_policy"] = "none"
-    save(folder, state)
-    journal_event(folder, state, "checkout_lease_adopted", lease=lease)
+    with exclusive(folder):
+        folder, state = load(run_id)
+        if state.get("status") in FINAL_STATES:
+            raise RuntimeError("Completed/cancelled run cannot adopt checkout ownership")
+        lease = acquire_checkout_lease(Path(state["project"]), run_id)
+        try:
+            lease = activate_checkout_lease(Path(state["project"]), run_id,
+                                            lease["lease_id"])
+        except CheckoutOwnedError:
+            release_checkout_lease({"id": run_id, "project": state["project"]})
+            raise
+        state["project_lease"] = lease
+        if state.get("explorer_policy") not in {"none", "on_demand", "required"}:
+            state["explorer_policy"] = "none"
+        if state.get("recovery_required"):
+            state.pop("recovery_required", None)
+            recovery = state.get("generation_recovery")
+            if isinstance(recovery, dict):
+                recovery["ownership_reestablished_at"] = now()
+                recovery["ownership_reestablished_by"] = "adopt"
+        save(folder, state)
+        journal_event(folder, state, "checkout_lease_adopted", lease=lease,
+                      recovered=bool(state.get("generation_recovery")))
     return {"ok": True, "run_id": run_id, "lease": lease,
             "explorer_policy": state["explorer_policy"]}
 
@@ -5308,7 +5957,8 @@ def process_identity(pid):
     if not stat:
         return None
     return {"pid": stat["pid"], "pid_start": stat["starttime"],
-            "pgid": stat["pgrp"], "sid": stat["session"]}
+            "pgid": stat["pgrp"], "sid": stat["session"],
+            "boot_id": _boot_identity()}
 
 
 def _all_process_stats():
@@ -5357,7 +6007,7 @@ def _write_launch(path, phase, **fields):
     previous = _safe_read(Path(path)) if Path(path).exists() else None
     record = dict(previous) if isinstance(previous, dict) else {}
     record.update({"phase": phase, "guard": identity, "guard_pid": os.getpid(),
-                   "updated_at": now()})
+                   "boot_id": identity.get("boot_id"), "updated_at": now()})
     record.update(fields)
     atomic_json(Path(path), record)
 
@@ -5372,6 +6022,7 @@ def job_identity(job):
         "pid_start": job.get("pid_start", nested.get("pid_start")),
         "pgid": job.get("pgid") or nested.get("pgid"),
         "sid": job.get("sid") or nested.get("sid"),
+        "boot_id": job.get("boot_id") or nested.get("boot_id"),
     }
     launch_file = job.get("launch_file")
     if not launch_file and job.get("path"):
@@ -5379,6 +6030,7 @@ def job_identity(job):
         if candidate.exists():
             launch_file = str(candidate)
     launch = _launch_identity(launch_file)
+    launch_record = _launch_record(launch_file)
     if launch:
         if not identity.get("pid") or identity.get("pid") == launch.get("pid"):
             # The guard's pre-child record is authoritative for the session
@@ -5386,11 +6038,14 @@ def job_identity(job):
             identity = {"pid": launch.get("pid") or identity.get("pid"),
                         "pid_start": launch.get("pid_start", identity.get("pid_start")),
                         "pgid": launch.get("pgid") or identity.get("pgid"),
-                        "sid": launch.get("sid") or identity.get("sid")}
+                        "sid": launch.get("sid") or identity.get("sid"),
+                        "boot_id": launch.get("boot_id") or identity.get("boot_id")}
         else:
-            for key in ("pid_start", "pgid", "sid"):
+            for key in ("pid_start", "pgid", "sid", "boot_id"):
                 if identity.get(key) is None and launch.get(key) is not None:
                     identity[key] = launch[key]
+    if identity.get("boot_id") is None and isinstance(launch_record, dict):
+        identity["boot_id"] = launch_record.get("boot_id")
     return identity
 
 
@@ -5404,6 +6059,13 @@ def job_liveness(job):
     ident = job_identity(job)
     pid, start = ident.get("pid"), ident.get("pid_start")
     pgid, sid = ident.get("pgid"), ident.get("sid")
+    boot = ident.get("boot_id")
+    current_boot = _boot_identity()
+    if boot and current_boot and boot != current_boot:
+        # Process start times are boot-relative: a record from a previous boot
+        # cannot name a live process now, so the recorded execution is stopped.
+        return {"alive": False, "reason": "boot_changed", "processes": [],
+                "zombies": [], "identity": ident}
     if not pid and not pgid and not sid:
         return {"alive": None, "reason": "no_process_identity", "processes": [],
                 "zombies": [], "identity": ident}
@@ -5464,58 +6126,116 @@ def _live_extra(pids):
     return result
 
 
+def _ownership_verification(job):
+    """Prove the recorded owner before any signal may be sent.
+
+    ``verified`` is True only when a live process matches the recorded PID *and*
+    start time (and the record is not from a previous boot).  A legacy identity
+    with no start time, a reused PID or a bare session/group identifier is
+    reported unverified; callers must not signal and must not report stopped.
+    """
+    liveness = job_liveness(job)
+    ident = liveness.get("identity") or {}
+    if liveness.get("alive") is False:
+        return {**liveness, "verified": True}
+    if liveness.get("alive") is None:
+        return {**liveness, "verified": False}
+    pid, start = ident.get("pid"), ident.get("pid_start")
+    if pid and start is not None:
+        stat = process_stat(pid)
+        if (stat and stat.get("starttime") == start
+                and stat.get("state") not in {"Z", "X", "x"}):
+            return {**liveness, "verified": True, "owner_stat": stat}
+        return {**liveness, "alive": None, "reason": "owner_not_verified",
+                "verified": False}
+    # Session/group members may be live, but without a proven leader identity
+    # they are not owned by this record.
+    return {**liveness, "alive": None, "reason": "unverified_pid",
+            "verified": False}
+
+
+def _owner_members(owner):
+    """Non-zombie processes in the verified owner's session/process group.
+
+    Session/group membership is only traversed when the verified process leads
+    that session or group.  A process that merely belongs to an unrelated
+    terminal's group cannot authorize signalling its neighbours.
+    """
+    leader = (owner["pgrp"] == owner["pid"]) or (owner["session"] == owner["pid"])
+    members = []
+    for stat in _all_process_stats():
+        related = stat["pid"] == owner["pid"]
+        if leader and not related:
+            related = (stat["pgrp"] == owner["pgrp"]
+                       or stat["session"] == owner["session"])
+        if related and stat["state"] not in {"Z", "X", "x"}:
+            members.append(stat)
+    return members
+
+
+def _owner_alive(owner):
+    stat = process_stat(owner["pid"])
+    return bool(stat and stat.get("starttime") == owner.get("pid_start")
+                and stat.get("state") not in {"Z", "X", "x"})
+
+
 def terminate_identity(job, grace=8):
-    """Terminate a recorded execution identity and prove the session stopped."""
-    initial = job_liveness(job)
-    if initial.get("alive") is False:
-        return {"stopped": True, "remaining": [], "method": "already_stopped",
-                "identity": initial.get("identity"), "descendants": []}
-    if initial.get("alive") is None:
+    """Terminate a recorded execution identity and prove the session stopped.
+
+    Every signal starts from a verified owner process.  An unproven identity
+    (legacy PID, reused PID, boot change, marker-only session) is never
+    signalled: the result says ``identity_unverified`` and leaves the PID
+    untouched so a person can inspect it.
+    """
+    verification = _ownership_verification(job)
+    ident = verification.get("identity") or {}
+    if verification.get("alive") is False:
+        method = ("boot_changed_stopped"
+                  if verification.get("reason") == "boot_changed"
+                  else "already_stopped")
+        return {"stopped": True, "remaining": [], "method": method,
+                "reason": verification.get("reason"), "identity": ident,
+                "descendants": [], "signalled": []}
+    if not verification.get("verified"):
         return {"stopped": False, "remaining": [], "method": "identity_unverified",
-                "reason": initial.get("reason"), "identity": initial.get("identity"),
-                "descendants": []}
-    ident = initial["identity"]
-    live = initial.get("processes", [])
-    descendants = _descendant_pids(ident.get("pid"))
+                "reason": verification.get("reason") or "ownership_unproven",
+                "identity": ident, "descendants": [], "signalled": []}
+    owner = verification["owner_stat"]
+    owner_identity = {"pid": owner["pid"], "pid_start": owner["starttime"],
+                      "boot_id": ident.get("boot_id")}
+    live = _owner_members(owner)
+    descendants = _descendant_pids(owner["pid"])
     tracked = set(descendants) | {item["pid"] for item in live}
-    # Signal the whole group first (covers descendants that are not direct
-    # children), then every recorded descendant and session member.
-    if ident.get("pgid"):
-        try:
-            os.killpg(int(ident["pgid"]), signal.SIGTERM)
-        except OSError:
-            pass
+    signalled = sorted({item["pid"] for item in live} | descendants)
     _signal_members(live, signal.SIGTERM)
     _signal_members(_live_extra(descendants), signal.SIGTERM)
     deadline = time.monotonic() + max(0.1, grace)
     while time.monotonic() < deadline:
-        if not job_liveness(job).get("alive") and not _live_extra(tracked):
+        if not _owner_members(owner) and not _live_extra(tracked):
             break
         time.sleep(0.1)
-    remaining = job_liveness(job)
+    remaining_members = _owner_members(owner)
     extra = _live_extra(tracked)
-    if remaining.get("alive") or extra:
-        if ident.get("pgid"):
-            try:
-                os.killpg(int(ident["pgid"]), signal.SIGKILL)
-            except OSError:
-                pass
-        _signal_members(remaining.get("processes", []), signal.SIGKILL)
+    if remaining_members or extra:
+        _signal_members(remaining_members, signal.SIGKILL)
         _signal_members(extra, signal.SIGKILL)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            remaining = job_liveness(job)
-            if not remaining.get("alive") and not _live_extra(tracked):
+            if not _owner_members(owner) and not _live_extra(tracked):
                 break
             time.sleep(0.1)
-    final = job_liveness(job)
+    final_members = _owner_members(owner)
     extra = _live_extra(tracked)
-    remaining_pids = [stat["pid"] for stat in final.get("processes", [])]
-    remaining_pids += [stat["pid"] for stat in extra if stat["pid"] not in remaining_pids]
-    return {"stopped": final.get("alive") is False and not extra,
+    remaining_pids = [stat["pid"] for stat in final_members]
+    remaining_pids += [stat["pid"] for stat in extra
+                       if stat["pid"] not in remaining_pids]
+    stopped = not _owner_alive(owner_identity) and not final_members and not extra
+    return {"stopped": stopped,
             "remaining": remaining_pids,
-            "zombies": [stat["pid"] for stat in final.get("zombies", [])],
-            "descendants": sorted(tracked),
+            "zombies": [stat["pid"] for stat in _all_process_stats()
+                        if stat["pid"] in tracked
+                        and stat["state"] in {"Z", "X", "x"}],
+            "descendants": sorted(tracked), "signalled": signalled,
             "method": "sigterm_sigkill", "identity": ident}
 
 
@@ -11791,6 +12511,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             job.update({"pid": proc.pid, "status": "running",
                         "pid_start": identity.get("pid_start"),
                         "pgid": identity.get("pgid"), "sid": identity.get("sid"),
+                        "boot_id": identity.get("boot_id"),
                         "process": identity, "launch_file": str(launch_file),
                         "launch": launch})
             if state is not None:
@@ -11930,7 +12651,11 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 job, run_id=run_identity, include_run=bool(run_identity),
                 exclude_identity=parent_identity)
             if inspection["survivors"]:
-                containment = _terminate_pids(inspection["survivors"])
+                containment = _contain_processes(
+                    inspection["survivors"], owner=job,
+                    evidence=_identity_evidence(job,
+                                                state.get("active_job")
+                                                if isinstance(state, dict) else None))
                 inspection = inspect_execution(
                     job, run_id=run_identity, include_run=bool(run_identity),
                     exclude_identity=parent_identity)
@@ -12071,7 +12796,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 job, run_id=run_identity, include_run=bool(run_identity),
                 exclude_identity=parent_identity)
             if inspection["survivors"]:
-                containment = _terminate_pids(inspection["survivors"])
+                containment = _contain_processes(
+                    inspection["survivors"], owner=job,
+                    evidence=_identity_evidence(job, state.get("active_job")
+                                                if isinstance(state, dict) else None))
                 inspection = inspect_execution(
                     job, run_id=run_identity, include_run=bool(run_identity),
                     exclude_identity=parent_identity)
@@ -12387,7 +13115,8 @@ def _check_token_processes(token):
 
 
 def _terminate_pids(stats, grace=2):
-    tracked = [{"pid": item["pid"], "pid_start": item.get("starttime")}
+    """Signal already-corroborated process records; never used on markers alone."""
+    tracked = [{"pid": item["pid"], "pid_start": item.get("starttime") or item.get("pid_start")}
                for item in stats]
     for identity in tracked:
         if not _identity_alive(identity):
@@ -12410,6 +13139,96 @@ def _terminate_pids(stats, grace=2):
     remaining = [identity for identity in tracked if _identity_alive(identity)]
     return {"tracked": tracked, "remaining": remaining,
             "clean": not remaining, "scope": "same-user PID scan"}
+
+
+def _corroborated_processes(stats, *, owner=None, evidence=None):
+    """Split candidate processes into corroborated and marker-only records.
+
+    An environment marker may *locate* a candidate, but a signal needs one of:
+    an exact recorded child identity (PID + start time), an ancestor/descendant
+    relationship to a verified owner, or membership in the verified owner's
+    recorded session/process group.
+    """
+    approved = set()
+    for item in evidence or []:
+        if not isinstance(item, dict) or not item.get("pid"):
+            continue
+        start = item.get("pid_start", item.get("starttime"))
+        if start is None:
+            continue
+        try:
+            approved.add((int(item["pid"]), int(start)))
+        except (TypeError, ValueError):
+            continue
+    verified_owner = None
+    if isinstance(owner, dict) and owner:
+        verification = _ownership_verification(owner)
+        if verification.get("verified") and verification.get("owner_stat"):
+            verified_owner = verification["owner_stat"]
+    descendants = set()
+    owner_leader = False
+    if verified_owner:
+        descendants = _descendant_pids(verified_owner["pid"])
+        owner_leader = ((verified_owner["pgrp"] == verified_owner["pid"])
+                        or (verified_owner["session"] == verified_owner["pid"]))
+    corroborated, uncorroborated = [], []
+    for stat in stats or []:
+        if not isinstance(stat, dict) or not stat.get("pid"):
+            continue
+        pid = stat.get("pid")
+        start = stat.get("starttime", stat.get("pid_start"))
+        matched = False
+        if start is not None:
+            try:
+                matched = (int(pid), int(start)) in approved
+            except (TypeError, ValueError):
+                matched = False
+        if not matched and verified_owner:
+            matched = (pid in descendants
+                       or (owner_leader
+                           and (stat.get("pgrp") == verified_owner["pgrp"]
+                                or stat.get("session") == verified_owner["session"])))
+        (corroborated if matched else uncorroborated).append(stat)
+    return corroborated, uncorroborated
+
+
+def _identity_evidence(*records):
+    """Exact recorded identities usable to corroborate a candidate process."""
+    evidence = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if (record.get("pid")
+                and (record.get("pid_start") is not None
+                     or record.get("starttime") is not None)):
+            evidence.append(record)
+        for item in record.get("escaped_processes") or []:
+            if (isinstance(item, dict) and item.get("pid")
+                    and (item.get("pid_start") is not None
+                         or item.get("starttime") is not None)):
+                evidence.append(item)
+    return evidence
+
+
+def _contain_processes(stats, *, owner=None, evidence=None, grace=2):
+    """Contain only corroborated processes; report the rest as uncertain."""
+    corroborated, uncorroborated = _corroborated_processes(
+        stats, owner=owner, evidence=evidence)
+    if corroborated:
+        result = _terminate_pids(corroborated, grace)
+    else:
+        result = {"tracked": [], "remaining": [], "clean": True,
+                  "scope": "no corroborated process"}
+    result = dict(result)
+    result["uncorroborated"] = [item.get("pid") for item in uncorroborated]
+    result["method"] = "identity_corroborated"
+    if uncorroborated:
+        result["clean"] = False
+        result["reason"] = (
+            "containment_uncertain: marker-only or unproven process(es) were "
+            "left untouched: " + ", ".join(str(item.get("pid"))
+                                           for item in uncorroborated))
+    return result
 
 
 def _escaped_live(stats):
@@ -12513,6 +13332,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                 state["active_check"].update({
                     "pid": proc.pid, "pid_start": identity.get("pid_start"),
                     "pgid": identity.get("pgid"), "sid": identity.get("sid"),
+                    "boot_id": identity.get("boot_id"),
                     "process": identity, "launch": launch})
                 save(run_dir, state)
                 while proc.poll() is None:
@@ -12529,7 +13349,9 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                         escaped = _check_token_processes(token)
                         if escaped:
                             state["active_check"]["escaped_processes"] = escaped
-                            state["active_check"]["containment"] = _terminate_pids(escaped)
+                            state["active_check"]["containment"] = _contain_processes(
+                                escaped, owner=state["active_check"],
+                                evidence=_identity_evidence(state["active_check"]))
                         state["active_check"]["termination"] = termination
                         save(run_dir, state)
                         raise InterruptedError(f"Run {action} requested during verification")
@@ -12545,7 +13367,9 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                         escaped = _check_token_processes(token)
                         if escaped:
                             state["active_check"]["escaped_processes"] = escaped
-                            state["active_check"]["containment"] = _terminate_pids(escaped)
+                            state["active_check"]["containment"] = _contain_processes(
+                                escaped, owner=state["active_check"],
+                                evidence=_identity_evidence(state["active_check"]))
                         state["active_check"]["termination"] = termination
                         save(run_dir, state)
                         raise TimeoutError(f"Verification timed out; reconcile {logpath}")
@@ -12566,15 +13390,19 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                             escaped = _check_token_processes(token)
                             if escaped:
                                 state["active_check"]["escaped_processes"] = escaped
-                                state["active_check"]["containment"] = _terminate_pids(escaped)
+                                state["active_check"]["containment"] = _contain_processes(
+                                    escaped, owner=state["active_check"],
+                                    evidence=_identity_evidence(state["active_check"]))
                             state["active_check"]["termination"] = termination
                             save(run_dir, state)
                             inspection = inspect_execution(
                                 state["active_check"], run_id=state.get("id"),
                                 include_run=True)
                             if inspection["survivors"]:
-                                state["active_check"]["containment"] = _terminate_pids(
-                                    inspection["survivors"])
+                                state["active_check"]["containment"] = _contain_processes(
+                                    inspection["survivors"],
+                                    owner=state["active_check"],
+                                    evidence=_identity_evidence(state["active_check"]))
                                 inspection = inspect_execution(
                                     state["active_check"], run_id=state.get("id"),
                                     include_run=True)
@@ -12624,7 +13452,10 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
         inspection = inspect_execution(state["active_check"], run_id=state.get("id"),
                                         include_run=True)
         detected = inspection["survivors"]
-        containment_result = _terminate_pids(detected) if detected else None
+        containment_result = (_contain_processes(
+            detected, owner=state["active_check"],
+            evidence=_identity_evidence(state["active_check"]))
+            if detected else None)
         if detected:
             inspection = inspect_execution(state["active_check"], run_id=state.get("id"),
                                            include_run=True)
@@ -16152,19 +16983,24 @@ JOURNAL_FILE = "journal.jsonl"
 
 
 def journal_event(run_dir, state, event, **fields):
-    """Append one compact engineering event and fsync it before returning."""
+    """Append one compact engineering event and fsync it before returning.
+
+    Writers are serialized by a bounded cross-process flock and each record is
+    a single ``write`` so concurrent supervisors cannot interleave or split
+    journal lines.  Filesystems without advisory-lock semantics are refused
+    before a partial record can be written.
+    """
     record = {"at": now(), "event": event,
               "run_id": state.get("id") if isinstance(state, dict) else None,
               "phase": state.get("phase") if isinstance(state, dict) else None,
               "status": state.get("status") if isinstance(state, dict) else None,
               "batch_index": state.get("batch_index") if isinstance(state, dict) else None}
     record.update(fields)
-    path = Path(run_dir) / JOURNAL_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    run_dir = Path(run_dir)
+    path = run_dir / JOURNAL_FILE
+    _secure_dir(run_dir)
+    _append_jsonl(path, record, lock_path=run_dir / "journal.lock",
+                  kind="journal", key=str(run_dir.absolute()))
     return record
 
 
@@ -17859,23 +18695,72 @@ def _checkout_content_sha(project):
     return content_hash(_checkout_content_digest(project))
 
 
-def _git_worktree_prune(project):
+def _git_worktree_registrations(project):
+    """Paths currently registered as worktrees for ``project`` (read-only)."""
     try:
-        git(project, ["worktree", "prune"])
-    except (OSError, subprocess.SubprocessError):
-        pass
+        raw = git(project, ["worktree", "list", "--porcelain"])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    paths = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("worktree "):
+            paths.append(Path(line[len("worktree "):]).expanduser())
+    return paths
+
+
+def _drop_worktree_registration(project, path):
+    """Remove only this path's registration, never unrelated registrations.
+
+    ``git worktree prune`` is intentionally never used: it can drop unrelated
+    registrations for temporarily missing checkouts.  Git's admin directory for
+    a linked worktree contains a ``gitdir`` file pointing at the worktree's own
+    ``.git``; deleting exactly the matching admin directory scopes cleanup to
+    the owned path.
+    """
+    path = Path(path)
+    try:
+        common = git(project, ["rev-parse", "--git-common-dir"]).decode().strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    base = Path(common)
+    if not base.is_absolute():
+        base = Path(project) / base
+    admin_root = base / "worktrees"
+    if not admin_root.is_dir():
+        return False
+    removed = False
+    for child in admin_root.iterdir():
+        gitdir = child / "gitdir"
+        if not gitdir.is_file():
+            continue
+        try:
+            recorded = gitdir.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if not recorded:
+            continue
+        recorded_path = Path(recorded)
+        if not recorded_path.is_absolute():
+            recorded_path = (child / recorded_path)
+        # A linked worktree's .git file points at <path>/.git.
+        if recorded_path.parent == path or recorded_path.parent.resolve() == path.resolve():
+            shutil.rmtree(child, ignore_errors=True)
+            removed = True
+    return removed
 
 
 def _git_worktree_remove(project, path):
+    """Remove one run-owned worktree without touching unrelated registrations."""
     path = Path(path)
     if not path.exists():
-        _git_worktree_prune(project)
+        # Removing a missing path must be scoped to this path's own registration.
+        _drop_worktree_registration(project, path)
         return
     try:
         git(project, ["worktree", "remove", "--force", str(path)])
     except (OSError, subprocess.SubprocessError):
         shutil.rmtree(path, ignore_errors=True)
-        _git_worktree_prune(project)
+        _drop_worktree_registration(project, path)
 
 
 def create_writer_worktree(project, path, base_head):
@@ -19252,6 +20137,37 @@ def _validate_lane_outcome(run_dir, state, records, lanes, writer_id, outcome,
                  "error": f"writer returned unusable report status {status!r}"})
 
 
+def _lane_worktree_blocker(lane, worktree, run_dir):
+    """Why one lane worktree must be preserved instead of force-removed.
+
+    Only a stopped, run-owned, accounted-for lane whose bytes still match its
+    validated ``final_sha`` is disposable.  Dirty, uncertain or unaccounted
+    worktrees are preserved with a recorded blocker.
+    """
+    if not isinstance(lane, dict) or not worktree:
+        return "lane has no recorded worktree"
+    if lane.get("status") != "complete":
+        return f"lane status {lane.get('status')!r} is not accounted for"
+    if lane.get("active_job"):
+        return "lane still records active work"
+    try:
+        lane_root = Path(str(run_dir)).resolve()
+        target = Path(worktree).resolve()
+        target.relative_to(lane_root)
+    except (OSError, ValueError):
+        return "worktree is outside this run's owned directories"
+    recorded = lane.get("final_sha")
+    if not isinstance(recorded, str) or not recorded:
+        return "no validated final worktree identity is recorded"
+    try:
+        current = _checkout_content_sha(Path(worktree))
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+        return f"worktree content cannot be verified: {exc}"
+    if current != recorded:
+        return "worktree content changed after validation"
+    return None
+
+
 def _finalize_parallel_integration(run_dir, state, cfg, project, batch_index,
                                    resolved, lanes, integration, base_head,
                                    started_at, integration_started,
@@ -19292,11 +20208,20 @@ def _finalize_parallel_integration(run_dir, state, cfg, project, batch_index,
                   writers_elapsed=parallel["timing"]["writers_wall_seconds"],
                   after_sha=integration.get("after_sha"))
     state["parallel_active"] = None
-    for lane in lanes.values():
-        worktree = lane.get("worktree")
-        if worktree:
-            _git_worktree_remove(project, worktree)
-            lane["worktree_removed"] = True
+    for writer_id, lane in sorted(lanes.items()):
+        worktree = lane.get("worktree") if isinstance(lane, dict) else None
+        if not worktree:
+            continue
+        blocker = _lane_worktree_blocker(lane, worktree, run_dir)
+        if blocker:
+            lane["worktree_preserved"] = True
+            lane["worktree_blocker"] = blocker
+            journal_event(run_dir, state, "worktree_preserved",
+                          batch_index=batch_index, writer=writer_id,
+                          worktree=str(worktree), reason=blocker)
+            continue
+        _git_worktree_remove(project, worktree)
+        lane["worktree_removed"] = True
     save(run_dir, state)
     return _parallel_combined_report(state, resolved, lanes, integration)
 
@@ -21038,6 +21963,16 @@ def _record_permission_blocked(run_dir, state, *, role, assignment, action,
 
 def advance(run_dir, state, cfg, deadline=None):
     """One durable transition. Persist after each completed transition."""
+    recovery = state.get("generation_recovery")
+    if state.get("recovery_required") or (
+            isinstance(recovery, dict) and not recovery.get("ownership_reestablished_at")):
+        # Recovered state cannot prove current custody.  Dispatch stays blocked
+        # until an explicit operator adoption re-establishes ownership.
+        raise RuntimeError(
+            "Run state was recovered from the previous validated generation "
+            f"({(recovery or {}).get('generation')}); current ownership and "
+            "custody are unproven. Inspect the preserved corrupt state, then run "
+            f"`orchestrator.py adopt {state.get('id')}` before dispatching again.")
     # Defense in depth: every production entry point already verifies this, but
     # an internal caller must not execute a stage against an unowned checkout.
     ensure_checkout_lease(state, adopt_legacy=True)
@@ -23594,7 +24529,8 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
     folder = run_path(identifier)
     lease = acquire_checkout_lease(project, identifier)
     try:
-        folder.mkdir(parents=True, exist_ok=False)
+        folder.mkdir(parents=True, exist_ok=False, mode=STATE_DIR_MODE)
+        _restrict_mode(folder, STATE_DIR_MODE)
         stored_skills = _store_skill_artifacts(folder, skill_assignments)
         state = {"id": identifier, "created_at": now(), "project": str(project),
                  "host": host, "goal": goal, "baseline": baseline,
@@ -23813,8 +24749,10 @@ def adopt_config_policy_run(run_id, old_config, acknowledge=None, backup_dir=Non
                 "Reconcile active work before adopting configuration metadata")
         backup = Path(backup_dir).expanduser() if backup_dir else (
             folder / "backups" / f"{stamp}-config-policy-{uuid.uuid4().hex[:6]}")
-        backup.mkdir(parents=True, exist_ok=False)
+        backup.mkdir(parents=True, exist_ok=False, mode=STATE_DIR_MODE)
+        _restrict_mode(backup, STATE_DIR_MODE)
         (backup / "state.json").write_bytes((folder / "state.json").read_bytes())
+        _secure_file(backup / "state.json")
         state["config_policy"] = {
             **policy, "source": "operator_old_config",
             "old_config_path": str(path.resolve()),
@@ -23989,9 +24927,11 @@ def migrate_run(run_id, backup_dir=None, route_map=None):
                     "current": fallback["routing_fingerprint"]}
         root = (Path(backup_dir).expanduser() if backup_dir
                 else DEFAULT_STATE.parent / "backups" / "migrations")
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(parents=True, exist_ok=True, mode=STATE_DIR_MODE)
+        _restrict_mode(root, STATE_DIR_MODE)
         backup = root / f"{run_id}-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S')}.json"
         shutil.copy2(folder / "state.json", backup)
+        _secure_file(backup)
         invalidated = []
         preserved = list(state.get("completed_jobs", []))
         remaining = []
@@ -29189,14 +30129,23 @@ def interrupt_run(run_id, reason="User requested interruption"):
         check_inspection = inspect_execution(check, run_id=run_id, include_run=True) if check else None
         combined = _merge_process_stats((job_inspection or {}).get("survivors"),
                                         (check_inspection or {}).get("survivors"))
-        containment = None
+        job_containment = check_containment = None
         if combined:
             # A process outside the recorded session carried a run/job/check
-            # marker.  Try to contain it, then inspect again; do not clear any
-            # identity while it survives.
-            containment = _terminate_pids(combined)
+            # marker.  It is contained only with corroboration from the recorded
+            # owner or an exact recorded child identity; a marker alone is
+            # reported as containment-uncertain and left untouched.
+            if job_inspection and job_inspection.get("survivors"):
+                job_containment = _contain_processes(
+                    job_inspection["survivors"], owner=job,
+                    evidence=_identity_evidence(job))
+            if check_inspection and check_inspection.get("survivors"):
+                check_containment = _contain_processes(
+                    check_inspection["survivors"], owner=check,
+                    evidence=_identity_evidence(check))
             job_inspection = inspect_execution(job, run_id=run_id, include_run=True) if job else None
             check_inspection = inspect_execution(check, run_id=run_id, include_run=True) if check else None
+        containment = job_containment or check_containment
         job_stopped = job_inspection["stopped"] if job else True
         check_stopped = check_inspection["stopped"] if check else True
         if combined:
@@ -29913,9 +30862,11 @@ def switch_role_run(run_id, role, spec, confirmation=None, *,
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S")
         backup = Path(backup_dir).expanduser() if backup_dir else (
             folder / "backups" / f"{stamp}-switch-{role}-{uuid.uuid4().hex[:6]}")
-        backup.mkdir(parents=True, exist_ok=False)
+        backup.mkdir(parents=True, exist_ok=False, mode=STATE_DIR_MODE)
+        _restrict_mode(backup, STATE_DIR_MODE)
         (backup / "state.json").write_bytes(
             (folder / "state.json").read_bytes())
+        _secure_file(backup / "state.json")
         (backup / "switch.json").write_text(
             json.dumps({k: v for k, v in fresh.items()
                         if k not in {"_route", "_trial_effect"}},
@@ -30122,8 +31073,26 @@ def list_runs(limit=20):
         for child in root.iterdir():
             if not child.is_dir():
                 continue
-            state = _safe_read(child / "state.json")
+            state_path = child / "state.json"
+            state = _safe_read(state_path)
             if not isinstance(state, dict):
+                # Never silently drop a run: an unreadable or non-object state
+                # is an ownership-relevant condition the operator must see.
+                if not state_path.exists():
+                    error = "state.json is missing"
+                else:
+                    try:
+                        state_path.read_text(encoding="utf-8")
+                        error = "state.json is not a JSON object"
+                    except OSError as exc:
+                        error = f"state.json is unreadable: {exc.__class__.__name__}: {exc}"
+                    except (ValueError, UnicodeDecodeError) as exc:
+                        error = f"state.json is corrupt: {exc.__class__.__name__}: {exc}"
+                items.append({"run_id": child.name, "corrupt": True,
+                              "status": "corrupt", "error": error,
+                              "active_job": False, "project": None,
+                              "phase": None, "goal": "", "created_at": None,
+                              "updated_at": None, "pause_reason": None})
                 continue
             items.append({"run_id": state.get("id") or child.name,
                           "status": state.get("status"), "phase": state.get("phase"),
@@ -31952,6 +32921,9 @@ def main(argv=None):
             modify(opts.run or opts.run_id, opts.command, getattr(opts, "role", None),
                    confirmation=getattr(opts, "confirm", None))
         return 0
+    except RunLockContended as exc:
+        print(json.dumps(exc.as_dict(), ensure_ascii=False, indent=2))
+        return 2
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"Abdullah Orchestrator: {exc}", file=sys.stderr)
         return 2
