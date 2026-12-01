@@ -14,6 +14,37 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+SECRET_QUERY_FIELDS = frozenset({
+    "token", "sig", "signature", "key", "api_key", "apikey", "access_token",
+    "refresh_token", "id_token", "password", "passwd", "secret",
+    "client_secret", "auth", "authorization", "credential", "credentials"})
+
+
+def redact_diagnostic(value):
+    """Redact URL userinfo and credential query fields in installer output."""
+    if isinstance(value, dict):
+        return {str(key): redact_diagnostic(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_diagnostic(item) for item in value]
+    if not isinstance(value, str) or not value:
+        return value
+    try:
+        parts = urlsplit(value)
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        return value
+    filtered = [(name, item) for name, item in pairs
+                if name.casefold().replace("-", "_") not in SECRET_QUERY_FIELDS]
+    query = urlencode(filtered, doseq=True) if pairs else parts.query
+    host = parts.hostname or ""
+    if parts.port:
+        host += f":{parts.port}"
+    netloc = host if (parts.username or parts.password) else parts.netloc
+    if netloc == parts.netloc and query == parts.query:
+        return value
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 
 SKILL = Path(__file__).resolve().parent.parent
 MCP_SERVER_NAME = "abdullah-orchestrator"
@@ -229,7 +260,8 @@ def register_claude(cli=None, python=None, skill=None, env=None):
     if added.returncode != 0:
         raise RuntimeError(
             "Claude MCP registration failed: "
-            + ((added.stderr or added.stdout or "").strip()[:600] or "no output")
+            + (redact_diagnostic(
+                (added.stderr or added.stdout or "").strip()[:600]) or "no output")
             + ". Manual command: " + " ".join(shlex.quote(item) for item in manual))
     after = inspect_claude_registration(cli, env=env)
     if after["state"] != "present" or not _registration_matches(after["record"], python, skill):
@@ -597,7 +629,8 @@ def install(argv=None):
         os.chmod(cfg, 0o600)
         print("Created editable model config:", cfg)
     else:
-        print("Preserved existing model config:", cfg)
+        print("Preserved existing model config:",
+              redact_diagnostic(cfg))
     if opts.register_codex:
         codex = shutil.which("codex")
         if not codex:
@@ -614,7 +647,8 @@ def install(argv=None):
                     capture_output=True, text=True, check=False)
                 if added.returncode != 0:
                     raise RuntimeError("Codex MCP registration failed: " +
-                                       (added.stderr or added.stdout).strip())
+                                       redact_diagnostic(
+                                           (added.stderr or added.stdout).strip()))
                 print("Registered Codex MCP server:", MCP_SERVER_NAME)
     if opts.register_claude:
         result = register_claude()

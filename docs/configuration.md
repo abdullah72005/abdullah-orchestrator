@@ -751,9 +751,15 @@ Unknown risk classes fail closed.
   hash are recorded (never raw values).
 - `verification.runtime_inputs` controls the bounded manifest: `patterns`,
   `declared`, `required`, `exclude`, `max_files`, `max_total_bytes`.
-- `verification.command_policy` rejects shell wrappers, interpreter strings,
-  indirect Docker, and arbitrary scripts by default. Add a scoped exception only
-  when necessary; see [`security-model.md`](security-model.md).
+  `disposable` is a narrow list of exact relative files or directory globs
+  (for example `build/` or `coverage.xml`) whose untracked outputs are excluded
+  from source identity; tracked files are never exempted, and broad patterns
+  such as `*` or `**` are rejected. `heuristic: false` reports declared-only
+  coverage and an incomplete provenance proof.
+- `verification.command_policy` uses positive local-development recipes and
+  hard-denies push/deploy/publish/install/network/destructive/production argv
+  independent of acknowledgement. Add a scoped exception only for other
+  unusual local checks; see [`security-model.md`](security-model.md).
 
 ## Runtime and OpenCode versions
 

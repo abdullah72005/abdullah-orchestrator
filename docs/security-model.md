@@ -134,9 +134,12 @@ Generated profiles are role-specific.
   permission set. Any later `allow`/`ask` that reopens a mandatory deny —
   including through glob overlap — makes `doctor` fail.
 
-V1 cannot express every pattern-level denial. V1 relies on the documented tool
-restrictions plus OS isolation for credential files. The supervisor refuses to
-generate a profile for an unrecognized version rather than guessing.
+Both dialects generate explicit wildcard denies for `read`, `glob` and `grep`
+on `*.env`/`*.env.*`, with `*.env.example` kept readable. V1 uses the same
+pattern-map permission contract; the supervisor validates the generated
+contract and refuses to dispatch a role whose dialect cannot enforce the
+read/search boundary. It refuses to generate a profile for an unrecognized
+version rather than guessing.
 
 **Claude host.** Architect and Implementer runs use
 `--permission-mode bypassPermissions`; read-only roles use `plan`. This is a
@@ -150,7 +153,12 @@ Worker and verification environments remove variables whose names end in
 `CLIENT_SECRET`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`, `_ACCESS_KEY_ID`,
 `_DATABASE_URL`, or `_REDIS_URL`, plus known exact names (`DATABASE_URL`,
 `REDIS_URL`, `MONGO_URL`, `MONGODB_URI`, `DOCKER_AUTH_CONFIG`, `SSH_AUTH_SOCK`,
-`PYPI_TOKEN`). Credential-bearing URL variables are removed too.
+`PYPI_TOKEN`). Credential-bearing URL components are removed from diagnostic,
+audit, routing and context projections: URL userinfo and query fields such as
+`token`, `sig`, `signature`, `key`, `api_key`, `access_token`, `password` and
+`secret` are stripped. Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NO_PROXY` and lowercase variants) are scrubbed the same way while
+their non-secret route identity is preserved.
 
 If `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is set while subscription billing is
 configured, the supervisor fails closed rather than risk silent API billing.
@@ -158,20 +166,34 @@ configured, the supervisor fails closed rather than risk silent API billing.
 
 ## Command policy
 
-Verification runs argv arrays with no shell. The shipped policy rejects:
+Verification runs argv arrays with no shell. The default is a **positive,
+argument-aware recipe list** for a trusted checkout:
 
-- shell wrappers and wrapper binaries (`bash -lc`, `sh -c`, `env`, `timeout`,
-  `sudo`);
-- interpreter string evaluation (`python3 -c`, `node -e`);
-- indirect Docker execution and arbitrary script files;
-- malformed argv.
+- Python `-m unittest`, `-m pytest` and `-m compileall`;
+- documented local Compose `run`/`exec` of a safe inner argv, with no
+  entrypoint, volume, user, name, env-file, network or environment overrides;
+- `npm test`, `npm run test:*`, `node --test` and `npx --no-install`;
+- `make` with `test`/`check`/`lint`/`build`-style targets;
+- read-only `git status`/`diff`/`log`/`show`/`rev-parse`/`ls-files`/...;
+- common local checkers and explicitly supplied absolute trusted executables.
 
-Unusual checks require an explicit, scoped exception with a non-model
-`authorized_by`. Exceptions are recorded in evidence with the exact command.
-Disabling a rejection requires the documented `unsafe_acknowledged` string.
+An argv outside the recipe list is unclassified and refused. The following
+hard-denied categories have **no** acknowledgement or exception override:
+supervisor push, deployment, publication/release, package installation,
+network/external writes, broad destructive filesystem/device actions and
+production/operations tools. Exceptions remain only for other unusual local
+checks and stay scoped to the exact argv, project/run, plan authority and
+recorded executable identity.
 
-**This filters known-obfuscated invocation forms only.** It does not prevent an
-allowed command from touching files, the network, or credentials.
+Admission and spawn both resolve the executable through the scrubbed check
+`PATH` and verify its SHA-256 identity; a replacement between preflight and
+execution fails closed. Preflight, evidence and reuse all call the same policy.
+Arbitrary code inside an allowed test runner is outside the isolation boundary:
+the recipe prevents accidental supervisor deployment/installation commands, not
+malicious test code.
+
+**This is not filesystem, network or credential isolation.** It does not prevent
+an allowed command from touching files, the network, or credentials.
 
 ## Secret handling in the repository
 

@@ -34,7 +34,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -83,7 +83,7 @@ STAGES = {
 ROLE_POLICIES = {"plan": "architect", "decision": "architect", "diagnose": "architect",
                  "integration": "architect", "architect": "architect", "explorer": "explorer",
                  "implementer": "implementer", "reviewer": "independent reviewer"}
-SOURCE_PROVENANCE_VERSION = 3
+SOURCE_PROVENANCE_VERSION = 4
 # Controlling hosts.  Antigravity is opt-in: an existing Codex/Claude
 # configuration stays usable without an architect.antigravity entry, while a
 # new run must still name its host explicitly.
@@ -188,6 +188,98 @@ COMMAND_POLICY_DEFAULTS = {
     "reject_arbitrary_scripts": True,
 }
 TRIVIAL_CHECK_EXECUTABLES = {"true", "false", ":", "echo", "printf", "cat"}
+# Positive local-development recipes.  A command that is not one of these (and
+# is not an explicitly operator-attested absolute executable) is unclassified
+# and refused by default; the old allow-on-unclassified behavior is gone.
+SAFE_GIT_SUBCOMMANDS = frozenset({
+    "status", "diff", "log", "show", "rev-parse", "ls-files", "check-ignore",
+    "describe", "grep", "ls-tree", "cat-file", "diff-tree", "merge-base",
+    "name-rev", "for-each-ref", "rev-list", "shortlog", "blame", "worktree",
+})
+SAFE_MAKE_TARGETS = frozenset({
+    "test", "tests", "check", "checks", "lint", "build", "unit",
+    "unit-test", "unit-tests", "test-unit", "test-units", "test-all",
+})
+SAFE_LOCAL_CHECKERS = frozenset({
+    "ruff", "mypy", "flake8", "pylint", "eslint", "tsc", "black", "isort",
+    "bandit", "shellcheck", "stylelint",
+})
+PACKAGE_INSTALLERS = frozenset({
+    "pip", "pip3", "pipx", "npm", "pnpm", "yarn", "bun", "apt", "apt-get",
+    "aptitude", "brew", "dnf", "yum", "zypper", "apk", "pacman", "port",
+    "gem", "cargo", "go", "composer", "poetry", "uv", "conda", "mamba",
+    "pipenv", "winget", "choco", "scoop", "nix-env",
+})
+PRODUCTION_CLIS = frozenset({
+    "kubectl", "helm", "terraform", "pulumi", "ansible", "ansible-playbook",
+    "aws", "gcloud", "az", "oci", "ibmcloud", "doctl", "fly", "flyctl",
+    "vercel", "netlify", "heroku", "serverless", "firebase", "sam", "cdk",
+    "docker-compose", "podman", "systemctl", "service", "launchctl",
+    "shutdown", "reboot", "poweroff", "halt", "telinit",
+})
+NETWORK_CLIS = frozenset({
+    "curl", "wget", "http", "https", "httpie", "aria2c", "nc", "ncat",
+    "netcat", "telnet", "ftp", "lftp", "sftp", "scp", "ssh", "rsync",
+    "socat", "ssh-keygen", "gh", "hub",
+})
+DESTRUCTIVE_CLIS = frozenset({
+    "dd", "mkfs", "mkfs.ext4", "mkfs.xfs", "wipefs", "fdisk", "parted",
+    "shred", "truncate", "mount", "umount", "swapoff",
+})
+COMPOSE_GLOBAL_VALUE_OPTIONS = frozenset({
+    "-f", "--file", "-p", "--project-name", "--profile", "--ansi",
+    "--progress", "--parallel",
+})
+COMPOSE_ATTESTATION_BREAKING_OPTIONS = frozenset({
+    "--entrypoint", "-v", "--volume", "--user", "-u", "--name", "--env-file",
+    "--env-from", "-e", "--env", "--privileged", "--cap-add", "--cap-drop",
+    "--device", "--network", "--net", "--security-opt", "--pid", "--ipc",
+    "--userns", "--publish", "-p", "--add-host", "--mount", "--volumes-from",
+    "--runtime", "--gpus", "--ulimit", "--project-directory",
+})
+COMPOSE_SAFE_RUN_OPTIONS = frozenset({
+    "--rm", "-T", "--no-TTY", "--no-deps", "--service-ports", "--use-aliases",
+    "--quiet-pull", "--build", "-d", "--detach",
+})
+COMPOSE_SAFE_VALUE_OPTIONS = frozenset({"--workdir", "-w", "--index"})
+PACKAGE_INSTALL_SUBCOMMANDS = {
+    "npm": frozenset({"install", "i", "add", "update", "upgrade", "ci",
+                      "exec", "x"}),
+    "pnpm": frozenset({"install", "i", "add", "update", "upgrade"}),
+    "yarn": frozenset({"install", "add", "upgrade", "global"}),
+    "bun": frozenset({"install", "add", "update"}),
+    "pip": frozenset({"install", "download", "wheel"}),
+    "pip3": frozenset({"install", "download", "wheel"}),
+    "pipx": frozenset({"install", "inject", "upgrade"}),
+    "poetry": frozenset({"add", "install", "update", "remove"}),
+    "uv": frozenset({"add", "sync", "pip"}),
+    "conda": frozenset({"install", "create", "update"}),
+    "mamba": frozenset({"install", "create", "update"}),
+    "pipenv": frozenset({"install", "sync", "update"}),
+    "gem": frozenset({"install", "update"}),
+    "cargo": frozenset({"install", "add", "update"}),
+    "go": frozenset({"install", "get"}),
+    "composer": frozenset({"require", "install", "update"}),
+    "apt": frozenset({"install", "remove", "purge", "upgrade"}),
+    "apt-get": frozenset({"install", "remove", "purge", "upgrade"}),
+    "aptitude": frozenset({"install", "remove", "purge"}),
+    "brew": frozenset({"install", "upgrade", "reinstall"}),
+    "dnf": frozenset({"install", "upgrade", "remove"}),
+    "yum": frozenset({"install", "upgrade", "remove"}),
+    "zypper": frozenset({"install", "update", "remove"}),
+    "apk": frozenset({"add", "update", "upgrade"}),
+    "pacman": frozenset({"install", "upgrade", "remove"}),
+    "winget": frozenset({"install", "upgrade"}),
+    "choco": frozenset({"install", "upgrade"}),
+    "scoop": frozenset({"install", "update"}),
+}
+HARD_DENY_PUSH = "push"
+HARD_DENY_DEPLOY = "deploy"
+HARD_DENY_PUBLISH = "publish_or_release"
+HARD_DENY_INSTALL = "package_installation"
+HARD_DENY_NETWORK = "network_or_external_write"
+HARD_DENY_DESTRUCTIVE = "broad_destructive"
+HARD_DENY_PRODUCTION = "production_operation"
 # Supported OpenCode release lines. Bounds are half-open: [min, max).
 OPENCODE_VERSION_RANGES = (("1.18", "2.0"), ("2.2", "3.0"))
 ESSENTIAL_CONTEXT_KEYS = frozenset({
@@ -1188,19 +1280,60 @@ SECRET_ENV_EXACT = {"DATABASE_URL", "REDIS_URL", "MONGO_URL", "MONGODB_URI",
                     "TWINE_PASSWORD", "PGPASSWORD", "MYSQL_PWD", "PASSWORD",
                     "AWS_ACCESS_KEY_ID"}
 URL_CREDENTIAL_ENV = {"PIP_INDEX_URL", "UV_INDEX_URL", "npm_config_registry"}
+PROXY_ENV = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+             "http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+SECRET_QUERY_FIELDS = frozenset({
+    "token", "sig", "signature", "key", "api_key", "apikey", "access_token",
+    "refresh_token", "id_token", "password", "passwd", "secret",
+    "client_secret", "auth", "authorization", "credential", "credentials",
+    "awsaccesskeyid", "x-amz-signature", "x-amz-credential",
+    "x-amz-security-token", "code", "session", "session_token"})
+
+
+def _secret_query_field(name):
+    lowered = str(name).strip().casefold().replace("-", "_")
+    if lowered in SECRET_QUERY_FIELDS:
+        return True
+    return bool(re.search(r"(^|_)(token|secret|password|passwd|api_?key|"
+                          r"signature|credential|auth)(_|$)", lowered))
 
 
 def _without_url_credentials(value):
+    """Strip URL userinfo and credential-bearing query fields."""
+    if not isinstance(value, str) or not value:
+        return value
     try:
         parts = urlsplit(value)
     except ValueError:
         return value
-    if not parts.username and not parts.password:
-        return value
+    try:
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        pairs = []
+    filtered = [(name, item) for name, item in pairs
+                if not _secret_query_field(name)]
+    query = urlencode(filtered, doseq=True) if pairs else parts.query
     host = parts.hostname or ""
     if parts.port:
         host += f":{parts.port}"
-    return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+    if not parts.username and not parts.password and query == parts.query:
+        return value
+    if parts.username or parts.password:
+        netloc = host
+    else:
+        netloc = parts.netloc
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+
+
+def scrub_diagnostic(value):
+    """Recursively redact credential-bearing URLs in diagnostic structures."""
+    if isinstance(value, dict):
+        return {str(key): scrub_diagnostic(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_diagnostic(item) for item in value]
+    if isinstance(value, str):
+        return _without_url_credentials(value)
+    return value
 
 
 def scrubbed_env():
@@ -1209,7 +1342,8 @@ def scrubbed_env():
     for key, value in os.environ.items():
         if key in SECRET_ENV_EXACT or SECRET_ENV_SUFFIX.search(key):
             continue
-        if key in URL_CREDENTIAL_ENV or key.endswith("_URL") or key.endswith("_URI"):
+        if (key in URL_CREDENTIAL_ENV or key in PROXY_ENV
+                or key.endswith("_URL") or key.endswith("_URI")):
             value = _without_url_credentials(value)
         env[key] = value
     return env
@@ -5854,6 +5988,7 @@ def runtime_input_manifest(project: Path, cfg=None):
     patterns = list(dict.fromkeys(
         (configured or list(RUNTIME_INPUT_PATTERNS_CORE))
         + (list(RUNTIME_INPUT_PATTERNS_HEURISTIC) if heuristic else [])))
+    disposable = _disposable_patterns(cfg)
     declared = [str(item) for item in (settings.get("declared") or [])]
     required = [str(item) for item in (settings.get("required") or [])]
     operator_excludes = [str(item) for item in (settings.get("exclude") or [])]
@@ -5892,10 +6027,20 @@ def runtime_input_manifest(project: Path, cfg=None):
     symlinks = {}
     project_resolved = project.resolve()
     _scratch_root, owned_files = _projection_owned_paths(project)
+    try:
+        tracked = {os.fsdecode(raw) for raw in
+                   git(project, ["ls-files", "-z"]).split(b"\0") if raw}
+    except (subprocess.CalledProcessError, OSError):
+        tracked = set()
     for root, dirs, names in os.walk(project):
         root_path = Path(root)
         for name in list(dirs):
             candidate = root_path / name
+            relative_dir = str(candidate.relative_to(project))
+            if (relative_dir not in tracked and disposable
+                    and _disposable_match(relative_dir, disposable)):
+                dirs.remove(name)
+                continue
             if candidate.is_symlink():
                 # Directory links are identities too, but are never traversed:
                 # a cycle or outside target must not be certified silently.
@@ -5911,6 +6056,10 @@ def runtime_input_manifest(project: Path, cfg=None):
             if owned_files and relative.as_posix() in owned_files:
                 # Only verified supervisor-generated evidence is excluded; an
                 # unrelated file inside the same directory is still hashed.
+                continue
+            if (relative.as_posix() not in tracked and disposable
+                    and _disposable_match(relative.as_posix(), disposable)):
+                # Explicit disposable output: never poison a valid check.
                 continue
             if path.is_symlink():
                 # Every link (in or out of the discovered pattern set) is a
@@ -5929,6 +6078,9 @@ def runtime_input_manifest(project: Path, cfg=None):
     for relative, path in symlinks.items():
         text = relative
         if excludes and matches(Path(relative).name, text, excludes):
+            continue
+        if (relative not in tracked and disposable
+                and _disposable_match(relative, disposable)):
             continue
         paths.setdefault(relative, path)
     missing_required = [pattern for pattern in required
@@ -6009,7 +6161,16 @@ def runtime_input_manifest(project: Path, cfg=None):
             complete = False
     if declaration_error or missing_required or project_excludes:
         complete = False
+    if not heuristic:
+        # Declared-only coverage is truthful but incomplete: without the
+        # bounded discovery heuristic, ignored executable/config inputs can be
+        # missed even though every declared input was hashed.
+        complete = False
     return {"version": SOURCE_PROVENANCE_VERSION, "patterns": list(patterns),
+            "heuristic": bool(heuristic),
+            "coverage": ("bounded_heuristic_and_declared" if heuristic
+                         else "declared_and_configured_only"),
+            "disposable": disposable,
             "declared": declared, "required": required,
             "declaration": str(RUNTIME_DECLARATION),
             "declaration_error": declaration_error,
@@ -6287,14 +6448,480 @@ def _command_policy_settings(cfg):
     return settings, validated
 
 
-def verification_command_policy(cmd, cfg=None, project=None, state=None):
-    """Classify wrapper/interpreter/indirect execution as an explicit decision.
+def _hard_deny_decision(argv):
+    """Unconditional refusal categories; settings and exceptions cannot relax.
 
-    Filtering argv is NOT filesystem, network or credential isolation. It only
-    prevents the supervisor from executing known-obfuscated forms by default.
-    A run-scoped exception recorded for this exact run, plan authority, argv and
-    executable identity is the only relaxation; shared configuration is never
-    changed and another saved run can never match it.
+    The returned category is intentionally coarse and typed so preflight, the
+    runner, evidence and reuse can all report the same reason.  Argv is never
+    passed to a shell, so token matching here cannot expand metacharacters.
+    """
+    if not argv:
+        return None
+    names = [Path(str(item)).name.casefold() for item in argv]
+    root = names[0]
+    rest = [str(item) for item in argv[1:]]
+    lowered = [item.casefold() for item in rest]
+
+    def denial(category, reason):
+        return {"category": category, "reason": reason}
+
+    def first_word(values):
+        for value in values:
+            if value and not value.startswith("-"):
+                return value
+        return ""
+
+    if root in {"sudo", "su", "doas"}:
+        return denial("privilege_escalation",
+                      "privilege escalation is never a verification recipe")
+    if root in PRODUCTION_CLIS:
+        return denial(HARD_DENY_PRODUCTION,
+                      f"{root} is a production/operations tool, not a local check")
+    if root in NETWORK_CLIS:
+        return denial(HARD_DENY_NETWORK,
+                      f"{root} performs network or external writes")
+    if root in DESTRUCTIVE_CLIS:
+        return denial(HARD_DENY_DESTRUCTIVE,
+                      f"{root} is a broad destructive filesystem/device operation")
+    if root == "git":
+        if "push" in lowered:
+            return denial(HARD_DENY_PUSH, "Git push is a supervisor-only action")
+        word = first_word(rest)
+        if word in {"fetch", "pull", "clone", "submodule"}:
+            return denial(HARD_DENY_NETWORK,
+                          f"git {word} performs network access")
+        if word in {"remote", "credential", "credentials"}:
+            return denial(HARD_DENY_NETWORK,
+                          f"git {word} changes network remotes/credentials")
+        if word == "reset" and "--hard" in lowered:
+            return denial(HARD_DENY_DESTRUCTIVE, "git reset --hard discards work")
+        if word == "clean" and any(
+                flag.startswith("-") and "f" in flag[1:]
+                and ("d" in flag[1:] or "x" in flag[1:] or "X" in flag[1:])
+                for flag in rest):
+            return denial(HARD_DENY_DESTRUCTIVE,
+                          "git clean -fdx removes untracked/ignored work")
+        if word == "filter-branch":
+            return denial(HARD_DENY_DESTRUCTIVE,
+                          "git filter-branch rewrites repository history")
+        if word == "gc" and any(flag.startswith("--prune") for flag in lowered):
+            return denial(HARD_DENY_DESTRUCTIVE,
+                          "git gc --prune deletes unreachable objects")
+    if root == "docker":
+        if "push" in lowered:
+            return denial(HARD_DENY_PUSH, "Docker push publishes an image")
+        if "compose" in names[1:3]:
+            if "up" in lowered or "start" in lowered or "restart" in lowered:
+                return denial(HARD_DENY_PRODUCTION,
+                              "Starting Compose services is not a local test recipe")
+            if "down" in lowered:
+                return denial(HARD_DENY_DESTRUCTIVE,
+                              "docker compose down removes execution context")
+        if ("system" in lowered and "prune" in lowered) or (
+                any(word in lowered for word in ("volume", "image", "container"))
+                and "rm" in lowered) or (
+                "builder" in lowered and "prune" in lowered):
+            return denial(HARD_DENY_DESTRUCTIVE,
+                          "Docker prune/remove deletes local execution state")
+        # Inspect a nested Compose command exactly like a top-level one.
+        if len(names) > 1 and names[1] == "compose":
+            for marker in ("run", "exec"):
+                if marker in lowered:
+                    index = lowered.index(marker) + 2
+                    nested = [str(item) for item in argv[index:]
+                              if str(item) not in {"--", "-T", "--rm"}
+                              and not str(item).startswith("-")]
+                    nested_denial = _hard_deny_decision(nested)
+                    if nested_denial:
+                        return nested_denial
+                    break
+    if root in PACKAGE_INSTALLERS:
+        word = first_word(rest)
+        if word in {"publish", "release"}:
+            return denial(HARD_DENY_PUBLISH,
+                          f"{root} {word} publishes a package/release")
+        if word == "deploy":
+            return denial(HARD_DENY_DEPLOY, f"{root} deploy is a production action")
+        if word in PACKAGE_INSTALL_SUBCOMMANDS.get(root, frozenset()):
+            return denial(HARD_DENY_INSTALL,
+                          f"{root} {word} installs or changes dependencies")
+    if re.fullmatch(r"(python|pypy)\d*(\.\d+)*", root):
+        if "-m" in rest:
+            index = rest.index("-m")
+            module = rest[index + 1] if index + 1 < len(rest) else ""
+            tail = lowered[index + 2:]
+            if module in {"pip", "ensurepip"} or (
+                    module == "venv"):
+                return denial(HARD_DENY_INSTALL,
+                              f"python -m {module} installs dependencies")
+            if module == "pytest" and any(
+                    flag in {"install", "add", "update"} for flag in tail):
+                return denial(HARD_DENY_INSTALL,
+                              "python -m pytest was wrapped by an installer")
+        if any(flag in {"--user", "--target"} for flag in lowered) and any(
+                word in {"install"} for word in lowered):
+            return denial(HARD_DENY_INSTALL,
+                          "Python dependency installation is not a local check")
+    if root == "npx" and "--no-install" not in lowered:
+        return denial(HARD_DENY_INSTALL,
+                      "npx may download and execute a dynamic dependency")
+    if root in {"npm", "pnpm", "yarn", "bun"} and (
+            first_word(rest) in {"run", "run-script"}):
+        script_index = rest.index(first_word(rest)) + 1
+        script = lowered[script_index] if script_index < len(lowered) else ""
+        if re.match(r"^(deploy|publish|release|deployment)(\b|[:._-])", script):
+            return denial(HARD_DENY_DEPLOY,
+                          f"{root} script {script!r} deploys or publishes")
+        if re.match(r"^(install|preinstall|postinstall|prepare)(\b|[:._-])", script):
+            return denial(HARD_DENY_INSTALL,
+                          f"{root} script {script!r} installs dependencies")
+    if root in {"make", "gmake"}:
+        targets = [item for item in rest
+                   if not item.startswith("-") and "=" not in item]
+        for target in targets:
+            normalized = target.casefold().rsplit("/", 1)[-1]
+            if re.match(r"^(deploy|deployment|release|publish|push|install|"
+                        r"production|prod)(\b|[:._-])", normalized):
+                category = (HARD_DENY_PUSH if normalized.startswith("push")
+                            else HARD_DENY_PUBLISH
+                            if normalized.startswith(("publish", "release"))
+                            else HARD_DENY_DEPLOY)
+                return denial(category, f"make target {target!r} is not a check")
+    if root in {"mvn", "mvnw", "gradle", "gradlew"}:
+        word = first_word(rest)
+        if word in {"deploy", "publish", "release"}:
+            return denial(HARD_DENY_PUBLISH, f"{root} {word} publishes artifacts")
+    if root == "twine" and first_word(rest) == "upload":
+        return denial(HARD_DENY_PUBLISH, "twine upload publishes a package")
+    if root in {"gh", "hub"} and first_word(rest) == "release":
+        return denial(HARD_DENY_PUBLISH, "Release publication is not a local check")
+    if root in {"rm", "rmdir"}:
+        recursive = any(flag.startswith("-") and "r" in flag[1:].casefold()
+                        for flag in rest)
+        targets = [item for item in rest if not item.startswith("-")]
+        broad = {"/", "/*", "~", "$HOME", "..", ".", "/home", "/root", "/usr",
+                 "/etc", "/var", "/bin", "/sbin", "/lib", "/lib64", "/opt",
+                 "/boot", "/dev", "/proc", "/sys", "/tmp"}
+        for target in targets:
+            normalized = target.rstrip("/") or "/"
+            if normalized in broad:
+                return denial(HARD_DENY_DESTRUCTIVE,
+                              f"Removing {target!r} is a broad destructive action")
+            if recursive and target.startswith("/"):
+                parts = [part for part in Path(target).parts if part != "/"]
+                if len(parts) <= 1:
+                    return denial(HARD_DENY_DESTRUCTIVE,
+                                  f"Recursive removal of {target!r} is too broad")
+    if root in {"chmod", "chown", "chgrp"}:
+        recursive = any(flag.startswith("-") and "R" in flag[1:]
+                        for flag in rest)
+        if recursive:
+            broad = {"/", "~", "$HOME", "/home", "/root", "/usr", "/etc",
+                     "/var", "/opt", "/boot", "/dev", "/proc", "/sys"}
+            for target in rest:
+                if target in broad:
+                    return denial(HARD_DENY_DESTRUCTIVE,
+                                  f"Recursive {root} on {target!r} is too broad")
+    if root == "find" and "-delete" in lowered:
+        return denial(HARD_DENY_DESTRUCTIVE, "find -delete is a destructive action")
+    if root == "kill" and "-1" in rest:
+        return denial(HARD_DENY_DESTRUCTIVE, "kill -1 targets every user process")
+    if any(":(){" in str(item) for item in argv):
+        return denial(HARD_DENY_DESTRUCTIVE, "Fork-bomb pattern detected")
+    return None
+
+
+def _policy_environment_path():
+    return scrubbed_env().get("PATH")
+
+
+def _policy_executable_identity(name, path=None):
+    """Resolve one executable exactly as the check environment will."""
+    name = str(name)
+    try:
+        resolved = (shutil.which(name, path=path) if path is not None
+                    else shutil.which(name))
+    except (OSError, TypeError):
+        resolved = None
+    if not resolved:
+        return None
+    try:
+        stat = os.stat(resolved)
+        return {"path": os.path.realpath(resolved),
+                "sha256": _sha256_file(Path(resolved)),
+                "size": stat.st_size}
+    except (OSError, ValueError):
+        return None
+
+
+def _recipe_path_problem(args, project, value_options=()):
+    """Reject absolute/escaping path arguments outside the trusted checkout."""
+    if project is None:
+        return None
+    root = Path(project).resolve()
+    index = 0
+    while index < len(args):
+        token = str(args[index])
+        if token in value_options:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        if "://" in token:
+            return f"network URL {token!r} is not a local check path"
+        candidate = Path(token.split("::", 1)[0])
+        if not candidate.is_absolute() and "/" not in token and "\\" not in token:
+            index += 1
+            continue
+        try:
+            resolved = candidate.resolve() if candidate.is_absolute() else (
+                root / candidate).resolve()
+        except (OSError, ValueError):
+            return f"path {token!r} cannot be resolved"
+        if not resolved.is_relative_to(root):
+            return f"path {token!r} escapes the trusted checkout"
+        index += 1
+    return None
+
+
+def _local_recipe_decision(argv, project):
+    """Return ``(recipe, executable_indices, problems)`` for local recipes."""
+    if not argv:
+        return None, [], ["empty argv"]
+    root = Path(str(argv[0])).name.casefold()
+    args = [str(item) for item in argv[1:]]
+    lowered = [item.casefold() for item in args]
+    problems = []
+
+    def done(recipe, indices=None):
+        return recipe, indices or [0], problems
+
+    if root in {"true", "false", ":"}:
+        return done("trivial")
+    if root in {"echo", "printf"}:
+        return done("trivial-text")
+    if root == "cat":
+        problem = _recipe_path_problem(args, project)
+        return (done("read") if not problem else (None, [0], [problem]))
+    if re.fullmatch(r"(python|pypy)\d*(\.\d+)*", root):
+        if any(flag in {"-c", "-"} for flag in lowered):
+            return None, [0], ["interpreter string"]
+        if "-m" not in args:
+            return None, [0], ["Python checks must use -m unittest/pytest/compileall"]
+        index = args.index("-m")
+        module = lowered[index + 1] if index + 1 < len(args) else ""
+        tail = args[index + 2:]
+        value_options = {"-k", "-p", "-s", "-t", "--pattern", "--start-directory",
+                         "--top-level-directory", "-j", "-d", "--ignore",
+                         "--junitxml", "--rootdir", "-o", "--maxfail"}
+        if module in {"unittest", "pytest", "compileall"}:
+            problem = _recipe_path_problem(tail, project, value_options)
+            if problem:
+                problems.append(problem)
+            return (done(f"python-{module}") if not problem
+                    else (None, [0], problems))
+        return None, [0], [f"python -m {module or '<missing>'} is not a local check"]
+    if root in {"pytest", "py.test"}:
+        value_options = {"-k", "-m", "-p", "-o", "--rootdir", "--maxfail",
+                         "--junitxml", "--junit-xml", "--cov", "--cov-report",
+                         "--timeout", "--tb", "--log-file", "--ignore",
+                         "--ignore-glob", "--deselect", "--import-mode",
+                         "--html", "--basetemp"}
+        problem = _recipe_path_problem(args, project, value_options)
+        return (done("pytest") if not problem else (None, [0], [problem]))
+    if root == "npm":
+        word = lowered[0] if lowered else ""
+        if word in {"test", "t"}:
+            problem = _recipe_path_problem(args[1:], project)
+            return (done("npm-test") if not problem else (None, [0], [problem]))
+        if word in {"run", "run-script"} and len(args) >= 2:
+            script = lowered[1]
+            if re.match(r"^test($|[:._-])", script):
+                problem = _recipe_path_problem(args[2:], project)
+                return (done("npm-test") if not problem
+                        else (None, [0], [problem]))
+        return None, [0], ["Only npm test / npm run test:* are local recipes"]
+    if root == "npx":
+        if "--no-install" not in lowered or len(args) < 2:
+            return None, [0], ["npx must use --no-install and a local binary"]
+        inner = args[1:]
+        if any(item.startswith("-") for item in inner[:1]):
+            return None, [0], ["npx local binary is missing"]
+        problem = _recipe_path_problem(inner[1:], project)
+        return (done("npx-local") if not problem else (None, [0], [problem]))
+    if root == "node":
+        if "--test" in lowered:
+            problem = _recipe_path_problem(
+                [item for item in args if item != "--test"], project)
+            return (done("node-test") if not problem else (None, [0], [problem]))
+        return None, [0], ["Only node --test is a local Node recipe"]
+    if root in {"make", "gmake"}:
+        targets = []
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token in {"-C", "--directory"}:
+                return None, [0], ["make -C escapes the trusted checkout"]
+            if token in {"-f", "--file", "-j", "--jobs"}:
+                index += 2
+                continue
+            if token.startswith("-"):
+                index += 1
+                continue
+            if "=" in token:
+                return None, [0], ["make variable overrides are not a local recipe"]
+            targets.append(token)
+            index += 1
+        if not targets:
+            return None, [0], ["make requires an explicit safe target"]
+        unsafe = [target for target in targets
+                  if target.casefold() not in SAFE_MAKE_TARGETS]
+        if unsafe:
+            return None, [0], [f"make target {unsafe[0]!r} is not a local check"]
+        return done("make")
+    if root == "docker":
+        if len(argv) < 3 or Path(str(argv[1])).name.casefold() != "compose":
+            return None, [0], ["Only docker compose run/exec is a local recipe"]
+        args = [str(item) for item in argv[2:]]
+        index = 0
+        service_index = None
+        op = None
+        while index < len(args):
+            token = args[index]
+            if (token in COMPOSE_ATTESTATION_BREAKING_OPTIONS and token != "-p") \
+                    or any(token.startswith(option + "=")
+                           for option in COMPOSE_ATTESTATION_BREAKING_OPTIONS
+                           if option != "-p"):
+                return None, [0], [
+                    f"Compose option {token!r} breaks attestation"]
+            if token in {"run", "exec"}:
+                op = token
+                index += 1
+                break
+            if token in COMPOSE_GLOBAL_VALUE_OPTIONS:
+                value = args[index + 1] if index + 1 < len(args) else ""
+                if token in {"-f", "--file"} and value:
+                    problem = _recipe_path_problem([value], project)
+                    if problem:
+                        problems.append(problem)
+                        return None, [0], problems
+                index += 2
+                continue
+            if token.startswith("-"):
+                return None, [0], [f"Unsupported Compose global option {token!r}"]
+            return None, [0], ["Compose command must be run or exec"]
+        if op is None:
+            return None, [0], ["Only docker compose run/exec is a local recipe"]
+        while index < len(args):
+            token = args[index]
+            if token in COMPOSE_ATTESTATION_BREAKING_OPTIONS or any(
+                    token.startswith(option + "=")
+                    for option in COMPOSE_ATTESTATION_BREAKING_OPTIONS):
+                return None, [0], [
+                    f"Compose option {token!r} breaks attestation"]
+            if token in COMPOSE_SAFE_VALUE_OPTIONS:
+                index += 2
+                continue
+            if token in COMPOSE_SAFE_RUN_OPTIONS:
+                index += 1
+                continue
+            if token == "--":
+                index += 1
+                service_index = index
+                index += 1
+                break
+            if token.startswith("-"):
+                return None, [0], [f"Unsupported Compose option {token!r}"]
+            service_index = index
+            index += 1
+            break
+        if service_index is None or service_index >= len(args):
+            return None, [0], ["Compose service is missing"]
+        inner = args[index:]
+        if not inner:
+            return None, [0], ["Compose run/exec must name a local check argv"]
+        recipe, indices, nested_problems = _local_recipe_decision(inner, project)
+        if nested_problems:
+            problems.extend(nested_problems)
+        if recipe is None:
+            return None, [0], problems or ["Compose inner argv is not a recipe"]
+        return (f"docker-compose-{op}-{recipe}",
+                [0] + [index + 2 + item for item in indices], problems)
+    if root == "git":
+        if "--version" in lowered:
+            return done("git")
+        word = ""
+        value_options = {"-C", "--git-dir", "--work-tree", "-c", "--namespace"}
+        index = 0
+        while index < len(args):
+            token = args[index]
+            if token in value_options:
+                if token in {"-C", "--work-tree", "--git-dir"}:
+                    value = args[index + 1] if index + 1 < len(args) else ""
+                    problem = _recipe_path_problem([value], project)
+                    if problem:
+                        return None, [0], [problem]
+                index += 2
+                continue
+            if token.startswith("-"):
+                index += 1
+                continue
+            word = token.casefold()
+            break
+        if word in SAFE_GIT_SUBCOMMANDS:
+            if word == "worktree" and not any(
+                    item.casefold() == "list" for item in args[index + 1:]):
+                return None, [0], ["Only git worktree list is a local recipe"]
+            return done("git-read-only")
+        return None, [0], [f"git {word or '<missing>'} is not a read-only recipe"]
+    if root in SAFE_LOCAL_CHECKERS:
+        if any(flag in {"--fix", "--write", "-w", "--watch"} for flag in lowered):
+            return None, [0], [f"{root} write/watch mode is not a local check"]
+        if root in {"black", "isort"} and not any(
+                flag in {"--check", "--diff"} for flag in lowered):
+            return None, [0], [f"{root} requires --check/--diff"]
+        if root == "ruff" and lowered and lowered[0] == "format" and (
+                "--check" not in lowered and "--diff" not in lowered):
+            return None, [0], ["ruff format requires --check/--diff"]
+        problem = _recipe_path_problem(args, project)
+        return (done("local-checker") if not problem else (None, [0], [problem]))
+    if root in {"go"} and lowered and lowered[0] in {"test", "vet"}:
+        problem = _recipe_path_problem(args[1:], project)
+        return (done("go-check") if not problem else (None, [0], [problem]))
+    if root in {"cargo"} and lowered and lowered[0] in {
+            "test", "check", "clippy", "build", "bench"}:
+        return done("cargo-check")
+    if root in {"mvn", "mvnw", "gradle", "gradlew", "dotnet"} and lowered:
+        if lowered[0] in {"test", "check", "build", "verify"} or (
+                root == "dotnet" and lowered[0] == "test"):
+            return done("build-check")
+        return None, [0], [f"{root} {lowered[0]} is not a local check"]
+    if os.path.isabs(str(argv[0])) and project is not None:
+        try:
+            executable = Path(str(argv[0]))
+            inside = executable.resolve().is_relative_to(Path(project).resolve())
+        except (OSError, ValueError):
+            return None, [0], ["absolute executable cannot be resolved"]
+        if (not inside and executable.is_file()
+                and os.access(executable, os.X_OK)):
+            return done("trusted-absolute-executable")
+        return None, [0], [
+            "relative/project-local executables need an explicit exception"]
+    return None, [0], [f"{root!r} is not a recognized local verification recipe"]
+
+
+def verification_command_policy(cmd, cfg=None, project=None, state=None):
+    """Classify a verification argv against positive local recipes.
+
+    Filtering argv is NOT filesystem, network or credential isolation.  The
+    default is a positive list of argument-aware local-development recipes; a
+    command outside that list is unclassified and refused.  Hard-denied
+    categories (push, deploy, publish/release, package installation, network
+    writes, broad destructive or production operations) can never be relaxed by
+    settings, acknowledgement or an exception.  An operator-attributed,
+    project/run-scoped exception remains available only for other unusual local
+    checks.
     """
     cfg = cfg or config()
     settings, exceptions = _command_policy_settings(cfg)
@@ -6353,7 +6980,7 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
             executable_index += 1
     if executable_index < len(argv):
         invoked = argv[executable_index]
-        resolved = shutil.which(invoked)
+        resolved = shutil.which(invoked, path=_policy_environment_path())
         if resolved:
             resolved_name = Path(os.path.realpath(resolved)).name
             invoked_name = basenames[executable_index]
@@ -6402,13 +7029,37 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
                 ".sh", ".bash", ".zsh", ".ksh", ".fish", ".py", ".js", ".mjs",
                 ".cjs", ".ts", ".rb", ".pl", ".php", ".ps1", ".bat", ".cmd"}:
             arbitrary_script = True
-    rejected = ((settings.get("reject_shell_wrappers") and (shell_wrapper or env_wrapper))
-                or (settings.get("reject_interpreter_strings") and interpreter_string)
-                or (settings.get("reject_indirect_docker") and indirect_docker)
-                or (settings.get("reject_arbitrary_scripts") and arbitrary_script)
-                or malformed)
+    hard_denial = _hard_deny_decision(argv)
+    recipe, recipe_indices, recipe_problems = _local_recipe_decision(argv, project)
+    policy_path = _policy_environment_path()
+    indices = sorted({index for index in (recipe_indices or [0])
+                      if 0 <= index < len(argv)})
+    if not indices:
+        indices = [0]
+    executable_identities = []
+    for index in indices:
+        identity = _policy_executable_identity(argv[index], path=policy_path)
+        entry = {"index": index, "requested": argv[index],
+                 "identity": identity}
+        if identity is None:
+            entry["problem"] = (
+                f"{argv[index]!r} does not resolve under the scrubbed check PATH")
+        executable_identities.append(entry)
+    raw_policy = (cfg.get("verification", {}) or {}).get("command_policy", {}) or {}
+    relaxed_unclassified = (
+        raw_policy.get("unsafe_acknowledged")
+        == "I accept unclassified verification commands")
+    recipe_rejected = recipe is None and not relaxed_unclassified
+    rejected = bool(
+        hard_denial
+        or recipe_rejected
+        or (settings.get("reject_shell_wrappers") and (shell_wrapper or env_wrapper))
+        or (settings.get("reject_interpreter_strings") and interpreter_string)
+        or (settings.get("reject_indirect_docker") and indirect_docker)
+        or (settings.get("reject_arbitrary_scripts") and arbitrary_script)
+        or malformed)
     matched_exception = None
-    if rejected:
+    if rejected and hard_denial is None:
         encoded = json.dumps(argv, ensure_ascii=False, separators=(",", ":"))
         for item in exceptions:
             scope = item["scope"]
@@ -6428,7 +7079,7 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
                 matched_exception = item
                 break
     run_exception = None
-    if rejected and matched_exception is None and state is not None:
+    if rejected and hard_denial is None and matched_exception is None and state is not None:
         run_exception = run_scoped_check_exception(state, argv, project)
         if run_exception is not None:
             matched_exception = {
@@ -6437,31 +7088,269 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
                 "argv_regex": None, "exception_id": run_exception.get("id"),
                 "argv_sha256": run_exception.get("argv_sha256"),
                 "source": "run_scoped_exception"}
-    allowed = (not rejected) or matched_exception is not None
-    return {"version": 2, "argv": argv, "direct_docker": direct_docker,
+    reasons = []
+    if hard_denial:
+        reasons.extend(["hard_deny", hard_denial["category"]])
+    if recipe is None and not hard_denial:
+        reasons.append("unclassified")
+        if relaxed_unclassified:
+            reasons = [reason for reason in reasons
+                       if reason != "unclassified"]
+    for name, active in (
+            ("shell_wrapper", settings.get("reject_shell_wrappers") and shell_wrapper),
+            ("wrapper", settings.get("reject_shell_wrappers") and env_wrapper),
+            ("interpreter_string", settings.get("reject_interpreter_strings") and interpreter_string),
+            ("indirect_docker", settings.get("reject_indirect_docker") and indirect_docker),
+            ("arbitrary_script", settings.get("reject_arbitrary_scripts") and arbitrary_script),
+            ("malformed", malformed)):
+        if active:
+            reasons.append(name)
+    allowed = (hard_denial is None
+               and (not rejected or matched_exception is not None))
+    if hard_denial:
+        policy_label = "hard_deny"
+    elif matched_exception is not None:
+        policy_label = "exception"
+    elif recipe is not None and not rejected:
+        policy_label = "recipe"
+    elif (shell_wrapper or interpreter_string or indirect_docker
+            or arbitrary_script or env_wrapper):
+        policy_label = "explicit"
+    elif relaxed_unclassified and not rejected:
+        policy_label = "unsafe_unclassified"
+    else:
+        policy_label = "unclassified"
+    decision = {"version": 3, "argv": argv, "direct_docker": direct_docker,
             "indirect_docker": bool(indirect_docker), "shell_wrapper": bool(shell_wrapper),
             "interpreter_string": bool(interpreter_string),
             "arbitrary_script": bool(arbitrary_script), "env_wrapper": bool(env_wrapper),
             "malformed": bool(malformed),
-            "rejected_reasons": [name for name, active in (
-                ("shell_wrapper", settings.get("reject_shell_wrappers") and shell_wrapper),
-                ("wrapper", settings.get("reject_shell_wrappers") and env_wrapper),
-                ("interpreter_string", settings.get("reject_interpreter_strings") and interpreter_string),
-                ("indirect_docker", settings.get("reject_indirect_docker") and indirect_docker),
-                ("arbitrary_script", settings.get("reject_arbitrary_scripts") and arbitrary_script),
-                ("malformed", malformed)) if active],
+            "recipe": recipe,
+            "hard_denied": bool(hard_denial),
+            "executables": executable_identities,
+            "execution_context": {
+                "project": (str(Path(project).resolve())
+                            if project is not None else None),
+                "path_sha256": hashlib.sha256(
+                    (policy_path or "").encode()).hexdigest()},
+            "rejected_reasons": list(dict.fromkeys(reasons)),
             "exception": matched_exception,
             "run_scoped_exception": run_exception,
-            "allowed": allowed,
-            "policy": ("exception" if matched_exception else
-                       "explicit" if (shell_wrapper or interpreter_string or indirect_docker
-                                      or arbitrary_script or env_wrapper) else "direct")}
+            "allowed": bool(allowed),
+            "policy": policy_label}
+    if hard_denial:
+        decision["denial"] = hard_denial
+    return decision
+
+
+def revalidate_command_policy(policy):
+    """Fail closed when an admitted executable or execution context changed.
+
+    Admission records the scrubbed PATH and every resolved executable digest.
+    The runner calls this again immediately before spawn, so replacing a check
+    tool between preflight and execution cannot inherit an approval.
+    """
+    if not isinstance(policy, dict):
+        raise RuntimeError("Verification command policy is missing")
+    if policy.get("hard_denied"):
+        raise RuntimeError("Verification command is hard-denied: "
+                           + json.dumps(policy.get("denial") or {},
+                                        sort_keys=True))
+    context = policy.get("execution_context") or {}
+    policy_path = _policy_environment_path()
+    if context.get("path_sha256") != hashlib.sha256(
+            (policy_path or "").encode()).hexdigest():
+        raise RuntimeError(
+            "Verification PATH changed between admission and spawn; "
+            "re-run preflight before executing checks")
+    for entry in policy.get("executables") or []:
+        requested = entry.get("requested")
+        recorded = entry.get("identity") or {}
+        observed = _policy_executable_identity(requested, path=policy_path)
+        if not observed or observed.get("sha256") != recorded.get("sha256"):
+            raise RuntimeError(
+                "Verification executable identity changed between admission "
+                f"and spawn: {requested!r}")
+    return True
+
+
+def _disposable_patterns(cfg):
+    """Narrow, explicit disposable-output patterns from configuration.
+
+    Only exact relative files or directory/glob patterns with a literal first
+    segment are accepted.  Broad wildcards are refused because they can hide
+    source edits; callers cannot exempt a whole class of files.
+    """
+    cfg = cfg or config()
+    settings = (cfg.get("verification", {}) or {}).get("runtime_inputs", {}) or {}
+    raw = settings.get("disposable", [])
+    if raw is None:
+        raw = []
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError("verification.runtime_inputs.disposable must be a string list")
+    patterns = []
+    for item in raw:
+        value = item.strip().replace("\\", "/")
+        while value.startswith("./"):
+            value = value[2:]
+        if not value or value.startswith("/") or value in {"*", "**", "**/*", "."}:
+            raise ValueError(f"Disposable output {item!r} is too broad")
+        parts = value.rstrip("/").split("/")
+        if any(part in {"", "..", "."} for part in parts):
+            raise ValueError(f"Disposable output {item!r} must stay inside the checkout")
+        if any(any(char in part for char in "*?[") for part in parts[:1]):
+            raise ValueError(
+                f"Disposable output {item!r} must start with a literal directory or file")
+        if "**" in value or value.startswith("*"):
+            raise ValueError(f"Disposable output {item!r} is too broad")
+        patterns.append(value)
+    return list(dict.fromkeys(patterns))
+
+
+def _disposable_match(relative, patterns):
+    text = str(relative).replace(os.sep, "/").lstrip("./")
+    for pattern in patterns or ():
+        base = pattern.rstrip("/")
+        if pattern.endswith("/"):
+            if text == base or text.startswith(base + "/"):
+                return True
+        elif fnmatch.fnmatchcase(text, pattern) or fnmatch.fnmatchcase(
+                Path(text).name, pattern):
+            return True
+    return False
+
+
+def _git_dir(project: Path):
+    dot = Path(project) / ".git"
+    if dot.is_dir():
+        return dot
+    if dot.is_file():
+        try:
+            text = dot.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if text.startswith("gitdir:"):
+            target = Path(text.partition(":")[2].strip())
+            return target if target.is_absolute() else (Path(project) / target)
+    return None
+
+
+def _exclude_fingerprints(project: Path):
+    """Fingerprint checkout-local and global exclusion sources.
+
+    ``git ls-files --exclude-standard`` is not trusted silently: local/global
+    ignore sources are recorded as content identities, and an unreadable source
+    makes provenance incomplete instead of pretending the boundary is complete.
+    """
+    project = Path(project)
+    result = {"info_exclude": "missing", "core_excludes_sha256": None,
+              "gitignore_sha256": None, "complete": True}
+    gitignore_files = {}
+    git_dir = _git_dir(project)
+    info_exclude = (git_dir / "info" / "exclude") if git_dir else None
+    if info_exclude is not None:
+        try:
+            result["info_exclude"] = (_sha256_file(info_exclude)
+                                      if info_exclude.is_file() else "missing")
+        except OSError:
+            result["info_exclude"] = "unreadable"
+            result["complete"] = False
+    try:
+        configured = git(project, ["config", "--get", "core.excludesFile"]).decode().strip()
+    except (subprocess.CalledProcessError, OSError):
+        configured = ""
+    candidates = []
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    else:
+        candidates.append(Path.home() / ".config" / "git" / "ignore")
+        candidates.append(Path.home() / ".gitignore_global")
+    try:
+        result["core_excludes_sha256"] = (
+            _sha256_file(candidates[0]) if candidates[0].is_file() else "missing")
+    except OSError:
+        result["core_excludes_sha256"] = "unreadable"
+        result["complete"] = False
+    for path in sorted(project.rglob(".gitignore"))[:2000]:
+        if ".git" in path.parts or not path.is_file() or path.is_symlink():
+            continue
+        try:
+            gitignore_files[str(path.relative_to(project))] = _sha256_file(path)
+        except OSError:
+            gitignore_files[str(path.relative_to(project))] = "unreadable"
+            result["complete"] = False
+    if gitignore_files:
+        result["gitignore_sha256"] = content_hash(gitignore_files)
+    return result
+
+
+def _submodule_fingerprints(project: Path):
+    """Content identity for checked-out submodules, bounded to their status."""
+    project = Path(project)
+    try:
+        output = git(project, ["submodule", "status", "--recursive"])
+    except (subprocess.CalledProcessError, OSError):
+        return {}
+    result = {}
+    for line in output.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        marker, payload = line[:1], line[1:].strip()
+        parts = payload.split(None, 2)
+        if len(parts) < 2:
+            continue
+        head, relative = parts[0], parts[1]
+        path = project / relative
+        if not path.is_dir():
+            result[relative] = {"head": head, "missing": True}
+            continue
+        content = hashlib.sha256()
+        try:
+            changed = git(path, ["ls-files", "-m", "-o", "--exclude-standard", "-z"])
+        except (subprocess.CalledProcessError, OSError):
+            result[relative] = {"head": head, "unreadable": True}
+            continue
+        for raw in sorted(item for item in changed.split(b"\0") if item):
+            name = os.fsdecode(raw)
+            content.update(raw + b"\0")
+            try:
+                content.update(_sha256_file(path / name).encode())
+            except OSError:
+                content.update(b"unreadable")
+            content.update(b"\0")
+        result[relative] = {"head": head, "content_sha256": content.hexdigest(),
+                            "marker": marker}
+    return result
+
+
+def _fingerprint_file(path: Path):
+    """Content plus permission mode; chmod +x must change source identity."""
+    stat_result = path.stat()
+    mode = f"{stat_result.st_mode & 0o777:03o}"
+    return f"mode={mode}:sha256={_sha256_file(path)}"
 
 
 def source_snapshot(project: Path, include_generated=False, cfg=None, provenance=True):
     """Fingerprint git head + every modified/untracked source file, not timestamps."""
+    project = Path(project)
+    cfg = cfg or (config() if provenance else None)
+    disposable = _disposable_patterns(cfg) if cfg else []
     head = git(project, ["rev-parse", "HEAD"]).decode().strip()
+    tracked = {os.fsdecode(raw) for raw in
+               git(project, ["ls-files", "-z"]).split(b"\0") if raw}
     files = git(project, ["ls-files", "-m", "-z"]).split(b"\0")
+    # Git's index flags can hide modified bytes from the normal diff.  Every
+    # non-ordinary index entry (assume-unchanged/skip-worktree) is fingerprinted
+    # from current bytes regardless of its reported status.
+    try:
+        indexed = git(project, ["ls-files", "-v", "-z"]).split(b"\0")
+    except (subprocess.CalledProcessError, OSError):
+        indexed = []
+    for raw in indexed:
+        if not raw or len(raw) < 3 or raw[1:2] != b" ":
+            continue
+        if raw[:1] != b"H":
+            files.append(raw[2:])
     untracked = git(project, ["ls-files", "-o", "--exclude-standard", "-z"]).split(b"\0")
     # Only exclude untracked Python interpreter cache files. Tracked and staged
     # files, including deliberately versioned bytecode, remain fingerprinted.
@@ -6471,10 +7360,18 @@ def source_snapshot(project: Path, include_generated=False, cfg=None, provenance
     # intentionally does not track them. Record content hashes, never values.
     files.extend(os.fsencode(str(p.relative_to(project))) for p in project.glob(".env*") if p.is_file())
     changed = {}
+    seen = set()
     for raw in files:
         if not raw:
             continue
         relative = os.fsdecode(raw)
+        if relative in seen:
+            continue
+        seen.add(relative)
+        if (relative not in tracked and disposable
+                and _disposable_match(relative, disposable)):
+            # Explicit disposable output: stable identity, never a source edit.
+            continue
         fpath = project / relative
         if fpath.is_symlink():
             target = fpath.resolve()
@@ -6486,17 +7383,18 @@ def source_snapshot(project: Path, include_generated=False, cfg=None, provenance
                     link += ":unreadable"
             changed[relative] = link
         elif fpath.is_file():
-            h = hashlib.sha256()
-            with fpath.open("rb") as stream:
-                for data in iter(lambda: stream.read(1024 * 1024), b""):
-                    h.update(data)
-            changed[relative] = h.hexdigest()
+            changed[relative] = _fingerprint_file(fpath)
         else:
             changed[relative] = "deleted"
     staged = git(project, ["diff", "--cached", "--binary", "--no-ext-diff", "HEAD", "--"])
     # Preserve the old representation when no index changes exist so existing
     # checkpoints remain comparable after upgrade.
     result = {"path": str(project.resolve()), "git_head": head, "changed": changed}
+    submodules = _submodule_fingerprints(project)
+    if submodules:
+        result["submodules"] = submodules
+    excludes = _exclude_fingerprints(project)
+    result["git_excludes"] = excludes
     if staged:
         result["staged_sha256"] = hashlib.sha256(staged).hexdigest()
     if provenance:
@@ -6504,7 +7402,8 @@ def source_snapshot(project: Path, include_generated=False, cfg=None, provenance
         manifest = runtime_input_manifest(project, cfg)
         result.update({
             "provenance_version": SOURCE_PROVENANCE_VERSION,
-            "provenance_complete": manifest["complete"],
+            "provenance_complete": bool(manifest["complete"]
+                                        and excludes.get("complete")),
             "runtime_inputs": manifest,
             "environment": environment_provenance(cfg),
             "configuration": configuration_provenance(cfg),
@@ -6527,6 +7426,10 @@ def signature(snapshot):
             "changed": snapshot.get("changed") or {}}
     if snapshot.get("staged_sha256"):
         core["staged_sha256"] = snapshot["staged_sha256"]
+    if snapshot.get("submodules"):
+        core["submodules"] = snapshot["submodules"]
+    if snapshot.get("git_excludes"):
+        core["git_excludes"] = snapshot["git_excludes"]
     runtime = snapshot.get("runtime_inputs") or {}
     changed = core["changed"]
     extra = {name: value for name, value in (runtime.get("files") or {}).items()
@@ -6723,6 +7626,10 @@ def source_write_projection(snapshot):
     }
     if snapshot.get("staged_sha256"):
         projection["staged_sha256"] = snapshot["staged_sha256"]
+    if snapshot.get("submodules"):
+        projection["submodules"] = snapshot["submodules"]
+    if snapshot.get("git_excludes"):
+        projection["git_excludes"] = snapshot["git_excludes"]
     runtime = snapshot.get("runtime_inputs")
     if not isinstance(runtime, dict):
         projection["runtime_inputs"] = {"__missing__": True}
@@ -8588,9 +9495,12 @@ def opencode_dialect(version=None, pinned=None, cfg=None):
 def opencode_profile(role, dialect="v1"):
     """Explicit role permissions for the exact OpenCode config generation."""
     if dialect == "v1":
+        secret_patterns = {"*": "allow", "*.env": "deny", "*.env.*": "deny",
+                           "*.env.example": "allow"}
         if role != "implementer":
             permission = {
-                "*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
+                "*": "deny", "read": dict(secret_patterns),
+                "glob": dict(secret_patterns), "grep": dict(secret_patterns),
                 "list": "allow", "webfetch": "deny", "websearch": "deny",
                 "edit": "deny", "bash": "deny", "task": "deny",
                 "external_directory": "deny",
@@ -8599,6 +9509,8 @@ def opencode_profile(role, dialect="v1"):
             permission = {
                 "*": "allow", "task": "deny", "external_directory": "deny",
                 "webfetch": "deny", "websearch": "deny",
+                "read": dict(secret_patterns), "glob": dict(secret_patterns),
+                "grep": dict(secret_patterns),
                 "bash": {"*": "allow", "git push *": "deny", "git clean *": "deny",
                          "git reset --hard *": "deny", "git filter-branch *": "deny",
                          "git gc --prune*": "deny", "docker * down -v*": "deny",
@@ -8621,7 +9533,11 @@ def opencode_profile(role, dialect="v1"):
                  allow("webfetch", effect="deny"), allow("websearch", effect="deny"),
                  allow("question", effect="deny"),
                  allow("read", "*.env", "deny"), allow("read", "*.env.*", "deny"),
-                 allow("read", "*.env.example", "allow")]
+                 allow("read", "*.env.example", "allow"),
+                 allow("glob", "*.env", "deny"), allow("glob", "*.env.*", "deny"),
+                 allow("glob", "*.env.example", "allow"),
+                 allow("grep", "*.env", "deny"), allow("grep", "*.env.*", "deny"),
+                 allow("grep", "*.env.example", "allow")]
     else:
         perms = [allow("*"), allow("subagent", effect="deny"),
                  allow("external_directory", effect="deny"),
@@ -8630,6 +9546,10 @@ def opencode_profile(role, dialect="v1"):
                  allow("question", effect="deny"),
                  allow("read", "*.env", "deny"), allow("read", "*.env.*", "deny"),
                  allow("read", "*.env.example", "allow"),
+                 allow("glob", "*.env", "deny"), allow("glob", "*.env.*", "deny"),
+                 allow("glob", "*.env.example", "allow"),
+                 allow("grep", "*.env", "deny"), allow("grep", "*.env.*", "deny"),
+                 allow("grep", "*.env.example", "allow"),
                  allow("shell", "git push *", "deny"),
                  allow("shell", "git clean *", "deny"),
                  allow("shell", "git reset --hard *", "deny"),
@@ -8885,16 +9805,44 @@ def validate_v2_effective_permissions(role, rules):
         for action in ("read", "glob", "grep"):
             if v2_effective_permission(rules, action, "src/app.py") != "allow":
                 problems.append(f"{action}:src/app.py is not allowed")
-    for resource in V2_SECRET_RESOURCES:
-        effective = v2_effective_permission(rules, "read", resource)
-        if effective != "deny":
-            problems.append(f"read:{resource} is {effective!r}, expected 'deny'")
-    for resource in V2_ENV_EXAMPLE_RESOURCES:
-        if v2_effective_permission(rules, "read", resource) != "allow":
-            problems.append(f"read:{resource} is not allowed")
+    for action in ("read", "glob", "grep"):
+        for resource in V2_SECRET_RESOURCES:
+            effective = v2_effective_permission(rules, action, resource)
+            if effective != "deny":
+                problems.append(f"{action}:{resource} is {effective!r}, expected 'deny'")
+        for resource in V2_ENV_EXAMPLE_RESOURCES:
+            if v2_effective_permission(rules, action, resource) != "allow":
+                problems.append(f"{action}:{resource} is not allowed")
     if problems:
         raise ValueError(f"{role} V2 profile is not restrictive enough: {problems[:12]}")
     return True
+
+
+def _v1_effective_permission(permission, action, resource):
+    """Last-match effective V1 permission for a configured read/search action."""
+    setting = permission.get(action, permission.get("*", "deny"))
+    if isinstance(setting, str):
+        return setting
+    if not isinstance(setting, dict):
+        return None
+    effect = None
+    for pattern, value in setting.items():
+        if pattern == "*" or fnmatch.fnmatchcase(resource, pattern):
+            effect = value
+    return effect
+
+
+def _v1_secret_boundary_problems(permission):
+    problems = []
+    for action in ("read", "glob", "grep"):
+        for resource in V2_SECRET_RESOURCES:
+            effective = _v1_effective_permission(permission, action, resource)
+            if effective != "deny":
+                problems.append(f"{action}:{resource} is {effective!r}, expected 'deny'")
+        for resource in V2_ENV_EXAMPLE_RESOURCES:
+            if _v1_effective_permission(permission, action, resource) != "allow":
+                problems.append(f"{action}:{resource} is not allowed")
+    return problems
 
 
 def validate_worker_profile(role, dialect="v2"):
@@ -8914,6 +9862,7 @@ def validate_worker_profile(role, dialect="v2"):
             missing = [f"{k}={v}" for k, v in required.items()
                        if permission.get(k) != v]
             missing += [f"bash {p}" for p in sorted(required_shell) if shell.get(p) != "deny"]
+            missing += _v1_secret_boundary_problems(permission)
             if missing:
                 raise ValueError(f"implementer profile is not restrictive enough: {missing}")
         else:
@@ -8922,6 +9871,7 @@ def validate_worker_profile(role, dialect="v2"):
                         "websearch": "deny"}
             missing = [f"{k}={v}" for k, v in required.items()
                        if permission.get(k) != v]
+            missing += _v1_secret_boundary_problems(permission)
             if missing:
                 raise ValueError(f"{role} profile is not restrictive enough: {missing}")
         return True
@@ -12081,6 +13031,85 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                     pass
 
 
+def _compose_image_identity(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip().splitlines()[0].strip() if value.strip() else ""
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", text) or re.fullmatch(r"[0-9a-f]{64}", text):
+        return text if text.startswith("sha256:") else "sha256:" + text
+    return None
+
+
+def _compose_run_image_id(project, prefix, service, image, timeout=30):
+    """Resolve the actual image identity a ``compose run`` will execute.
+
+    ``compose images -q`` covers a running/created service; ``docker image
+    inspect`` covers an image that Compose resolved from config.  Failure to
+    prove an id stays ``None`` so acceptance rejects the evidence instead of
+    trusting the config string.
+    """
+    try:
+        images = subprocess.run(
+            ["docker", "compose", *prefix, "images", "-q", service],
+            cwd=project, capture_output=True, text=True, timeout=timeout,
+            check=False)
+        resolved = _compose_image_identity(images.stdout)
+        if resolved:
+            return resolved
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    if image:
+        try:
+            inspected = subprocess.run(
+                ["docker", "image", "inspect", "-f", "{{.Id}}", image],
+                cwd=project, capture_output=True, text=True, timeout=timeout,
+                check=False)
+            return _compose_image_identity(inspected.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    return None
+
+
+def _docker_evidence_problem(command, project):
+    """Reject Compose evidence that does not bind image, source and context."""
+    argv = [str(item) for item in (command or {}).get("argv") or []]
+    if len(argv) < 3 or Path(argv[0]).name != "docker" or argv[1] != "compose":
+        return None
+    if not any(token in {"run", "exec"} for token in argv):
+        return None
+    proof = command.get("source_proof")
+    if not isinstance(proof, dict):
+        return "Compose evidence has no source proof"
+    if proof.get("attested") is not True:
+        return "Compose source proof is not attested"
+    if not proof.get("image_id"):
+        return ("Compose evidence records no actual image identity; "
+                "a config image string is not proof")
+    if proof.get("attestation_overrides"):
+        return ("Compose evidence records attestation-breaking overrides: "
+                + ", ".join(str(item) for item in proof["attestation_overrides"]))
+    context = proof.get("execution_context")
+    if not isinstance(context, dict) or context.get("operation") not in {"run", "exec"}:
+        return "Compose evidence has no bound execution context"
+    if context.get("image_id") != proof.get("image_id"):
+        return "Compose execution-context image identity disagrees with the proof"
+    source = (proof.get("source_mount") or {}).get("source") or proof.get("source")
+    if not source:
+        return "Compose evidence does not identify the effective source mount"
+    if project is not None:
+        try:
+            if os.path.realpath(str(source)) != os.path.realpath(str(project)):
+                return "Compose evidence source mount is not the current checkout"
+        except (OSError, ValueError):
+            return "Compose evidence source mount cannot be resolved"
+    service = proof.get("service")
+    if not service or context.get("service") != service:
+        return "Compose evidence service/context is inconsistent"
+    if not isinstance(proof.get("matching_mounts"), list) or not proof["matching_mounts"]:
+        return "Compose evidence does not bind a matching checkout mount"
+    return None
+
+
 def check_docker_source(project: Path, cmd: list[str], timeout=30):
     """Attest Compose image, service, mounts and working directory provenance."""
     if cmd[:2] != ["docker", "compose"]:
@@ -12097,9 +13126,26 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
     args = cmd[pos + 1:]
     service = None
     working_override = None
-    value_options = {"--workdir", "-w", "--user", "-u", "--env", "-e",
-                     "--volume", "-v", "--publish", "-p", "--name", "--entrypoint",
-                     "--label", "--env-from", "--env-file", "--index"}
+    attestation_overrides = []
+    option_roles = {}
+    value_options = {"--workdir", "-w", "--label", "--index"}
+    for token in prefix:
+        base = token.split("=", 1)[0]
+        # Compose's global -p/--project-name is not a run publish override.
+        if base in COMPOSE_ATTESTATION_BREAKING_OPTIONS and base != "-p":
+            attestation_overrides.append(base)
+    for token in args:
+        base = token.split("=", 1)[0]
+        if base in COMPOSE_ATTESTATION_BREAKING_OPTIONS:
+            attestation_overrides.append(base)
+    if attestation_overrides:
+        # A volume, entrypoint, user, network or environment override changes
+        # what the evidence actually attests; refuse before acceptance rather
+        # than recording a proof that does not describe execution.
+        raise RuntimeError(
+            "Compose verification command uses attestation-breaking option(s): "
+            + ", ".join(sorted(set(attestation_overrides)))
+            + ". Use the service definition or an attested mapping.")
     index = 0
     while index < len(args):
         token = args[index]
@@ -12108,25 +13154,37 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
                 raise RuntimeError(f"Missing value for {token} in Compose verification command")
             if token in {"--workdir", "-w"}:
                 working_override = args[index + 1]
+                option_roles[token] = "working_dir_override"
+            else:
+                option_roles[token] = "metadata"
             index += 2
         elif token.startswith("--workdir="):
             working_override = token.partition("=")[2]
+            option_roles["--workdir"] = "working_dir_override"
             index += 1
         elif token.startswith("-"):
+            option_roles[token.split("=", 1)[0]] = "run_option"
             index += 1
         else:
             service = token
             break
     if not service:
         raise RuntimeError("Cannot determine compose service from command")
+    if op == "run" and "--rm" not in args:
+        option_roles.setdefault("--rm", "not_requested")
+    for item in prefix:
+        if item.startswith("-"):
+            option_roles.setdefault(item.split("=", 1)[0], "compose_global_option")
     working = working_override
     image = None
     image_id = None
     build = None
     user = None
+    entrypoint = None
     environment_keys = []
     compose_project = project.name
-    compose_files = []
+    compose_files = [val for idx, val in enumerate(prefix)
+                     if idx and prefix[idx - 1] in {"-f", "--file"}]
     if op == "exec":
         ps = subprocess.run(["docker", "compose", *prefix, "ps", "-q", service], cwd=project,
                             capture_output=True, text=True, timeout=timeout, check=True)
@@ -12141,6 +13199,7 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
         image = inspector.get("Config", {}).get("Image")
         image_id = inspector.get("Image")
         user = inspector.get("Config", {}).get("User")
+        entrypoint = inspector.get("Config", {}).get("Entrypoint")
         environment_keys = sorted({item.split("=", 1)[0] for item in
                                    inspector.get("Config", {}).get("Env", []) if "=" in item})
     else:
@@ -12152,10 +13211,11 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
         working = working or svc.get("working_dir")
         image = svc.get("image")
         user = svc.get("user")
+        entrypoint = svc.get("entrypoint")
         environment_keys = sorted((svc.get("environment") or {}).keys())
         compose_project = config_data.get("name") or compose_project
-        compose_files = [val for idx, val in enumerate(prefix)
-                         if idx and prefix[idx - 1] in {"-f", "--file"}]
+        image_id = _compose_run_image_id(project, prefix, service, image,
+                                         timeout=timeout)
         build_value = svc.get("build")
         if isinstance(build_value, str):
             build = {"context": build_value}
@@ -12201,12 +13261,23 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
             "candidate source. Configure service working_dir under the project bind mount "
             "or pass --workdir to the verification command."
         )
+    source_mount = matching[0] if matching else None
     return {"kind": f"compose-{op}", "attested": True, "service": service,
             "matching_mounts": matching, "compose_project": compose_project,
             "compose_files": compose_files, "image": image, "image_id": image_id,
-            "build": build, "user": user, "environment_keys": environment_keys,
+            "build": build, "user": user, "entrypoint": entrypoint,
+            "entrypoint_role": ("service_config" if entrypoint else "image_default"),
+            "environment_keys": environment_keys,
             "working_dir": working, "argv": cmd,
-            "source": str(project_resolved)}
+            "source": str(project_resolved),
+            "source_mount": source_mount,
+            "option_roles": option_roles,
+            "attestation_overrides": [],
+            "execution_context": {
+                "project": str(project_resolved), "service": service,
+                "operation": op, "compose_project": compose_project,
+                "compose_files": compose_files, "working_dir": working,
+                "image": image, "image_id": image_id}}
 
 
 def _check_token_processes(token):
@@ -12359,6 +13430,10 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
             lease_fd = None
             started_check = time.monotonic()
             try:
+                # Admission and spawn must agree on the execution context and
+                # every resolved executable digest; a replacement in between
+                # fails closed without spawning.
+                revalidate_command_policy(policy)
                 proc, lease_fd = _spawn_guarded(cmd, project, check_env, log,
                                                 launch_file=launch_file)
                 launch = _wait_launch(launch_file)
@@ -15830,6 +16905,13 @@ def load_verification_evidence(reference, current, *, plan_version=None,
                      for item in evidence.get("commands", [])
                      if isinstance(item, dict)],
     })
+    current_project = (current or {}).get("path") if isinstance(current, dict) else None
+    for command in evidence.get("commands") or []:
+        if not isinstance(command, dict):
+            continue
+        docker_problem = _docker_evidence_problem(command, current_project)
+        if docker_problem:
+            reject(docker_problem, "docker_attestation")
     fingerprint = signature(current)
     if reference.get("passed") is not True or reference.get("candidate_hash") != fingerprint:
         reject("Verification reference is stale or not passed", "reference_stale")
@@ -20334,6 +21416,60 @@ def _pending_fallback_route(state, role, cfg, project=None):
     return None, None
 
 
+def _secret_read_name(name):
+    text = str(name)
+    return ((fnmatch.fnmatchcase(text, "*.env")
+             or fnmatch.fnmatchcase(text, "*.env.*"))
+            and not text.endswith(".env.example"))
+
+
+def _read_boundary_problem(project):
+    """Detect links the pattern-only read profile cannot safely canonicalize.
+
+    A read-only role may read/search any allowed path.  A symlink with a safe
+    name can still resolve to a secret file or out of the checkout, and the
+    generated V1/V2 pattern rules cannot canonical-path-restrict it.  Refuse
+    dispatch instead of claiming a boundary the adapter cannot enforce.
+    """
+    if project is None:
+        return None
+    root = Path(project).resolve()
+    checked = 0
+    try:
+        candidates = sorted(root.rglob("*"))
+    except OSError as exc:
+        return f"cannot inspect the read/search boundary: {exc}"
+    for path in candidates:
+        if not path.is_symlink():
+            continue
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            continue
+        if any(part in RUNTIME_SKIP_PARTS or part == ".git"
+               for part in relative.parts):
+            continue
+        checked += 1
+        if checked > 2000:
+            return ("too many symlinks to prove the read/search boundary; "
+                    "use a supervised source-bound projection")
+        link_name = path.name
+        if _secret_read_name(link_name):
+            # The generated profile already denies this exact link name.
+            continue
+        try:
+            target = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not target.is_relative_to(root):
+            return (f"{relative.as_posix()} escapes the checkout; a pattern-only "
+                    "read/glob/grep profile cannot canonical-path-restrict it")
+        if _secret_read_name(target.name):
+            return (f"{relative.as_posix()} resolves to secret file "
+                    f"{target.name!r}; the read/search profile cannot enforce it")
+    return None
+
+
 def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
     """Group known missing decisions before they become invisible prompts."""
     state = state or {}
@@ -20429,6 +21565,36 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
                 add(item, pending_role(role))
             continue
         blocking = pending_role(role)
+        if blocking and role != "architect" and route.get("provider") == "opencode":
+            dialect = ((state.get("route_selection") or {}).get("dialect")
+                       or state.get("dialect") or "v2")
+            try:
+                validate_worker_profile(role, dialect)
+            except (ValueError, RuntimeError) as exc:
+                add({
+                    "kind": "worker_profile", "role": role,
+                    "action": "regenerate a contract that enforces .env denies "
+                              "for read, glob and grep",
+                    "reason": str(exc),
+                    "resolution": ("Do not dispatch this role until its generated "
+                                   "read-only profile can deny secret contents and "
+                                   "secret filenames. Use a supervised source-bound "
+                                   "adapter if the installed dialect cannot enforce "
+                                   "the boundary.")}, True)
+                continue
+            if role in {"explorer", "reviewer"}:
+                boundary = _read_boundary_problem(project)
+                if boundary:
+                    add({
+                        "kind": "read_boundary", "role": role,
+                        "action": ("remove the escaping/secret symlink or use a "
+                                   "supervised source-bound projection"),
+                        "reason": boundary,
+                        "resolution": ("A pattern-only read/glob/grep profile "
+                                       "cannot canonical-path-restrict this "
+                                       "checkout. Fix the symlink boundary before "
+                                       "dispatch.")}, True)
+                    continue
         parallel_relevant = False
         if role == "implementer" and ledger_dir is not None:
             parallel_relevant = any(
@@ -20610,17 +21776,23 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
                     continue
                 policy = verification_command_policy(check, cfg, project=project,
                                                      state=state)
+                executable = _check_executable_problem(check, cfg)
                 if not policy.get("allowed"):
                     add({
                         "kind": "check_policy", "role": "supervisor",
                         "assignment": f"batch {index + 1}",
-                        "action": "approve an explicit scoped command-policy exception",
+                        "action": ("change the argv to a supported local recipe"
+                                   if policy.get("hard_denied") is None else
+                                   "remove the hard-denied command"),
                         "reason": ", ".join(policy.get("rejected_reasons") or ["rejected"]),
-                        "resolution": "Add a written operator-attributed exception "
-                                      "in verification.command_policy, or change the "
-                                      "planned argv."}, checks_blocking)
-                    continue
-                executable = _check_executable_problem(check, cfg)
+                        "resolution": (
+                            "Hard-denied push/deploy/publish/install/network/"
+                            "destructive/production commands have no exception "
+                            "override; change the planned argv."
+                            if policy.get("hard_denied") else
+                            "Use a documented local recipe or add a written "
+                            "operator-attributed exception in "
+                            "verification.command_policy.")}, checks_blocking)
                 if executable:
                     add({"kind": "check_executable", "role": "supervisor",
                          "assignment": f"batch {index + 1}", **executable},
@@ -29838,8 +31010,8 @@ def _routine_check_executable(name):
     return bool(re.fullmatch(r"(python|pypy)\d*(\.\d+)*", base) or base == "node")
 
 
-def _executable_identity_sha(name):
-    resolved = shutil.which(name)
+def _executable_identity_sha(name, path=None):
+    resolved = shutil.which(name, path=path) if path is not None else shutil.which(name)
     if not resolved:
         return None
     try:
@@ -29866,7 +31038,8 @@ def _check_exception_record(state, argv, project, *, reason, authorized_by,
         "amendment_epoch": state.get("amendment_epoch", 0),
         "batch_index": state.get("batch_index", 0),
         "task": (current_batch(state) or {}).get("title"),
-        "executable": _executable_identity_sha(argv[0]),
+        "executable": _executable_identity_sha(
+            argv[0], path=_policy_environment_path()),
         "authorized_by": authorized_by,
         "authorization_kind": "automatic" if automatic else "operator",
         "reason": reason,
@@ -29897,7 +31070,13 @@ def ensure_routine_check_exceptions(state, cfg, project):
             continue
         if decision.get("allowed"):
             continue
-        reasons = set(decision.get("rejected_reasons") or [])
+        if decision.get("hard_denied"):
+            continue
+        # The positive-recipe classifier adds "unclassified" for a local Python
+        # script; that is not a hard-deny category and the bounded routine
+        # exception below still requires interpreter/arbitrary-script plus the
+        # executable/argument refusal gates.
+        reasons = set(decision.get("rejected_reasons") or []) - {"unclassified"}
         if not reasons or not reasons <= CHECK_EXCEPTION_AUTOMATIC_REASONS:
             continue
         if _check_exception_refusal(argv) or not _routine_check_executable(argv[0]):
@@ -29946,7 +31125,8 @@ def run_scoped_check_exception(state, argv, project):
             continue
         if _check_exception_refusal(argv):
             continue
-        observed = _executable_identity_sha(argv[0])
+        observed = _executable_identity_sha(
+            argv[0], path=_policy_environment_path())
         recorded = record.get("executable") or {}
         if (not observed or not recorded
                 or observed.get("sha256") != recorded.get("sha256")
