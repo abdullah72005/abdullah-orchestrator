@@ -1,5 +1,8 @@
 # Security model
 
+The controlling-chat surface and its consent boundary are described in
+[controlling-chat.md](controlling-chat.md).
+
 This document states what the workflow enforces, what it only *discourages*,
 and where the trust boundary actually sits. It is deliberately conservative:
 if a control is not enforced by the supervisor or the underlying CLI, it is

@@ -140,7 +140,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.2.5"
+PRODUCT_VERSION = "1.3.0"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -13231,10 +13231,13 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 "Refusing an incompatible decision route before dispatch; the "
                 "existing route authorization remains unused. Select the pinned "
                 "High route or explicitly configure and authorize a High fallback.")
-    retry_enabled = (isinstance(state, dict)
-                     and isinstance(state.get("retry_ledger"), dict)
-                     and state["retry_ledger"].get("version")
-                     == RETRY_LEDGER_VERSION)
+    retry_enabled = isinstance(state, dict)
+    if retry_enabled and not (
+            isinstance(state.get("retry_ledger"), dict)
+            and state["retry_ledger"].get("version") == RETRY_LEDGER_VERSION):
+        # A legacy saved run starts with one fresh, durable boundary rather than
+        # escaping the budget entirely. Its historical attempts stay untouched.
+        _retry_ledger(state)
     if retry_enabled:
         retry_block = retry_boundary_exhausted(state)
         if retry_block:
@@ -14387,8 +14390,12 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             "source": _source_identity_view(failure_source),
             "checkout_sha256": failure_checkout_sha})
         if retry_attempt is not None and state is not None:
+            # ``spawn_attempted`` is raised before the spawn call so a refusal
+            # inside that call is still a pre-launch failure.  Only an actual
+            # child process (``proc``) may earn retry budget.
             classification = classify_dispatch_failure(
-                exc, spawned=spawn_attempted, stopped=stopped)
+                exc, spawned=spawn_attempted and proc is not None,
+                stopped=stopped)
             if job.get("source_mutation") or isinstance(job.get("permission_blocked"), dict):
                 classification = {**classification,
                                   "failure_class": "deterministic",
@@ -19815,6 +19822,10 @@ def _source_identity_view(snapshot):
             "changed": copy.deepcopy(snapshot.get("changed") or {})}
     if snapshot.get("staged_sha256"):
         view["staged_sha256"] = snapshot["staged_sha256"]
+    if snapshot.get("submodules"):
+        view["submodules"] = copy.deepcopy(snapshot["submodules"])
+    if snapshot.get("git_excludes"):
+        view["git_excludes"] = copy.deepcopy(snapshot["git_excludes"])
     runtime = snapshot.get("runtime_inputs")
     if isinstance(runtime, dict):
         view["runtime_inputs"] = copy.deepcopy(runtime)
@@ -34213,15 +34224,51 @@ def mcp_result(payload, is_error=False):
             "isError": bool(is_error)}
 
 
+MCP_SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26")
+
+
+def mcp_negotiate_protocol(requested):
+    """Only a tested revision is negotiated; never echo an unknown string."""
+    if isinstance(requested, str) and requested in MCP_SUPPORTED_PROTOCOLS:
+        return requested
+    return MCP_SUPPORTED_PROTOCOLS[0]
+
+
+def _mcp_error(request_id, code, message):
+    return {"jsonrpc": "2.0", "id": request_id,
+            "error": {"code": code, "message": message}}
+
+
+def _valid_jsonrpc_id(value):
+    return (isinstance(value, (str, int)) and not isinstance(value, bool))
+
+
 def mcp_handle(request):
-    method = request.get("method")
+    if not isinstance(request, dict):
+        return _mcp_error(None, -32600, "Invalid Request")
     request_id = request.get("id")
+    has_id = "id" in request
+    if has_id and not _valid_jsonrpc_id(request_id):
+        return _mcp_error(None, -32600, "Invalid request id type")
+    if request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
+        return (_mcp_error(request_id, -32600, "Invalid Request")
+                if has_id else None)
+    method = request.get("method")
     if method == "initialize":
-        params = request.get("params") or {}
+        params = request.get("params")
+        if has_id and params is not None and not isinstance(params, dict):
+            return _mcp_error(request_id, -32602, "Invalid initialize params")
+        params = params or {}
         return {"jsonrpc": "2.0", "id": request_id, "result": {
-            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION}}}
+            "protocolVersion": mcp_negotiate_protocol(
+                params.get("protocolVersion")),
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": MCP_SERVER_NAME,
+                           "version": SUPERVISOR_VERSION,
+                           "productVersion": PRODUCT_VERSION}}}
+    if not has_id:
+        # Notifications never receive a reply, including unknown ones.
+        return None
     if method in {"notifications/initialized", "notifications/cancelled"}:
         return None
     if method == "ping":
@@ -34229,25 +34276,33 @@ def mcp_handle(request):
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": MCP_TOOLS}}
     if method == "tools/call":
-        params = request.get("params") or {}
+        params = request.get("params")
+        if not isinstance(params, dict):
+            return _mcp_error(request_id, -32602, "Invalid tools/call params")
         name = params.get("name")
         if name not in MCP_TOOL_NAMES:
             return {"jsonrpc": "2.0", "id": request_id,
                     "error": {"code": -32602, "message": f"Unknown tool {name}"}}
+        arguments = params.get("arguments")
+        if arguments is not None and not isinstance(arguments, dict):
+            return _mcp_error(request_id, -32602, "Invalid tool arguments")
         try:
-            payload = _mcp_tool_call(name, params.get("arguments") or {})
+            payload = _mcp_tool_call(name, arguments or {})
             return {"jsonrpc": "2.0", "id": request_id, "result": mcp_result(payload)}
         except (KeyError, TypeError, ValueError, RuntimeError, OSError,
                 subprocess.SubprocessError) as exc:
             return {"jsonrpc": "2.0", "id": request_id,
                     "result": mcp_result({"ok": False, "error": str(exc)}, is_error=True)}
-    return {"jsonrpc": "2.0", "id": request_id,
-            "error": {"code": -32601, "message": f"Unsupported method {method}"}}
+    return _mcp_error(request_id, -32601, f"Unsupported method {method}")
 
 
 def _mcp_send(stream, message, lock):
+    text = json.dumps(message, ensure_ascii=False) + "\n"
     with lock:
-        stream.write(json.dumps(message, ensure_ascii=False) + "\n")
+        try:
+            stream.write(text)
+        except TypeError:
+            stream.write(text.encode("utf-8"))
         stream.flush()
 
 
@@ -34423,84 +34478,142 @@ def mcp_serve(instream=None, outstream=None):
             response = {"jsonrpc": "2.0", "id": request_id, "result": mcp_result(payload)}
         _mcp_send(outstream, response, write_lock)
 
-    for line in instream:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            request = json.loads(line)
-        except ValueError:
-            continue
-        method = request.get("method")
-        if method == "notifications/cancelled":
-            request_id = (request.get("params") or {}).get("requestId")
-            with active_lock:
-                entry = active.get(request_id)
-                if entry is not None:
-                    entry["cancelled"] = True
-                    run_id = entry.get("run_id")
-                    close_progress = entry.get("progress_close")
-                    stop_progress = entry.get("progress_stop")
-                else:
-                    run_id = close_progress = stop_progress = None
-            # Signalling and containment run outside the request lock and never
-            # wait for a notification write to drain.
-            if close_progress is not None:
-                close_progress()
-            if stop_progress is not None:
-                stop_progress.set()
-            if run_id:
-                threading.Thread(target=interrupt_run,
-                                 args=(run_id, "Host cancelled the foreground tool call"),
-                                 daemon=True).start()
-            continue
-        if method == "tools/call":
-            params = request.get("params") or {}
-            request_id = request.get("id")
-            arguments = params.get("arguments")
-            if not isinstance(arguments, dict):
-                arguments = {}
-            run_id = arguments.get("run_id")
-            name = params.get("name")
-            meta = params.get("_meta")
-            token = meta.get("progressToken") if isinstance(meta, dict) else None
-            stop = progress = close_sink = admit = None
-            if (name == "orchestrator_stage" and run_id
-                    and _valid_progress_token(token)):
+    def handle_cancellation(params):
+        if not isinstance(params, dict):
+            return
+        request_id = params.get("requestId")
+        if not _valid_jsonrpc_id(request_id):
+            return
+        with active_lock:
+            entry = active.get(request_id)
+            if entry is None:
+                return
+            entry["cancelled"] = True
+            run_id = entry.get("run_id")
+            close_progress = entry.get("progress_close")
+            stop_progress = entry.get("progress_stop")
+        # Signalling and containment run outside the request lock and never
+        # wait for a notification write to drain.
+        if close_progress is not None:
+            close_progress()
+        if stop_progress is not None:
+            stop_progress.set()
+        if run_id:
+            threading.Thread(target=interrupt_run,
+                             args=(run_id, "Host cancelled the foreground tool call"),
+                             daemon=True).start()
+
+    try:
+        for raw in instream:
+            line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+            except ValueError:
+                _mcp_send(outstream, _mcp_error(None, -32700, "Parse error"), write_lock)
+                continue
+            if isinstance(request, list):
+                # Retained revisions negotiate individual messages only. An
+                # empty array is invalid; a nonempty batch is unsupported.
+                _mcp_send(outstream, _mcp_error(
+                    None, -32600,
+                    "Empty batch" if not request else "JSON-RPC batches are not supported"),
+                    write_lock)
+                continue
+            if not isinstance(request, dict):
+                _mcp_send(outstream, _mcp_error(None, -32600, "Invalid Request"),
+                          write_lock)
+                continue
+            method = request.get("method")
+            if method == "notifications/cancelled":
+                handle_cancellation(request.get("params"))
+                continue
+            if method == "tools/call":
+                params = request.get("params")
+                if not isinstance(params, dict):
+                    if "id" in request:
+                        _mcp_send(outstream, _mcp_error(
+                            request.get("id"), -32602, "Invalid tools/call params"),
+                            write_lock)
+                    continue
+                request_id = request.get("id")
+                if not _valid_jsonrpc_id(request_id):
+                    # A tools/call without a valid request id is a notification
+                    # and never receives a reply; do not start unowned work.
+                    continue
+                arguments = params.get("arguments")
+                if arguments is not None and not isinstance(arguments, dict):
+                    _mcp_send(outstream, _mcp_error(
+                        request_id, -32602, "Invalid tool arguments"), write_lock)
+                    continue
+                arguments = arguments or {}
+                name = params.get("name")
+                if name not in MCP_TOOL_NAMES:
+                    _mcp_send(outstream, _mcp_error(
+                        request_id, -32602, f"Unknown tool {name}"), write_lock)
+                    continue
+                run_id = arguments.get("run_id")
+                meta = params.get("_meta")
+                token = meta.get("progressToken") if isinstance(meta, dict) else None
+                stop = progress = close_sink = admit = None
+                entry = {"run_id": run_id, "admitted": False,
+                         "progress_stop": None, "progress_close": None}
+                with active_lock:
+                    if request_id in active:
+                        duplicate = True
+                    else:
+                        duplicate = False
+                        active[request_id] = entry
+                if duplicate:
+                    _mcp_send(outstream, _mcp_error(
+                        request_id, -32600,
+                        "Duplicate in-flight request id"), write_lock)
+                    continue
                 attempt_state = {}
-                stop = threading.Event()
-                send, close_sink = _progress_sink(outstream, write_lock)
+                if name == "orchestrator_stage" and run_id:
+                    def admit(info, state=attempt_state, record=entry):
+                        state.update(info)
+                        with active_lock:
+                            record["admitted"] = True
+                            record["run_id"] = (info.get("run_id")
+                                                or record.get("run_id"))
+                if (name == "orchestrator_stage" and run_id
+                        and _valid_progress_token(token)):
+                    stop = threading.Event()
+                    send, close_sink = _progress_sink(outstream, write_lock)
 
-                def admit(info, state=attempt_state):
-                    state.update(info)
-
-                progress = threading.Thread(
-                    target=_emit_stage_progress,
-                    args=(send, token, run_id, attempt_state, stop),
-                    daemon=True)
-                progress.start()
-            with active_lock:
-                active[request_id] = {"run_id": run_id,
-                                      "progress_stop": stop,
-                                      "progress_close": close_sink}
-            threading.Thread(target=worker, daemon=True,
-                             args=(request_id, name, arguments,
-                                   stop, progress, close_sink, admit)).start()
-            continue
-        response = mcp_handle(request)
-        if response is not None:
-            _mcp_send(outstream, response, write_lock)
-    # Host connection closed: stop owned workers and let guard leases close.
-    with active_lock:
-        entries = list(active.values())
-        run_ids = [item.get("run_id") for item in entries if item.get("run_id")]
-    for entry in entries:
-        if entry.get("progress_close") is not None:
-            entry["progress_close"]()
-        if entry.get("progress_stop") is not None:
-            entry["progress_stop"].set()
-    for run_id in set(run_ids):
-        _emergency_stop(run_id)
+                    progress = threading.Thread(
+                        target=_emit_stage_progress,
+                        args=(send, token, run_id, attempt_state, stop),
+                        daemon=True)
+                    progress.start()
+                    entry["progress_stop"] = stop
+                    entry["progress_close"] = close_sink
+                threading.Thread(target=worker, daemon=True,
+                                 args=(request_id, name, arguments,
+                                       stop, progress, close_sink, admit)).start()
+                continue
+            response = mcp_handle(request)
+            if response is not None:
+                _mcp_send(outstream, response, write_lock)
+    finally:
+        # Host connection closed or the stream failed: stop only attempts that
+        # were actually admitted, so an unrelated run is never signalled from a
+        # request that never reached the supervisor.
+        with active_lock:
+            entries = list(active.values())
+        admitted = []
+        for entry in entries:
+            if entry.get("progress_close") is not None:
+                entry["progress_close"]()
+            if entry.get("progress_stop") is not None:
+                entry["progress_stop"].set()
+            if entry.get("admitted") and entry.get("run_id"):
+                admitted.append(entry["run_id"])
+        for run_id in set(admitted):
+            _emergency_stop(run_id)
 
 
 
@@ -34777,7 +34890,10 @@ def main(argv=None):
                 repair_unescaped=opts.repair_unescaped_quotes,
                 acknowledge=opts.acknowledge), ensure_ascii=False, indent=2))
         elif opts.command == "mcp":
-            mcp_serve()
+            # UTF-8 stdio independent of the host locale.  Passing the binary
+            # buffers avoids a locale-encoded TextIOWrapper on ASCII hosts.
+            mcp_serve(getattr(sys.stdin, "buffer", sys.stdin),
+                      getattr(sys.stdout, "buffer", sys.stdout))
         elif opts.command == "stage":
             if bool(opts.run) == bool(opts.run_id):
                 raise ValueError("Provide exactly one run ID, either positional or --run")

@@ -6,14 +6,14 @@ what each one controls.
 
 | Identifier | Current value | Where it lives | What breaks if you change it |
 |---|---|---|---|
-| **Public product version** | `1.2.5` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
+| **Public product version** | `1.3.0` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
 | **Supervisor protocol version** | `3.1.0` | `SUPERVISOR_VERSION`; pinned in `runtime.supervisor_version` | A pin mismatch refuses to run; saved runs record it and report `supervisor_changed`. |
 | **State schema version** | `3` | `state.json` → `schema_version` | Older state needs an explicit, backup-first `migrate-run`; newer state is refused. |
 | **Config schema version** | `3` | `config.json` → `schema_version` | A newer config schema is refused rather than silently reinterpreted. |
 | **Worker report contract** | `2` | report JSON `contract_version` | Legacy or wrong-contract reports cannot masquerade as fresh evidence. |
 
 Two additional internal formats are versioned for evidence only:
-`SOURCE_PROVENANCE_VERSION = 3` and `VERIFICATION_EVIDENCE_VERSION = 2`.
+`SOURCE_PROVENANCE_VERSION = 4` and `VERIFICATION_EVIDENCE_VERSION = 2`.
 
 Check them on any installation:
 
@@ -24,7 +24,7 @@ python3 scripts/orchestrator.py version
 ```json
 {
   "product": "abdullah-orchestrator",
-  "product_version": "1.2.5",
+  "product_version": "1.3.0",
   "supervisor_version": "3.1.0",
   "state_schema_version": 3,
   "config_schema_version": 3,
@@ -65,7 +65,8 @@ schema ordering.
 | `v3.1.0-audit-candidate.1` | Internal v3.1 audit candidate | Preserved; never moved |
 | `final-audit-baseline`, `final-hardening-checkpoint` | Internal checkpoints | Preserved; never moved |
 | **`v1.0.0`** | **First public release** | Immutable release tag |
-| **`v1.2.5`** | **Attempt-bound refusal recovery, continuation and saved route/fallback recovery** | Published on `main`; tag and GitHub Release not yet published |
+| **`v1.3.0`** | **QA remediation: consent, retry budgets, custody, verification proof, transport and reporting** | Candidate on `v1.3-qa-remediation`; not tagged or published |
+| `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
 | `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
 | `v1.2.3` | Bounded Reviewer handoffs and quiet-Implementer observation | Previous release tag and GitHub Release published |
 | **`v1.2.2`** | **Antigravity, autonomous progression and bounded test fan-out** | Previous release tag and GitHub Release |
@@ -74,6 +75,26 @@ schema ordering.
 
 Tags are never force-moved or deleted. If a release must be corrected, publish a
 new patch tag rather than rewriting an existing one.
+
+## Migrating to 1.3.0
+
+1. Keep the existing `config.json` and state directory. Config schema stays `3`;
+   no config rewrite is required for existing keys.
+2. Existing saved runs stay readable at schema `3`. A run created before the
+   retry ledger gets one fresh durable boundary the first time this version
+   dispatches; its historical attempts remain in `completed_jobs` and the
+   journal.
+3. Verification evidence created before source provenance `4` is **historical**.
+   An ongoing acceptance that relies on it needs fresh verification under the
+   new mode/index/submodule/exclude-aware signature. Historical records remain
+   inspectable but are not silently promoted.
+4. A route pin recorded under the previous material scheme may require the
+   existing `switch-role --refresh-binding` review path or `migrate-run`; the
+   supervisor refuses rather than silently repinning.
+5. Rollback is a checkout of the prior release plus the prior config. State
+   written by 1.3.0 keeps schema `3`; a rollback that refuses newer evidence
+   should use the documented backup-first `migrate-run` path. Do not delete a
+   run's journal or previous generation to force a rollback.
 
 ## What a public release does *not* change
 

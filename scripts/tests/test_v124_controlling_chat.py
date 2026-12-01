@@ -1345,7 +1345,7 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         self.assertEqual(state["corrections"], 1)
         self.assertEqual(state["final_verdict"]["verdict"], "approved")
         status = self._mcp("orchestrator_status", {"run_id": self.run_id})
-        self.assertEqual(status["product_version"], "1.2.5")
+        self.assertEqual(status["product_version"], "1.3.0")
         self.assertEqual(status["next_action"], "none")
         self.assertEqual(status["status_line"]["lifecycle"], "complete")
 
@@ -1504,9 +1504,9 @@ class ControllingChatLifecycleTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, str(SRC), "version"],
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout)["product_version"], "1.2.5")
+        self.assertEqual(json.loads(proc.stdout)["product_version"], "1.3.0")
         skill = (SRC.parent.parent / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("Public product version **1.2.5**", skill)
+        self.assertIn("Public product version **1.3.0**", skill)
         contracts = (SRC.parent.parent / "references/contracts.md").read_text(
             encoding="utf-8")
         self.assertIn("status_line", contracts)

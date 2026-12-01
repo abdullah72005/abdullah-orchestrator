@@ -584,6 +584,62 @@ def desktop_setup(python=None, skill=None, config_path=None, distro=None,
     }
 
 
+def register_codex(cli=None, python=None, skill=None, timeout_ms=None,
+                   config_path=None, env=None):
+    """Register and verify the Codex stdio entry twice; never guess a target."""
+    python = str(Path(python or sys.executable).resolve())
+    skill = Path(skill or SKILL).resolve()
+    supervisor = str((skill / "scripts/orchestrator.py").resolve())
+    cli = cli or shutil.which("codex")
+    bound = server_timeout_bound(requested_ms=timeout_ms, config_path=config_path)
+    required_env = {"ABDULLAH_CONFIG": str(effective_config_path(config_path))}
+    manual = ["codex", "mcp", "add", MCP_SERVER_NAME, "--", python,
+              supervisor, "mcp"]
+    result = {"ok": False, "changed": False, "entry": None,
+              "timeout_bound": bound, "required_env": required_env,
+              "manual_command": " ".join(shlex.quote(item) for item in manual),
+              "timeout_remediation": (
+                  f"Set tool_timeout_sec in ~/.codex/config.toml to at least "
+                  f"{int(bound['required_ms'] / 1000)} seconds; the installer "
+                  "does not rewrite unrelated Codex settings.")}
+    if not cli:
+        result["reason"] = "codex CLI not found; use the manual command"
+        return result
+    expected = [python, supervisor, "mcp"]
+
+    def inspect():
+        proc = subprocess.run([cli, "mcp", "get", MCP_SERVER_NAME],
+                              capture_output=True, text=True, check=False,
+                              env=env)
+        return proc, (proc.stdout or "") + (proc.stderr or "")
+
+    before, before_text = inspect()
+    if before.returncode == 0:
+        if all(token in before_text for token in expected):
+            return {**result, "ok": True, "state": "already_registered",
+                    "entry": before_text.strip()}
+        return {**result, "state": "conflict",
+                "reason": ("an existing Codex entry does not match this "
+                           "checkout; inspect and repair it manually"),
+                "observed": before_text.strip()}
+    added = subprocess.run([cli, "mcp", "add", MCP_SERVER_NAME, "--", *expected],
+                           capture_output=True, text=True, check=False, env=env)
+    if added.returncode != 0:
+        return {**result, "state": "add_failed",
+                "reason": (added.stderr or added.stdout or "codex mcp add failed").strip()}
+    first, first_text = inspect()
+    second, second_text = inspect()
+    if (first.returncode != 0 or second.returncode != 0
+            or not all(token in first_text for token in expected)
+            or not all(token in second_text for token in expected)):
+        return {**result, "state": "unverified",
+                "reason": ("registration could not be verified twice after "
+                           "adding it; inspect `codex mcp get`"),
+                "observed": first_text.strip()}
+    return {**result, "ok": True, "changed": True, "state": "registered",
+            "entry": second_text.strip()}
+
+
 def install(argv=None):
     parser = argparse.ArgumentParser(description="Install Abdullah Orchestrator on WSL")
     parser.add_argument("--no-claude", action="store_true", help="Skip the Claude Code discovery link")
@@ -622,34 +678,29 @@ def install(argv=None):
             continue
         link.symlink_to(SKILL, target_is_directory=True)
         print("Installed:", link, "->", SKILL)
-    cfg = Path.home() / ".config/abdullah-orchestrator/config.json"
+    cfg = Path(effective_config_path()).expanduser()
     if not cfg.exists():
         cfg.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SKILL / "scripts/config.example.json", cfg)
         os.chmod(cfg, 0o600)
-        print("Created editable model config:", cfg)
+        print("Created editable model config:", redact_diagnostic(cfg))
     else:
         print("Preserved existing model config:",
               redact_diagnostic(cfg))
     if opts.register_codex:
-        codex = shutil.which("codex")
-        if not codex:
-            print("Codex CLI not found; register manually with:", file=sys.stderr)
+        result = register_codex(timeout_ms=opts.timeout_ms)
+        if result["ok"]:
+            print(("Registered" if result["changed"] else "Already registered")
+                  + " Codex MCP server:", MCP_SERVER_NAME)
         else:
-            existing = subprocess.run([codex, "mcp", "get", MCP_SERVER_NAME],
-                                      capture_output=True, text=True, check=False)
-            if existing.returncode == 0:
-                print("Codex MCP server already registered:", MCP_SERVER_NAME)
-            else:
-                added = subprocess.run(
-                    [codex, "mcp", "add", MCP_SERVER_NAME, "--",
-                     sys.executable, str(SKILL / "scripts/orchestrator.py"), "mcp"],
-                    capture_output=True, text=True, check=False)
-                if added.returncode != 0:
-                    raise RuntimeError("Codex MCP registration failed: " +
-                                       redact_diagnostic(
-                                           (added.stderr or added.stdout).strip()))
-                print("Registered Codex MCP server:", MCP_SERVER_NAME)
+            print("Codex registration was not completed:",
+                  redact_diagnostic(result.get("reason")), file=sys.stderr)
+            print("Manual command:", result["manual_command"], file=sys.stderr)
+            if result.get("observed"):
+                print("Observed entry:", redact_diagnostic(result["observed"]),
+                      file=sys.stderr)
+        print("Codex timeout:", result["timeout_remediation"])
+        print("Codex environment:", result["required_env"])
     if opts.register_claude:
         result = register_claude()
         print(("Registered" if result["changed"] else "Already registered") +

@@ -1,0 +1,82 @@
+# Controlling chat and consent
+
+The controlling chat is the single conversation that starts a run and follows its
+saved continuation. It is a presentation and relay surface, not an authority
+surface. This page states how a chat drives a run, which actions require a human,
+and where the trust boundary sits.
+
+## One turn, one current action
+
+- `orchestrator_stage` runs exactly one foreground stage attempt. The host shows
+  its own running indicator; the chat announces the agent, task and expected
+  output before the call.
+- Every stage, status, recap and recovery result carries one `next_action` and a
+  typed `decision` with a stable reason code and prerequisites. Callers take that
+  action instead of inventing one.
+- `outcome` describes the attempt; `status` describes the run. A completed
+  attempt may leave the run running with a queued next stage.
+- `next_action=orchestrator_status` means observe the live attempt, never dispatch
+  a second stage. `orchestrator_stage` is also refused while a live attempt owns
+  the run.
+- Routine corrections, verification, review and acceptance need no approval. Do
+  not wrap several stages in one call.
+
+## Consent gates and who can pass them
+
+| Gate | Created by | Accepted only by |
+|---|---|---|
+| Explicit plan consultation | `plan_approval=true` at start | Interactive operator: `approve-plan <run> --confirm approve-plan:<run>` |
+| Imported handoff | `approved_handoff` + `authorize_handoff` | The same protected operator confirmation |
+| Worker/host fallback | A real failed dispatch | Interactive operator: `approve-fallback` / `approve-worker-fallback` |
+| Sensitive route change | Route authorization request | Interactive operator: `authorize-route` / `switch-role` |
+
+`orchestrator_consult` presents the proposal and records the user's verbatim
+reply as discussion. A coordinator-supplied `response`, `decision`, `actor` or
+tool argument carries **zero** human authority. The tool cannot advance a gate,
+and its MCP schema has no `decision` field.
+
+The trust boundary is the operator's control of the interactive terminal and the
+OS account. A confirmation token typed by the operator in that terminal is
+accepted; a token pasted from a model, a same-user process that allocates its own
+TTY, or a fabricated transcript is a residual same-user risk, not a supported
+consent route. MCP elicitation is not implemented for any supported client, so
+the terminal path is the only supported consent path. The server does not
+advertise an elicitation capability.
+
+Approvals are persisted with the run, checkout identity, lease ID, approval kind,
+proposal digest, plan revision and amendment epoch. A material amendment
+invalidates older approvals and returns the run to consultation. An imported
+handoff stays at `awaiting_plan_approval` with `confirmed: false` until the
+protected terminal approval runs.
+
+## Retry and recovery
+
+- A versioned retry ledger records attempts by phase, batch, plan revision,
+  amendment epoch and lane.
+- An attempt is reserved under the run lock before launch. A reserved attempt
+  that never launched is recovered, not duplicated.
+- At most one automatic redispatch is allowed after a proven-stopped transient
+  failure with intact source. Deterministic failures get none. Polling, resume, a
+  new job ID or changed wording cannot reset the budget.
+- An exhausted boundary blocks before dispatch and before an Architect
+  acceptance call, and names the material replan or operator-scoped reset that
+  would open a fresh boundary.
+
+## Pause, restart and reconnect
+
+- Interrupt, attach and resume preserve an unanswered gate.
+- After a host-ended turn, reattach with `orchestrator_runs` then
+  `orchestrator_status`, and take the returned action.
+- Silence is not evidence of failure. Observe the same attempt within its
+  configured deadline; use `interrupt`/`reconcile` only through their typed
+  results.
+- A completed run is historical. Its recap names the durable last stage and
+  drops resolved outstanding items.
+
+## CLI and MCP parity
+
+`orchestrator_status` and the CLI `status` expose the same next-action fields.
+Protected approval commands are human-only and deliberately absent from the MCP
+tool list. `orchestrator_stage`, `status`, `recap`, `runs`, `interrupt`,
+`reconcile` and `resume` are ordinary model-callable workflow tools; they cannot
+grant consent.
