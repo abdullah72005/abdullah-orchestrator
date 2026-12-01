@@ -548,7 +548,8 @@ class ControlTests(unittest.TestCase):
             "    sys.exit(0)\n"
             "print(json.dumps({'type':'text','sessionID':'ses_rate', "
             "'part':{'type':'text','text':'checkpointed'}}))\n"
-            "sys.stderr.write('429 rate limit\\n')\n"
+            "print(json.dumps({'type':'error','sessionID':'ses_rate',"
+            "'error':{'status':429,'message':'rate limit exceeded'}}))\n"
             "sys.exit(2)\n")
         fake.chmod(0o755)
         (self.project / "app.py").write_text("value = 99\n")
