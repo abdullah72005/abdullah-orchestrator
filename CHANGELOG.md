@@ -1031,6 +1031,7 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
+[1.3.0]: docs/release-evidence/v1.3.0/README.md
 [Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
 [1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
 [1.2.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4

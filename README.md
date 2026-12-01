@@ -7,7 +7,7 @@
 <p align="center"><strong>Strong-model decisions. Cost-conscious execution. Independent verification. One controlling conversation.</strong></p>
 
 <p align="center">
-  <a href="CHANGELOG.md#125--2026-12-01"><img alt="Release v1.3.0" src="https://img.shields.io/badge/release-v1.3.0-2f6f4e"></a>
+  <a href="CHANGELOG.md#130--2026-12-01"><img alt="Release v1.3.0" src="https://img.shields.io/badge/release-v1.3.0-2f6f4e"></a>
   <a href="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab"></a>
   <a href="#requirements"><img alt="Runtime: standard library only" src="https://img.shields.io/badge/runtime-stdlib%20only-4b5563"></a>
@@ -147,11 +147,13 @@ python3 scripts/install_wsl.py --register-codex
 The `v1.3-qa-remediation` branch carries the v1.3.0 candidate. The latest tagged release remains
 [`v1.2.4`](https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4);
 check it out for a reproducible tagged install, or install from `main` for the
-latest state. If you install from `main`, record `git rev-parse HEAD` so you can
-return to the exact commit you validated.
+latest state. The original public release is the
+[`v1.0.0` tree](https://github.com/abdullah72005/abdullah-orchestrator/tree/v1.0.0).
+If you install from `main`, record `git rev-parse HEAD` so you can return to the
+exact commit you validated.
 
 The v1.3.0 candidate changes, review and evidence are in
-[CHANGELOG.md](CHANGELOG.md#125--2026-12-01); historical v1.2.4, v1.2.3, v1.2.2
+[CHANGELOG.md](CHANGELOG.md#130--2026-12-01); historical v1.2.4, v1.2.3, v1.2.2
 and the v1.2.1 Batch 01 evidence remain in the same changelog and in
 [docs/release-evidence/verified-parallel-orchestration/](docs/release-evidence/verified-parallel-orchestration/README.md).
 

@@ -32,6 +32,38 @@ do not treat CI as a replacement for that local gate. A documentation-only
 follow-up needs documentation/version checks plus proof that the tested
 code/test tree is byte-identical.
 
+## 1a. v1.3.0 QA-remediation candidate
+
+The v1.3.0 candidate was verified on the `v1.3-qa-remediation` branch against
+baseline `564ce71ac12c06b92cd2fd8f2b1d6ba1afb72cf7`. The per-item closure table
+is [docs/release-evidence/v1.3.0/qa-closure.md](docs/release-evidence/v1.3.0/qa-closure.md);
+raw command summaries and digests are in the same directory.
+
+Coverage added by this batch:
+
+- `test_v13_ws1_authority.py` — protected consent, handoff confirmation,
+  reviewer/architect report validity, typed decisions and retry budgets.
+- `test_v13_ws2_custody.py` — boot/pid ownership, fail-closed signalling,
+  bounded locks, adoption races, corrupt/previous-generation state, journal
+  concurrency, file modes and scoped worktree cleanup.
+- `test_v13_ws3_verification.py` — positive recipes, hard denies, executable
+  identity, source mode/index/submodule/exclude identity, disposable outputs,
+  Docker attestation, read-only secret denies and credential scrubbing.
+- `test_v13_ws4_transport.py` — transport remedy separation, bounded reports,
+  finding forwarding and delimiting, adapter error classes, exact executable,
+  route semantic equivalence and completed-recap cleanup.
+- `test_v13_ws5_mcp_release.py` — UTF-8 MCP framing, revision negotiation,
+  malformed/batch/notification handling, request-ID collisions, installer
+  verification and release identity.
+
+The offline lifecycle fixture (`test_v124_controlling_chat.py`) exercises plan,
+implement, local verification, Reviewer, one Architect correction, fresh review
+and acceptance. Explicit gates, exhausted recovery, corrupt custody, one
+parallel writer, compact transport and stale verification refusal have separate
+fixtures. Live paid routes, deployment, real Docker pulls, Windows desktop and
+host-mediated MCP elicitation are **not** covered and remain release-evidence
+limits.
+
 **Reviewer packet proof (v1.2.2 repair).** `test_v122_reviewer_packet_proof.py`
 builds a disposable linked worktree, records a real writer delta, runs a
 representative three-check verification record, and exercises the effective

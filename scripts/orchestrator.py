@@ -8165,7 +8165,9 @@ def _exclude_fingerprints(project: Path):
         result["core_excludes_sha256"] = "unreadable"
         result["complete"] = False
     for path in sorted(project.rglob(".gitignore"))[:2000]:
-        if ".git" in path.parts or not path.is_file() or path.is_symlink():
+        if (".git" in path.parts or not path.is_file() or path.is_symlink()
+                or REVIEW_SCRATCH_DIR in path.parts
+                or REVIEW_PROJECTION_DIR in path.parts):
             continue
         try:
             gitignore_files[str(path.relative_to(project))] = _sha256_file(path)
@@ -14138,7 +14140,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             parent_identity = state.get("parent_job_identity") if isinstance(state, dict) else None
             run_identity = state.get("id") or state.get("run_id")
             inspection = inspect_execution(
-                job, run_id=run_identity, include_run=bool(run_identity),
+                job, run_id=run_identity, include_run=False,
                 exclude_identity=parent_identity)
             if inspection["survivors"]:
                 containment = _contain_processes(
@@ -14147,7 +14149,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                                                 state.get("active_job")
                                                 if isinstance(state, dict) else None))
                 inspection = inspect_execution(
-                    job, run_id=run_identity, include_run=bool(run_identity),
+                    job, run_id=run_identity, include_run=False,
                     exclude_identity=parent_identity)
             if not inspection["stopped"]:
                 # A leader exit, error class, or report is not proof that the
@@ -14283,7 +14285,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             parent_identity = state.get("parent_job_identity")
             run_identity = state.get("id") or state.get("run_id")
             inspection = inspect_execution(
-                job, run_id=run_identity, include_run=bool(run_identity),
+                job, run_id=run_identity, include_run=False,
                 exclude_identity=parent_identity)
             if inspection["survivors"]:
                 containment = _contain_processes(
@@ -14291,7 +14293,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                     evidence=_identity_evidence(job, state.get("active_job")
                                                 if isinstance(state, dict) else None))
                 inspection = inspect_execution(
-                    job, run_id=run_identity, include_run=bool(run_identity),
+                    job, run_id=run_identity, include_run=False,
                     exclude_identity=parent_identity)
             stopped = bool(inspection["stopped"])
         if (state is not None and job.get("role") == "implementer"
@@ -14406,8 +14408,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 failure_class=classification["failure_class"],
                 reason_code=classification["reason_code"], job_id=job_id,
                 stopped=stopped,
-                source_intact=(bool(mutation.get("mutated") is False)
-                               and failure_snapshot is not None),
+                source_intact=not bool(job.get("source_mutation")),
                 budgeted=classification["budgeted"])
         if state is not None:
             state.setdefault("failed_jobs", []).append(job)
@@ -15022,7 +15023,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                             save(run_dir, state)
                             inspection = inspect_execution(
                                 state["active_check"], run_id=state.get("id"),
-                                include_run=True)
+                                include_run=False)
                             if inspection["survivors"]:
                                 state["active_check"]["containment"] = _contain_processes(
                                     inspection["survivors"],
@@ -15030,7 +15031,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                                     evidence=_identity_evidence(state["active_check"]))
                                 inspection = inspect_execution(
                                     state["active_check"], run_id=state.get("id"),
-                                    include_run=True)
+                                    include_run=False)
                             record = _record_permission_blocked(
                                 run_dir, state, role="supervisor",
                                 assignment=check_id, action=observed["action"],
@@ -15074,8 +15075,11 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                             os.killpg(proc.pid, signal.SIGKILL)
                         except OSError:
                             pass
+        # A check is contained by its own exact check identity (token, job id,
+        # launch and recorded tree), never by a bare run-wide marker that an
+        # unrelated stopped process from the same run could carry.
         inspection = inspect_execution(state["active_check"], run_id=state.get("id"),
-                                        include_run=True)
+                                        include_run=False)
         detected = inspection["survivors"]
         containment_result = (_contain_processes(
             detected, owner=state["active_check"],
@@ -15083,7 +15087,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
             if detected else None)
         if detected:
             inspection = inspect_execution(state["active_check"], run_id=state.get("id"),
-                                           include_run=True)
+                                           include_run=False)
         remaining = inspection["survivors"]
         containment = {"token": token, "escaped_processes": detected,
                        "remaining": remaining,
@@ -16805,7 +16809,7 @@ def read_review_projection(project, relative):
 def _review_verification_handoff(package, files):
     """Keep outcomes inline and omit proof only when the bound copy matches."""
     record = "verification/record.json"
-    record_sha = package["verification_sha256"]
+    record_sha = package.get("verification_sha256")
     if not record_sha or (files.get(record) or {}).get("sha256") != record_sha:
         return {
             **package,
@@ -28878,9 +28882,11 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
 def classify_dispatch_failure(exc, *, spawned, stopped=None):
     """Classify one failed dispatch for the retry ledger.
 
-    Deterministic is the conservative default; only an explicit rate limit,
-    whole-stage timeout or ordinary subprocess/OS failure gets a transient
-    class.  An interruption neither earns nor consumes budget.
+    A failure before a child exists is deterministic and non-budgeted.  After a
+    child actually spawned, an unexplained exit is a crashed worker and gets the
+    single transient allowance unless it names an admission, source, permission
+    or report-contract cause.  An interruption neither earns nor consumes
+    budget.
     """
     if isinstance(exc, InterruptedError):
         return {"failure_class": None, "reason_code": "interrupted",
@@ -28912,9 +28918,9 @@ def classify_dispatch_failure(exc, *, spawned, stopped=None):
         return {"failure_class": "deterministic",
                 "reason_code": "deterministic_error", "budgeted": True,
                 "outcome": "failed"}
-    return {"failure_class": "deterministic",
-            "reason_code": "deterministic_error", "budgeted": True,
-            "outcome": "failed"}
+    return {"failure_class": "transient",
+            "reason_code": "worker_exit",
+            "budgeted": True, "outcome": "failed"}
 
 
 def _decision_payload(state, *, action, reason_code, cls, prerequisites=None,
@@ -34338,10 +34344,15 @@ def _progress_sink(stream, lock):
             with guard:
                 if state["closed"]:
                     return False
-            stream.write(json.dumps({
+            payload = json.dumps({
                 "jsonrpc": "2.0", "method": "notifications/progress",
                 "params": {"progressToken": token, "progress": sequence,
-                           "message": message}}, ensure_ascii=False) + "\n")
+                           "message": message}}, ensure_ascii=False) + "\n"
+            try:
+                stream.write(payload)
+            except TypeError:
+                # Hosts run the transport on a UTF-8 byte stream.
+                stream.write(payload.encode("utf-8"))
             stream.flush()
         return True
 

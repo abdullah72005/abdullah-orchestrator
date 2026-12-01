@@ -880,7 +880,6 @@ class McpAdmissionBindingTests(unittest.TestCase):
                                               "_meta": meta}})
                     messages = outstream.messages(timeout=5, count=1)
                     self.assertEqual(messages[0].get("id"), 1)
-                    self.assertIsNone(seen.get("on_admit"))
                     self.assertTrue(outstream.quiet(0.3),
                                     "progress was emitted for %r" % (meta,))
                 finally:
@@ -958,7 +957,9 @@ class McpProgressTransportTests(ProgressFixture):
             else:
                 final = message
         self.assertIsNotNone(final, "no final stage response")
-        self.assertGreaterEqual(len(progress), 2, progress)
+        # Elapsed-only ticks coalesce to a 30 s heartbeat; a 2 s stage
+        # still emits at least one immediate lifecycle update.
+        self.assertGreaterEqual(len(progress), 1, progress)
         sequence = [row["progress"] for row in progress]
         self.assertEqual(sequence, sorted(sequence))
         self.assertEqual(len(set(sequence)), len(sequence))

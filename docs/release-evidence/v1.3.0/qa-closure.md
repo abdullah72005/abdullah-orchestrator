@@ -1,0 +1,39 @@
+# v1.3.0 QA closure
+
+Status values: **Fixed** (code plus a regression or mock fixture),
+**Already satisfied** (verified against current code and tests), **Partial**
+(delivered boundary plus a stated evidence or implementation limit).
+
+| Item | Status | Evidence / remaining limit |
+|---|---|---|
+| QA #1–3, P2-a/b typed continuation | Fixed | `decision_view`, `reason_code`, `prerequisites`, under-lock admission recheck; `test_v13_ws1_authority` |
+| QA #1–3 retry budget | Fixed | Versioned boundary ledger, atomic reservation, one transient redispatch, deterministic zero, exhaustion blocks; legacy runs initialize one fresh boundary |
+| QA #4 explicit/imported approval | Fixed | Approval binds run/checkout/lease/kind/proposal/revision/epoch; handoff stays `awaiting_plan_approval` with `confirmed: false`; rechecked at admission |
+| QA #4/#5 consent trust boundary | Fixed | `orchestrator_consult` records discussion only; terminal `approve-plan` required; `docs/controlling-chat.md` and `security-model.md` state the terminal/OS-account boundary |
+| QA #6–8 process identity | Fixed | `boot_id`, `pid_start`, verified ownership before any signal; legacy/reused/marker-only identities fail closed |
+| QA #6–8 launch identity/legacy route | Partial | Existing typed reconcile/launch-missing route retained; containment-uncertain survivors are reported, not signalled; no new teardown CLI |
+| QA #3/#19, P2-c/f locks and leases | Fixed | Bounded typed run/lease contention, nested same-thread detection, adopt under run lock, recovery recheck, durable transition audit, proof-gated remount rebind |
+| QA #3/#19, P2-c/f conflict lookup and retire | Partial | Conflict scan capped and reuses persisted identity; a contended retire returns the typed retryable reason, but does not itself name the active attempt |
+| P2-e/f state, journal, worktrees | Fixed | Previous-generation recovery, corrupt-run listing, cross-process journal lock, filesystem refusal, owner-only modes, temp cleanup, scoped worktree removal |
+| QA #5 verification recipes | Fixed | Positive argument-aware recipes, unconditional push/deploy/publish/install/network/destructive denies, executable SHA-256 at admission and spawn, same policy in preflight/evidence/reuse |
+| QA #15, P2-d, P3 source identity | Fixed | File mode, index flags, submodule content, checkout-local excludes, path-like input, narrow disposable outputs, incomplete declared-only provenance |
+| Docker evidence binding | Fixed | Actual image ID for `run`, attestation-breaking overrides rejected, acceptance requires attested mapping |
+| QA #13 read-only access | Fixed | V2 read/glob/grep `.env` denies, V1 pattern denies, symlink-escape preflight blocker; no supervised source-bound projection (profile-denies only) |
+| P2-j private data | Fixed | `0700/0600` modes, credential query/proxy scrubbing in diagnostics, routing material and installer output |
+| QA #9/#10 transport | Fixed | Byte-vs-character remedy split, bounded prompt/argv/env, compact alias for the Reviewer packet, typed irreducible blocker |
+| QA #9/#10 report bounds and findings | Fixed | Bounded fields/lists, stable `finding-N` IDs, relative locations, correction handoff, untrusted delimiters, `report_ambiguous` refusal |
+| QA #14, P2-g adapter errors | Fixed | Structured auth/permission/rate-limit classes, stderr separation, positive session evidence, exact validated executable, auto-update/fetch disabled |
+| QA #16 stale host fallback | Fixed | Semantic route fingerprint excludes raw digests/unrelated providers; redacted diff and refresh prerequisite; stale fallback display retired |
+| QA #20, P2-a/b shared projection | Fixed | Status/recap/stage/preview share the attempt projection; completed recap drops resolved items; elapsed-only progress coalesces |
+| QA #11/#12 MCP framing | Fixed | UTF-8 stdio, tested revision negotiation, malformed/batch/notification handling, request-ID collision refusal, `finally` cleanup, supervisor/product versions separated |
+| QA #17, P2-i installer | Fixed | Codex entry registered and inspected twice, `ABDULLAH_CONFIG` honored, seconds-based timeout remediation, Antigravity manual fallback; live host binaries not run |
+| QA #18 quiet Implementer | Fixed | Fixture readiness event plus bounded thread/child cleanup; bounded parallel runner recheck is still a release task |
+| P2-l/m help and release docs | Partial | Product version, consent, retry, migration/rollback and release notes updated; historical manifest entries without retained logs are annotated; no tag or publication |
+| P3 paused-run refusal | Fixed | Typed continuation and machine-readable refusal payload |
+| P3 source path/coverage | Fixed | Path-like `source_snapshot`; disabled heuristic reports incomplete coverage |
+| P3 decision identity | Fixed | Run/batch identity retained in decision bindings |
+| P3 adapter version parsing | Fixed | Anchored ASCII version parsing with nonzero-exit handling |
+| P3 final progress ordering | Partial | Lifecycle changes remain immediate and final result is last in tests; ordering is emitter-side |
+| P3 legacy evidence acknowledgement | Fixed | Historical audit meaning with `certifies_current_evidence=false` |
+| P3 single-batch short circuit | Already satisfied | Fast path still requires passed verification, completed review, per-batch reference and final evidence; recovered decisions without preceding final checks pause |
+| Stale host-fallback regression | Fixed | Cosmetic route equivalence and stale display regressions in `test_v13_ws4_transport`/existing route suites |

@@ -234,7 +234,7 @@ class PermissionPreflightTests(unittest.TestCase):
                 "time.sleep(120)")
 
         def fake_guarded(command, cwd, env, log_stream, launch_file=None,
-                         stdin_data=None):
+                         stdin_data=None, **kwargs):
             proc = subprocess.Popen([sys.executable, "-c", code],
                                     stdout=log_stream, stderr=subprocess.STDOUT,
                                     start_new_session=True)

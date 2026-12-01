@@ -44,3 +44,21 @@ PYTHONPATH=scripts:scripts/tests python3 -m unittest \
 
 Results and raw log digests are recorded in `results.txt` and `SHA256SUMS.txt`
 when the final candidate is verified.
+
+## Historical manifest check
+
+Every retained handoff manifest under `docs/agent-handoffs/orchestrator-v3-1/evidence/`
+was re-hashed against the files actually present in this checkout. No present
+file mismatched. Twelve entries name logs that are not retained:
+
+- `aor31/deadline-python310.log`
+- `aor31-final-architect/review04-contracts.log`, `review04-focused.log`, `review04-v2.log`
+- `aor31-review-r01/review01-focused.log`
+- `aor31-review-r02/review02-focused.log`, `review02-v2.log`
+- `aor31-review-r03/review03-focused.log`, `review03-v2.log`
+- `e2e-review-recovery/baseline-focused.log`
+- `e2e-review-recovery-final-architect/focused.log`
+- `e2e-review-recovery-review-r01/focused.log`
+
+A reproducibility claim therefore covers only the files present. The missing
+logs are annotated here and were not recreated or backfilled.
