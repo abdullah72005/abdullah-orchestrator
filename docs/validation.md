@@ -23,7 +23,7 @@ python3 -m unittest discover -s scripts/tests
 
 **Validation policy.** The 870-test row above is historical baseline evidence
 for base `7c050ee` on Python 3.10.12 and CI 3.10/3.12/3.13; it is not a result
-of the current candidate. During development, run directly affected tests,
+of the current release. During development, run directly affected tests,
 negative cases and fast compile/config/link checks; expand to integration
 modules when state, recovery, billing, grants, verification authority or
 cross-module behavior changes. Run **one complete local suite** on the exact
@@ -32,9 +32,9 @@ do not treat CI as a replacement for that local gate. A documentation-only
 follow-up needs documentation/version checks plus proof that the tested
 code/test tree is byte-identical.
 
-## 1a. v1.3.0 QA-remediation candidate
+## 1a. v1.3 QA-remediation release
 
-The v1.3.0 candidate was verified on the `v1.3-qa-remediation` branch against
+The v1.3 release was verified on the `v1.3-qa-remediation` branch against
 baseline `564ce71ac12c06b92cd2fd8f2b1d6ba1afb72cf7`. The per-item closure table
 is [docs/release-evidence/v1.3.0/qa-closure.md](docs/release-evidence/v1.3.0/qa-closure.md);
 raw command summaries and digests are in the same directory.
@@ -91,7 +91,7 @@ coverage map is
 serial runner in CI; the opt-in parallel helper is a developer diagnostic, not
 the gate.
 
-On the tested candidate `f26ce2c` (tree `991590311199020bbd361186a33915f7b1927a61`),
+On the tested revision `f26ce2c` (tree `991590311199020bbd361186a33915f7b1927a61`),
 Python 3.10.12 with a scrubbed PATH (no host `pytest`) ran the deterministic
 suite as **589 tests in 903.6 s** (7 skips, exit 0), the restored job as
 **24 tests in 425.5 s** (exit 0) and reused the unchanged correction-03

@@ -6,12 +6,16 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [1.3.0] — 2026-12-01
 
-**Candidate on the `v1.3-qa-remediation` branch; not tagged or published.** Public
-product version is `1.3.0`. Internal identifiers are unchanged except source
-identity provenance, which advances to `4` because file mode, index flags,
-submodules and checkout-local excludes now participate in the signature:
-supervisor protocol `3.1.0`, state/config schema `3`, worker report contract `2`,
-verification evidence `2`.
+**Published as the `v1.3` tag and GitHub Release, and on `main`.** The changelog
+section tracks `PRODUCT_VERSION` `1.3.0`; the public release label is `v1.3`.
+Internal identifiers
+are unchanged except source identity provenance, which advances to `4` because
+file mode, index flags, submodules and checkout-local excludes now participate
+in the signature: supervisor protocol `3.1.0`, state/config schema `3`, worker
+report contract `2`, verification evidence `2`.
+
+Release evidence is recorded in
+[docs/release-evidence/v1.3.0/README.md](docs/release-evidence/v1.3.0/README.md).
 
 ### Consent and continuation
 
@@ -1045,9 +1049,9 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[1.3.0]: docs/release-evidence/v1.3.0/README.md
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
-[1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3...main
+[1.3.0]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3
+[1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...v1.3
 [1.2.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4
 [1.2.3]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.3
 [1.2.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.2

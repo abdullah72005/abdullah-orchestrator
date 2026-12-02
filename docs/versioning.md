@@ -65,16 +65,17 @@ schema ordering.
 | `v3.1.0-audit-candidate.1` | Internal v3.1 audit candidate | Preserved; never moved |
 | `final-audit-baseline`, `final-hardening-checkpoint` | Internal checkpoints | Preserved; never moved |
 | **`v1.0.0`** | **First public release** | Immutable release tag |
-| **`v1.3.0`** | **QA remediation: consent, retry budgets, custody, verification proof, transport and reporting** | Candidate on `v1.3-qa-remediation`; not tagged or published |
-| `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
+| **`v1.3`** | **QA remediation: consent, retry budgets, custody, verification proof, transport and reporting** | Release tag and GitHub Release published |
 | `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
+| `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
 | `v1.2.3` | Bounded Reviewer handoffs and quiet-Implementer observation | Previous release tag and GitHub Release published |
 | **`v1.2.2`** | **Antigravity, autonomous progression and bounded test fan-out** | Previous release tag and GitHub Release |
 | `v1.2.1` | Verified parallel orchestration | Historical; published on `main` without a tag |
 | `v1.2.0` | Workflow and review-evidence release candidate | Historical local candidate; never moved |
 
-Tags are never force-moved or deleted. If a release must be corrected, publish a
-new patch tag rather than rewriting an existing one.
+The `v1.3` tag and GitHub Release identify this release; `PRODUCT_VERSION`
+remains `1.3.0`. Tags are never force-moved or deleted. If a release must be
+corrected, publish a new patch tag rather than rewriting an existing one.
 
 ## Migrating to 1.3.0
 

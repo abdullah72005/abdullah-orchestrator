@@ -7,7 +7,7 @@
 <p align="center"><strong>Strong-model decisions. Cost-conscious execution. Independent verification. One controlling conversation.</strong></p>
 
 <p align="center">
-  <a href="CHANGELOG.md#130--2026-12-01"><img alt="Release v1.3.0" src="https://img.shields.io/badge/release-v1.3.0-2f6f4e"></a>
+  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3"><img alt="Release v1.3" src="https://img.shields.io/badge/release-v1.3-2f6f4e"></a>
   <a href="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab"></a>
   <a href="#requirements"><img alt="Runtime: standard library only" src="https://img.shields.io/badge/runtime-stdlib%20only-4b5563"></a>
@@ -144,15 +144,15 @@ cd abdullah-orchestrator
 python3 scripts/install_wsl.py --register-codex
 ```
 
-The `v1.3-qa-remediation` branch carries the v1.3.0 candidate. The latest tagged release remains
-[`v1.2.4`](https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4);
+The latest tagged release is
+[`v1.3`](https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3);
 check it out for a reproducible tagged install, or install from `main` for the
 latest state. The original public release is the
 [`v1.0.0` tree](https://github.com/abdullah72005/abdullah-orchestrator/tree/v1.0.0).
 If you install from `main`, record `git rev-parse HEAD` so you can return to the
 exact commit you validated.
 
-The v1.3.0 candidate changes, review and evidence are in
+The v1.3 release changes, review and evidence are in
 [CHANGELOG.md](CHANGELOG.md#130--2026-12-01); historical v1.2.4, v1.2.3, v1.2.2
 and the v1.2.1 Batch 01 evidence remain in the same changelog and in
 [docs/release-evidence/verified-parallel-orchestration/](docs/release-evidence/verified-parallel-orchestration/README.md).
@@ -877,7 +877,7 @@ part of this v1.2.0 list.
 
 ## Tested behavior
 
-**v1.3.0 candidate (offline, no model calls):** the QA remediation batch is
+**v1.3 release (offline, no model calls):** the QA remediation batch is
 recorded in [CHANGELOG.md](CHANGELOG.md#130--2026-12-01) and in the local
 Architect report. Focused checks cover typed continuation, durable retry
 budgets, protected plan/handoff consent, process and lease custody, positive
@@ -1052,7 +1052,7 @@ Reporting: [SECURITY.md](SECURITY.md).
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom → cause → exact recovery command |
 | [docs/versioning.md](docs/versioning.md) | Public release vs supervisor, schema and contract versions |
 | [docs/validation.md](docs/validation.md) | Test evidence, E2E milestone, explicit non-claims |
-| [CHANGELOG.md](CHANGELOG.md) | v1.3.0 candidate changes, review, evidence and historical release notes |
+| [CHANGELOG.md](CHANGELOG.md) | v1.3 release changes, review, evidence and historical release notes |
 | [docs/release-evidence/verified-parallel-orchestration/](docs/release-evidence/verified-parallel-orchestration/README.md) | v1.2.1 Batch 01 acceptance evidence and measurements (historical) |
 | [docs/release-evidence/live-progress/](docs/release-evidence/live-progress/README.md) | Follow-up live-progress evidence, desktop fixture and operator steps |
 | [docs/controlling-chat.md](docs/controlling-chat.md) | One-turn continuation, consent gates and the operator trust boundary |
@@ -1064,13 +1064,13 @@ Reporting: [SECURITY.md](SECURITY.md).
 ## Project status
 
 > [!IMPORTANT]
-> **Project status — v1.3.0 candidate on `v1.3-qa-remediation`.** Codex + OpenCode V2 is
+> **Project status — v1.3 released.** Codex + OpenCode V2 is
 > the primary route; Codex + OpenCode Go end-to-end execution and
 > interrupted-run recovery are demonstrated. OpenCode V1 remains experimental.
 > Claude Code has passed installed-CLI registration and a headless
 > fixture-backed planning stage, and the Windows Codex desktop with a WSL agent
 > completed planning and implementation through the disposable supervisor.
-> **v1.3.0** makes consent explicit and durable, budgets retries by logical
+> **v1.3** makes consent explicit and durable, budgets retries by logical
 > boundary, verifies process and checkout ownership before signalling, replaces
 > allow-on-unclassified verification with positive local recipes, and bounds
 > worker transport and reporting. Internal protocol, schema and report-contract
