@@ -21,6 +21,9 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
+ARCHIVE = Path(__file__).resolve().parent.parent / "tests_archive"
+if str(ARCHIVE) not in sys.path:
+    sys.path.insert(0, str(ARCHIVE))
 from test_v120_release_workflow import ReleaseFixture
 
 orc = None  # set from the fixture module at import time
