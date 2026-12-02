@@ -62,11 +62,13 @@ refusal, stale ownership and reconciliation keep their existing handling.
 A pending or yielded foreground result is not completion. If the host returns a
 pending wait while the same invocation can still be joined, wait on it again in
 the same turn. If that invocation can no longer be joined but the durable attempt
-is live, call `orchestrator_status` and follow its saved `next_action` in the same
-turn. A second stage call while the run lock is held returns `pending: true` with
-`next_action: orchestrator_status` rather than a bare error. Never send a final
-answer while `final_allowed` is false, while an owned attempt or check is live,
-or while `next_action` is `orchestrator_stage`, `orchestrator_status`,
+is live, call `orchestrator_wait` with the exact `attempt_id` and a bounded
+timeout and follow its saved action in the same turn. A second stage call while
+the run lock is held returns `pending: true` with `next_action:
+orchestrator_status` rather than a bare error; a second stage is never a wait
+primitive. Never send a final answer while `final_allowed` is false, while an
+owned attempt or check is live, or while `next_action` is
+`orchestrator_stage`, `orchestrator_status`, `orchestrator_wait`,
 `orchestrator_resume` or `orchestrator_reconcile`. Progress updates belong in
 commentary; a final answer is appropriate only for a completed run, a genuine
 user stop, or a gate that needs the user's action.
@@ -445,6 +447,7 @@ The MCP tools are the primary interface. The same durable operations remain avai
 ```bash
 python3 <SKILL_DIR>/scripts/orchestrator.py stage <ID>
 python3 <SKILL_DIR>/scripts/orchestrator.py status <ID>
+python3 <SKILL_DIR>/scripts/orchestrator.py wait <ID> --attempt-id <ATTEMPT> --timeout-seconds 20
 python3 <SKILL_DIR>/scripts/orchestrator.py status --run <ID> --follow   # read-only live observer
 python3 <SKILL_DIR>/scripts/orchestrator.py models [ID]                  # configure-models view
 python3 <SKILL_DIR>/scripts/orchestrator.py consult <ID> --response "..." [--decision amend|accept]

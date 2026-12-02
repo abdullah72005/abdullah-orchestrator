@@ -19,9 +19,13 @@ and where the trust boundary sits.
   a second stage. `orchestrator_stage` is also refused while a live attempt owns
   the run; a host-yielded retry returns `pending: true` with the same saved
   `next_action` instead of a bare error.
+- Reattached without the original foreground handle? `orchestrator_wait` takes
+  the exact `attempt_id` and a bounded timeout (maximum 60 seconds), is read-only,
+  never dispatches or consumes the result, and returns `next_action:
+  orchestrator_wait` while the attempt is live.
 - A pending wait, a live owned attempt, `next_action=orchestrator_stage/status/
-  resume/reconcile`, or `final_allowed: false` forbids a final answer. Keep
-  waiting on the owned foreground invocation, or follow read-only status in the
+  wait/resume/reconcile`, or `final_allowed: false` forbids a final answer. Keep
+  waiting on the owned foreground invocation, or use `orchestrator_wait` in the
   same turn when it can no longer be joined, then advance through the saved
   action.
 - Routine corrections, verification, review and acceptance need no approval. Do

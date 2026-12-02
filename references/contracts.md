@@ -121,6 +121,18 @@ Structured supervisor actions are returned complete in stage and status
 payloads, including operator confirmation templates. Only display text (the
 status line and compact progress message) is length-bounded.
 
+## Wait contract (MCP `orchestrator_wait`)
+`{"ok":true,"run_id":"...","attempt_id":"...","pending":true|false,"attached":true|false,"timed_out":false,"next_action":"orchestrator_wait|...","final_allowed":false,"status_line":{...},"stage_progress":{...}}`
+
+- Read-only and bounded (1–60 seconds). It never takes the run lock, writes
+  state, dispatches, or consumes a finished result.
+- Pass the exact `attempt_id` when reattaching. A different current attempt
+  returns `attached:false` and the current status instead of following it.
+- `pending:true` carries `next_action:orchestrator_wait` and `final_allowed:false`;
+  a finished attempt returns the saved stage/status action so the caller can
+  consume it once through `orchestrator_stage`.
+- A second `orchestrator_stage` call is not a wait primitive.
+
 ## Recap contract (MCP `orchestrator_recap`)
 `{"ok":true,"run_id":"...","detail":"quick|developer","current":true|false,"text":"...","next_action":"...","facts":{...}}`
 

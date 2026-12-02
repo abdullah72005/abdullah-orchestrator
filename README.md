@@ -280,13 +280,14 @@ The full model, fallback, permission and limit reference is in
 
 ## Usage
 
-Inside the chat, the skill drives twelve MCP tools:
+Inside the chat, the skill drives thirteen MCP tools:
 
 | Tool | Purpose |
 |---|---|
 | `orchestrator_start` | Create durable run state; does not dispatch a worker. |
 | `orchestrator_stage` | Run exactly one stage in the foreground. |
 | `orchestrator_status` | Deterministic status, plan view, execution environment and verdict; no model call. |
+| `orchestrator_wait` | Read-only, bounded, attempt-scoped wait for a reattached turn; never dispatches. |
 | `orchestrator_recap` | Quick or developer recap from recorded evidence. |
 | `orchestrator_interrupt` | Persist, terminate and verify an interruption. |
 | `orchestrator_amend` | Record a requirement/correction amendment and pause safely. |

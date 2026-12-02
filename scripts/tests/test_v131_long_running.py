@@ -5,6 +5,7 @@ import json
 import os
 import time
 import unittest
+from unittest.mock import patch
 import datetime as dt
 
 import test_orchestrator as baseline
@@ -33,6 +34,12 @@ class LongRunningActivityTests(unittest.TestCase):
                "session_id": "ses-long",
                "route": {"provider": "opencode"}}
         self.state["active_job"] = job
+        orc.atomic_json(self.rundir / orc.ACTIVE_ATTEMPT_FILE, {
+            "attempt": attempt, "stage": "implement", "role": "implementer",
+            "agent_label": "Implementer", "task": "write code",
+            "monotonic_started": time.monotonic() - elapsed,
+            "boot_id": orc._boot_identity(), "owner_pid": os.getpid(),
+            "owner_pid_start": identity.get("pid_start"), "job_id": job["id"]})
         # Keep the supervisor's last lifecycle event old without sleeping.
         at = (dt.datetime.now(dt.timezone.utc)
               - dt.timedelta(seconds=max(0.0, elapsed))).isoformat()
@@ -125,15 +132,21 @@ class LongRunningActivityTests(unittest.TestCase):
 
     def test_mismatched_worker_session_cannot_claim_freshness(self):
         attempt, job, job_dir = self.start_attempt()
-        self.write_events(job_dir, {
-            "type": "reasoning", "sessionID": "ses-other",
-            "timestamp": int(time.time() * 1000),
-            "part": {"type": "reasoning"}})
+        self.write_events(
+            job_dir,
+            {"type": "reasoning", "sessionID": "ses-other",
+             "timestamp": int(time.time() * 1000),
+             "part": {"type": "reasoning"}},
+            {"type": "reasoning", "sessionID": "ses-long",
+             "part": {"type": "reasoning"}})
         snapshot = orc.stage_snapshot(self.rundir, self.state)
-        self.assertEqual(snapshot["worker_stream_session_status"], "mismatched")
         self.assertIsNone(snapshot["worker_stream_age_seconds"])
+        self.assertEqual(snapshot["worker_stream_activity"],
+                         "worker reasoning")
         self.assertEqual(snapshot["worker_stream_timestamp_status"],
-                         "session_mismatch")
+                         "unavailable")
+        self.assertEqual(snapshot["worker_stream_session_status"],
+                         "matched")
 
     def test_neighboring_job_cannot_claim_this_attempts_freshness(self):
         attempt, job, job_dir = self.start_attempt(elapsed=2700)
@@ -158,6 +171,94 @@ class LongRunningActivityTests(unittest.TestCase):
         self.assertEqual(snapshot["worker_stream_timestamp_status"],
                          "unavailable")
 
+
+    def test_wait_is_read_only_bounded_and_attempt_scoped(self):
+        attempt, job, job_dir = self.start_attempt()
+        self.write_events(job_dir, {
+            "type": "reasoning", "sessionID": "ses-long",
+            "timestamp": int(time.time() * 1000),
+            "part": {"type": "reasoning"}})
+        state_before = (self.rundir / "state.json").read_bytes()
+        journal_before = (self.rundir / orc.JOURNAL_FILE).read_bytes()
+        result = orc.wait_run("test-run00", attempt_id=attempt,
+                              timeout_seconds=0.2)
+        self.assertTrue(result["pending"])
+        self.assertTrue(result["attached"])
+        self.assertEqual(result["attempt_id"], attempt)
+        self.assertEqual(result["next_action"], "orchestrator_wait")
+        self.assertFalse(result["final_allowed"])
+        self.assertEqual((self.rundir / "state.json").read_bytes(), state_before)
+        self.assertEqual((self.rundir / orc.JOURNAL_FILE).read_bytes(),
+                         journal_before)
+        mismatch = orc.wait_run("test-run00", attempt_id="attempt-other",
+                                timeout_seconds=0.2)
+        self.assertFalse(mismatch["attached"])
+        self.assertFalse(mismatch["pending"])
+        self.assertEqual(mismatch["current_attempt_id"], attempt)
+
+    def test_attempt_survives_heartbeat_pressure_across_180_minutes(self):
+        attempt, job, job_dir = self.start_attempt(elapsed=45 * 60)
+        self.write_events(job_dir, {
+            "type": "reasoning", "sessionID": "ses-long",
+            "timestamp": int(time.time() * 1000),
+            "part": {"type": "reasoning"}})
+        bucket = 0
+        for minutes in (45, 60, 120, 180):
+            target = minutes * 2  # one coalesced heartbeat per 30s bucket
+            while bucket < target:
+                orc._coalesced_heartbeat(
+                    self.rundir, self.state, attempt, bucket * 30)
+                bucket += 1
+            with self.subTest(minutes=minutes):
+                snapshot = orc.stage_snapshot(self.rundir, self.state)
+                self.assertEqual(snapshot["attempt_id"], attempt)
+                self.assertTrue(snapshot["active"])
+                self.assertEqual(snapshot["worker_stream_activity"],
+                                 "worker reasoning")
+                self.assertIsNotNone(snapshot["worker_stream_age_seconds"])
+                self.assertEqual(snapshot["next_action"],
+                                 "orchestrator_status")
+                self.assertFalse(snapshot["final_allowed"])
+                self.assertTrue(snapshot["long_running"])
+                self.assertEqual(len(list((self.rundir / "jobs").iterdir())), 1)
+
+        # A late event for a replaced attempt cannot clear the live one.
+        recent = orc.journal_tail_bounded(self.rundir, 200)
+        self.assertFalse([event for event in recent
+                          if event.get("event") == "stage_start"],
+                         "fixture did not rotate stage_start out of the tail")
+        orc.journal_event(
+            self.rundir, self.state, "stage_end", attempt="attempt-old",
+            outcome="complete", next_action="none", elapsed_seconds=1.0)
+        snapshot = orc.stage_snapshot(self.rundir, self.state)
+        self.assertEqual(snapshot["attempt_id"], attempt)
+        self.assertTrue(snapshot["active"])
+        self.assertEqual(snapshot["worker_stream_activity"],
+                         "worker reasoning")
+
+    def test_malformed_stop_receipt_cannot_skip_stage_end(self):
+        orc.save(self.rundir, self.state)
+        original_read = orc.read_json
+
+        def read(path):
+            if "attempt-stops" in str(path):
+                raise json.JSONDecodeError("malformed receipt", "{}", 0)
+            return original_read(path)
+
+        with patch.object(orc, "advance",
+                          side_effect=RuntimeError("synthetic failure")), \
+                patch.object(orc, "read_json", side_effect=read):
+            result = orc.stage_run("test-run00")
+        self.assertFalse(result["ok"])
+        events = orc.journal_tail_bounded(self.rundir, 50)
+        starts = [event for event in events if event.get("event") == "stage_start"]
+        ends = [event for event in events if event.get("event") == "stage_end"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(ends), 1)
+        self.assertEqual(starts[0]["attempt"], ends[0]["attempt"])
+        state = original_read(self.rundir / "state.json")
+        self.assertEqual(state["status"], "blocked")
+        self.assertIsNone(state["active_job"])
 
     def test_stop_attribution_distinguishes_observed_sources(self):
         attempt = "attempt-stop"
@@ -193,16 +294,30 @@ class LongRunningActivityTests(unittest.TestCase):
             "implementer ran beyond configured 60s", {})
         self.assertEqual(stop["source"], "execution_deadline")
         state = {"failed_jobs": [{
-            "id": "job-provider", "failure_class": "rate_limited",
+            "id": "job-provider", "attempt": attempt,
+            "failure_class": "rate_limited",
             "error": "provider returned 429",
             "execution": {"returncode": 1}}]}
         stop = orc._stop_attribution(self.rundir, state, attempt, "failed", {})
         self.assertEqual(stop["source"], "provider_error")
         self.assertEqual(stop["job_id"], "job-provider")
         self.assertEqual(stop["returncode"], 1)
+        # A previous attempt's failure can never label the current attempt.
+        state = {
+            "failed_jobs": [{
+                "id": "job-old", "attempt": "attempt-old",
+                "failure_class": "rate_limited",
+                "error": "old provider limit"}],
+            "active_job": {"id": "job-current", "attempt": attempt}}
+        stop = orc._stop_attribution(
+            self.rundir, state, attempt, "current deterministic failure", {})
+        self.assertEqual(stop["source"], "unattributed_exit")
+        self.assertEqual(stop["job_id"], "job-current")
+        self.assertIsNone(stop["failure_class"])
         stop = orc._stop_attribution(
             self.rundir, {"failed_jobs": [],
-                          "active_job": {"id": "job-bare"}}, attempt,
+                          "active_job": {"id": "job-bare",
+                                         "attempt": attempt}}, attempt,
             "worker exited with status 1", {})
         self.assertEqual(stop["source"], "unattributed_exit")
 

@@ -13536,7 +13536,7 @@ def _attempt_stop_record(folder, attempt):
         return {}
     try:
         data = read_json(path)
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, ValueError):
         return {}
     if not isinstance(data, dict) or data.get("attempt") != attempt:
         return {}
@@ -13572,8 +13572,17 @@ def _stop_attribution(folder, state, attempt, error, receipt):
                       or control.get("reason"))
     failed = {}
     jobs = state.get("failed_jobs") if isinstance(state, dict) else None
-    if isinstance(jobs, list) and jobs and isinstance(jobs[-1], dict):
-        failed = jobs[-1]
+    if isinstance(jobs, list):
+        for candidate in reversed(jobs):
+            if (isinstance(candidate, dict)
+                    and candidate.get("attempt") == attempt):
+                failed = candidate
+                break
+    active = state.get("active_job") if isinstance(
+        state.get("active_job"), dict) else {}
+    if active.get("attempt") != attempt:
+        active = {}
+    attempt_job = failed or active
     text = str(error or "")
     if source is None and text:
         if ("ran beyond configured" in text
@@ -13583,18 +13592,18 @@ def _stop_attribution(folder, state, attempt, error, receipt):
         elif failed.get("failure_class") in {
                 "auth_failed", "permission_denied", "rate_limited"}:
             source = "provider_error"
-        elif failed or state.get("active_job"):
+        elif attempt_job:
             source = "unattributed_exit"
     if source is None:
         return None
-    execution = failed.get("execution") if isinstance(
-        failed.get("execution"), dict) else {}
+    execution = attempt_job.get("execution") if isinstance(
+        attempt_job.get("execution"), dict) else {}
     return {
         "source": source,
         "reason": str(reason or error or failed.get("error") or "")[:500],
         "at": now(),
         "attempt": attempt,
-        "job_id": failed.get("id") or (state.get("active_job") or {}).get("id"),
+        "job_id": attempt_job.get("id"),
         "failure_class": failed.get("failure_class"),
         "returncode": execution.get("returncode"),
     }
@@ -15370,6 +15379,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         save(grant_state_dir, authorization_state)
     stdin_data = prompt if output_format in {"codex", "claude", "antigravity"} else None
     job = {"id": job_id, "kind": kind, "role": role, "route": route, "status": "dispatched",
+           "attempt": _current_attempt(),
            "role_generation": _role_generation(state, role),
            "path": str(jpath), "created_at": now(), "pid": None,
            "preflight": preflight,
@@ -21090,6 +21100,7 @@ def pause_with(run_dir, state, reason, phase="blocked"):
 # ---------------------------------------------------------------------------
 
 JOURNAL_FILE = "journal.jsonl"
+ACTIVE_ATTEMPT_FILE = "active-attempt.json"
 
 
 def journal_event(run_dir, state, event, **fields):
@@ -33205,8 +33216,12 @@ def _safe_stage_task(state, stage, recorded=None):
         return None
 
 
-def _attempt_markers(records):
-    """Newest start/end pair, paired by attempt identity when it is recorded."""
+def _attempt_markers(folder, records):
+    """Newest start/end pair, paired by attempt identity when it is recorded.
+
+    A compact durable attempt anchor survives heartbeat-driven journal-tail
+    rotation, so a live attempt keeps its identity for the whole budget.
+    """
     started = ended = None
     for event in records:
         kind = event.get("event")
@@ -33219,6 +33234,15 @@ def _attempt_markers(records):
                 # A superseding attempt owns the newer end record, not this one.
                 continue
             ended = event
+    if started is None:
+        try:
+            anchor = read_json(Path(folder) / ACTIVE_ATTEMPT_FILE)
+        except (OSError, ValueError):
+            anchor = None
+        if (isinstance(anchor, dict) and anchor.get("attempt")
+                and (ended is None or ended.get("attempt") in
+                     (None, anchor.get("attempt")))):
+            started = anchor
     return started, ended
 
 
@@ -33399,6 +33423,15 @@ def _record_stage_activity(run_dir, state, activity, **fields):
         # Progress visibility is advisory. The durable stage_start/stage_end,
         # artifacts and authoritative events keep their own guarantees.
         return
+    if activity == "worker_launched" and fields.get("job_id"):
+        try:
+            path = Path(run_dir) / ACTIVE_ATTEMPT_FILE
+            anchor = read_json(path)
+            if isinstance(anchor, dict) and anchor.get("attempt") == attempt:
+                anchor["job_id"] = fields["job_id"]
+                atomic_json(path, anchor)
+        except (OSError, ValueError):
+            pass
 
 
 def _worker_stream_view(folder, job, tail_bytes=64 * 1024, limit=16 * 1024,
@@ -33438,6 +33471,7 @@ def _worker_stream_view(folder, job, tail_bytes=64 * 1024, limit=16 * 1024,
     latest_time_status = "unavailable"
     session_id = None
     terminal = False
+    expected_session = job.get("session_id")
     for line in data.decode("utf-8", errors="replace").splitlines():
         if not line or len(line) > limit:
             continue
@@ -33452,9 +33486,13 @@ def _worker_stream_view(folder, job, tail_bytes=64 * 1024, limit=16 * 1024,
             continue
         label = _WORKER_STREAM_LABELS.get(kind)
         if label:
+            event_session = _opencode_event_session(record)
+            # Bind activity and time to the same validated event.  A foreign or
+            # session-less record cannot lend its timestamp to another event.
+            if expected_session and event_session != expected_session:
+                continue
             latest = label
             terminal = kind == "step_finish"
-            event_session = _opencode_event_session(record)
             if event_session:
                 session_id = event_session
             raw_time = record.get("timestamp")
@@ -33469,7 +33507,6 @@ def _worker_stream_view(folder, job, tail_bytes=64 * 1024, limit=16 * 1024,
                 view["age_seconds"] = round(age, 1) if age is not None else None
             # A newer event without usable time keeps the last valid timestamp
             # rather than inventing freshness or discarding observed evidence.
-    expected_session = job.get("session_id")
     if session_id and expected_session:
         session_status = ("matched" if session_id == expected_session
                           else "mismatched")
@@ -33498,7 +33535,7 @@ def _worker_stream_activity(folder, job, tail_bytes=64 * 1024, limit=16 * 1024):
         folder, job, tail_bytes=tail_bytes, limit=limit).get("activity")
 
 
-def _attempt_bound_job(records, attempt, candidate):
+def _attempt_bound_job(folder, records, attempt, candidate):
     """Only a job explicitly launched by this attempt may supply freshness."""
     if not attempt or not isinstance(candidate, dict):
         return None
@@ -33511,6 +33548,13 @@ def _attempt_bound_job(records, attempt, candidate):
                 and event.get("activity") == "worker_launched"
                 and event.get("job_id") == job_id):
             return candidate
+    try:
+        anchor = read_json(Path(folder) / ACTIVE_ATTEMPT_FILE)
+    except (OSError, ValueError):
+        anchor = None
+    if (isinstance(anchor, dict) and anchor.get("attempt") == attempt
+            and anchor.get("job_id") == job_id):
+        return candidate
     return None
 
 
@@ -34588,7 +34632,7 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
 def stage_snapshot(folder, state):
     """Read-only progress for the most recent stage attempt in a run."""
     records = journal_tail_bounded(folder, 200)
-    started, ended = _attempt_markers(records)
+    started, ended = _attempt_markers(folder, records)
     attempt = (started or {}).get("attempt")
     milestone = None
     milestone_source = None
@@ -34619,7 +34663,7 @@ def stage_snapshot(folder, state):
     if quiet is None and started:
         quiet = _event_age_seconds(started.get("at"))
     attempt_job = _job_for_attempt(state, records, attempt)
-    stream_job = _attempt_bound_job(records, attempt, attempt_job)
+    stream_job = _attempt_bound_job(folder, records, attempt, attempt_job)
     worker_stream = _worker_stream_view(folder, stream_job)
     worker = state.get("active_job") or {}
     if milestone is None and worker.get("status") == "running":
@@ -34782,6 +34826,69 @@ def stage_snapshot(folder, state):
         "launch": launch,
         "status": state.get("status"),
     }
+
+
+WAIT_DEFAULT_SECONDS = 20.0
+WAIT_MAX_SECONDS = 60.0
+WAIT_POLL_SECONDS = 0.5
+
+
+def wait_run(run_id, attempt_id=None, timeout_seconds=None):
+    """Read-only, bounded wait for the exact saved attempt.
+
+    Never takes the run lock, writes state, dispatches or consumes a result.
+    A reattached coordinator uses this instead of a second stage call.
+    """
+    try:
+        limit = float(timeout_seconds if timeout_seconds is not None
+                      else WAIT_DEFAULT_SECONDS)
+    except (TypeError, ValueError):
+        raise ValueError("timeout_seconds must be a finite positive number")
+    if not math.isfinite(limit) or limit <= 0:
+        raise ValueError("timeout_seconds must be a finite positive number")
+    limit = min(limit, WAIT_MAX_SECONDS)
+    deadline = time.monotonic() + limit
+    while True:
+        folder, state = load(run_id)
+        snapshot = stage_snapshot(folder, state)
+        current = snapshot.get("attempt_id")
+        live = bool(snapshot.get("active"))
+        if attempt_id is not None and current != attempt_id:
+            return {
+                "ok": True, "pending": False, "attached": False,
+                "run_id": run_id, "timeout_seconds": limit,
+                "attempt_id": attempt_id, "current_attempt_id": current,
+                "status": snapshot.get("status"),
+                "next_action": snapshot.get("next_action"),
+                "final_allowed": bool(snapshot.get("final_allowed")),
+                "status_line": status_line(snapshot, state),
+                "stage_progress": snapshot,
+            }
+        result = {
+            "ok": True, "pending": live, "attached": True,
+            "run_id": run_id, "timeout_seconds": limit,
+            "attempt_id": current,
+            "status": snapshot.get("status"),
+            "stage": snapshot.get("stage"),
+            "outcome": snapshot.get("outcome"),
+            "elapsed_seconds": snapshot.get("elapsed_seconds"),
+            "next_action": ("orchestrator_wait" if live
+                            else snapshot.get("next_action")),
+            "final_allowed": (False if live
+                              else bool(snapshot.get("final_allowed"))),
+            "status_line": status_line(snapshot, state),
+            "stage_progress": snapshot,
+            "launch": snapshot.get("launch"),
+            "timed_out": False,
+        }
+        if not live:
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result["timed_out"] = True
+            return result
+        time.sleep(min(WAIT_POLL_SECONDS, remaining))
+
 
 
 def stage_progress(run_id):
@@ -35441,6 +35548,12 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             # fallback, adopt a planning trial or change the phase.
             "route": route_report(state, role, stage=stage),
         }
+        try:
+            # Durable anchor for the whole configured budget: journal heartbeats
+            # may rotate stage_start/worker_launched out of the bounded tail.
+            atomic_json(folder / ACTIVE_ATTEMPT_FILE, started)
+        except (OSError, ValueError):
+            pass
         journal_event(folder, state, "stage_start", stage=stage, role=role,
                       agent_label=started["agent_label"], task=task,
                       progress_task=started["progress_task"],
@@ -38494,6 +38607,19 @@ MCP_TOOLS = [
      "resuming or dispatching blindly. final_allowed=false forbids a final answer; "
      "supervisor and worker-stream ages are separate advisory fields.",
      "inputSchema": _schema({"run_id": {"type": "string"}}, ["run_id"])},
+    {"name": "orchestrator_wait", "description":
+     "Read-only, bounded wait for the exact saved attempt. Use it in the same turn "
+     "when reattached without the original foreground invocation handle, or after a "
+     "host-yielded call can no longer be joined. Never dispatches, writes state or "
+     "consumes the finished result. pending:true means observe again; a finished "
+     "wait returns the saved next_action. This is not a second stage call.",
+     "inputSchema": _schema({
+         "run_id": {"type": "string"},
+         "attempt_id": {"type": "string",
+                        "description": "Exact attempt to wait for; mismatches detach"},
+         "timeout_seconds": {"type": "number", "default": 20,
+                             "description": "Bounded 1-60 second read-only wait"}},
+         ["run_id"])},
     {"name": "orchestrator_recap", "description":
      "Deterministic engineering recap from persisted reports, journal, diffs and test "
      "evidence. Makes no model calls. Use 'developer' when the user asks how/why.",
@@ -38621,6 +38747,10 @@ def _mcp_tool_call(name, arguments, *, on_admit=None):
         return stage_run(arguments["run_id"], on_admit=on_admit)
     if name == "orchestrator_status":
         return status_run(arguments["run_id"])
+    if name == "orchestrator_wait":
+        return wait_run(arguments["run_id"],
+                        attempt_id=arguments.get("attempt_id"),
+                        timeout_seconds=arguments.get("timeout_seconds"))
     if name == "orchestrator_recap":
         return recap_run(arguments["run_id"], arguments.get("detail", "quick"))
     if name == "orchestrator_interrupt":
@@ -38926,6 +39056,12 @@ def _emit_stage_progress(send, token, run_id, attempt_state, stop, *,
                                          "supervisor_activity_age_seconds",
                                          "worker_stream_age_seconds",
                                          "worker_stream_age_bucket"}}
+            if isinstance(projection.get("launch"), dict):
+                # The launch statement embeds an age phrase; state changes stay
+                # prompt while an age-only text tick coalesces to the heartbeat.
+                projection["launch"] = {
+                    key: value for key, value in projection["launch"].items()
+                    if key != "statement"}
             lifecycle_changed = projection != last_projection
             heartbeat_due = elapsed_bucket != last_elapsed_bucket
             worker_bucket = snapshot.get("worker_stream_age_bucket")
@@ -39375,7 +39511,7 @@ def main(argv=None):
                    help="Explicitly authorize a new/changed route whose provider "
                         "catalogue cannot attest the requested model/effort")
     s.add_argument("--skip-doctor", action="store_true", help="Tests/offline development only")
-    for name in ("status", "resume", "pause", "cancel", "approve-plan",
+    for name in ("status", "wait", "resume", "pause", "cancel", "approve-plan",
                  "approve-fallback", "reconcile", "serve"):
         p = subs.add_parser(name)
         group = p.add_mutually_exclusive_group()
@@ -39391,6 +39527,10 @@ def main(argv=None):
         if name == "status":
             p.add_argument("--follow", action="store_true",
                            help="Read-only terminal observer; follows the run until it finishes")
+        if name == "wait":
+            p.add_argument("--attempt-id", help="Exact saved attempt; a mismatch detaches")
+            p.add_argument("--timeout-seconds", type=float, default=20.0,
+                           help="Bounded read-only wait (maximum 60 seconds)")
         if name == "reconcile":
             p.add_argument("--retry-verification", action="store_true", help="Return a proven unchanged interrupted correction to verification")
             p.add_argument("--launch-missing", action="store_true", help="Audited recovery when no launch identity was ever persisted")
@@ -39590,6 +39730,14 @@ def main(argv=None):
             if getattr(opts, "follow", False):
                 return status_follow(opts.run or opts.run_id)
             do_status(opts.run or opts.run_id)
+        elif opts.command == "wait":
+            if bool(opts.run) == bool(opts.run_id):
+                raise ValueError("Provide exactly one run ID, either positional or --run")
+            print(json.dumps(wait_run(
+                opts.run or opts.run_id,
+                attempt_id=getattr(opts, "attempt_id", None),
+                timeout_seconds=getattr(opts, "timeout_seconds", 20.0)),
+                ensure_ascii=False, indent=2))
         elif opts.command == "serve":
             if bool(opts.run) == bool(opts.run_id):
                 raise ValueError("Provide exactly one run ID, either positional or --run")

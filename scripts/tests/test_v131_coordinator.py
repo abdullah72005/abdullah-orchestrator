@@ -174,14 +174,17 @@ class CoordinatorContinuityTests(unittest.TestCase):
                       .get("activity", "").endswith("worker reasoning"))
             attempt = orc.status_run(self.run_id)["stage_progress"]["attempt_id"]
             for request_id in (20, 21):
-                status, status_error = tool_call(
-                    "orchestrator_status", {"run_id": self.run_id},
-                    request_id=request_id)
-                self.assertFalse(status_error, status)
-                self.assertEqual(status["next_action"], "orchestrator_status")
-                self.assertFalse(status["final_allowed"])
-                self.assertEqual(status["stage_progress"]["attempt_id"], attempt)
-                progress = status["stage_progress"]
+                waited, wait_error = tool_call(
+                    "orchestrator_wait",
+                    {"run_id": self.run_id, "attempt_id": attempt,
+                     "timeout_seconds": 0.2}, request_id=request_id)
+                self.assertFalse(wait_error, waited)
+                self.assertTrue(waited["pending"])
+                self.assertTrue(waited["attached"])
+                self.assertEqual(waited["next_action"], "orchestrator_wait")
+                self.assertFalse(waited["final_allowed"])
+                self.assertEqual(waited["attempt_id"], attempt)
+                progress = waited["stage_progress"]
                 self.assertGreaterEqual(
                     progress["supervisor_activity_age_seconds"], 0)
                 self.assertIsNotNone(progress["worker_stream_age_seconds"])

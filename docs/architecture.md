@@ -26,7 +26,7 @@ needs to modify, audit, or debug the workflow — not as marketing material.
 |---|---|---|
 | Visible coordinator | Codex Luna Medium / Claude chat / Antigravity chat | Talk to the user; call MCP tools; summarize results |
 | Supervisor | `scripts/orchestrator.py` | State machine, guards, verification, evidence, recovery |
-| MCP server | `orchestrator.py mcp` | Twelve foreground tools over stdio JSON-RPC |
+| MCP server | `orchestrator.py mcp` | Thirteen foreground tools over stdio JSON-RPC |
 | Guard | `orchestrator.py _guard` | Session/process-group leader; kills the tree if the lease closes |
 | Architect | Codex `gpt-6.2-sol`, Claude Opus, or opt-in Antigravity `agy`, high effort | Plan, diagnose, integrate, accept |
 | Explorer | OpenCode Go, low variant | Read-only investigation |

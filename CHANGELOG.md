@@ -9,7 +9,8 @@ uses [Semantic Versioning](https://semver.org/).
 **Local candidate; not tagged or published.** The public product version is
 `1.3.1`. Internal identifiers are unchanged: supervisor protocol `3.1.0`,
 state/config schema `3`, worker report contract `2` and verification evidence
-`2`.
+`2`. Sanitized Codex CLI coordinator evidence is recorded in
+[docs/release-evidence/coordinator-pending-v1.3.1/README.md](docs/release-evidence/coordinator-pending-v1.3.1/README.md).
 
 ### Migration safety
 
@@ -24,6 +25,11 @@ state/config schema `3`, worker report contract `2` and verification evidence
 
 ### Controlling turn continuity
 
+- Added a read-only, bounded `orchestrator_wait` (MCP and CLI) for a reattached
+  turn: it is attempt-scoped, never dispatches or consumes a result, and returns
+  `next_action: orchestrator_wait` while the exact attempt is live. The
+  coordinator keeps waiting on the existing foreground invocation when the host
+  supports it. A second stage call is never a wait primitive.
 - The coordinator keeps waiting on the same foreground worker invocation when a
   host yields a pending wait, and follows read-only durable status in the same
   turn when that exact invocation can no longer be joined. It advances from the
@@ -33,13 +39,19 @@ state/config schema `3`, worker report contract `2` and verification evidence
 ### Long-running OpenCode evidence
 
 - Status and progress expose supervisor lifecycle age separately from the latest
-  valid worker-stream event, both advisory. The 45-minute marker, missing todo,
-  old supervisor timestamp, quiet output or absent inline progress cannot stop a
-  healthy attempt; configured caps, cancellation, containment and terminal report
-  validation are unchanged.
+  valid worker-stream event, both advisory. A durable attempt anchor preserves the
+  exact attempt and worker across heartbeat-driven journal-tail rotation for the
+  whole configured budget. Each event's timestamp and session are bound together;
+  foreign, missing or future times never claim freshness, and age-only changes
+  coalesce while fresh events remain prompt.
+- The 45-minute marker, missing todo, old supervisor timestamp, quiet output or
+  absent inline progress cannot stop a healthy attempt; configured caps,
+  cancellation, containment and terminal report validation are unchanged.
 - Stop diagnostics distinguish explicit interrupt, host cancellation or
-  disconnect, elapsed deadline and provider error when the evidence distinguishes
-  them, and report an unexplained exit plainly.
+  disconnect, elapsed deadline and provider error only from the exact attempt and
+  job that produced them. A prior job cannot label a current attempt, and a
+  malformed optional receipt cannot suppress the matching `stage_end`. Unexplained
+  exits stay unattributed.
 
 ## [1.3.0] — 2026-12-01
 

@@ -410,6 +410,42 @@ class ReportingTests(Harness):
         self.assertEqual(len(sent), 1)
         self.assertGreater(counter["reads"], 1)
 
+    def test_worker_age_only_updates_within_a_bucket_coalesce(self):
+        sent = []
+        stop = threading.Event()
+        state = {"index": 0}
+
+        def reader(_run_id):
+            state["index"] += 1
+            age = 120 + state["index"]
+            return {
+                "available": True, "active": True, "ownership": "active",
+                "attempt_id": "attempt-A", "elapsed_seconds": 300.0,
+                "stage": "implement", "agent_label": "Implementer",
+                "activity": "worker running",
+                "worker_stream_activity": "worker reasoning",
+                "worker_stream_event_at": "2026-12-02T20:00:00Z",
+                "worker_stream_age_seconds": float(age),
+                "worker_stream_age_bucket": 4,
+                "launch": {"state": "running", "statement":
+                           f"Implementer active · worker stream {age}s ago"},
+                "next_action": "orchestrator_status"}
+
+        def send(token, sequence, message):
+            sent.append((token, sequence, message))
+            return True
+
+        thread = threading.Thread(
+            target=orc._emit_stage_progress,
+            args=(send, 1, "test-run00", {"attempt": "attempt-A"}, stop),
+            kwargs={"snapshot_reader": reader, "interval": 0.01})
+        thread.start()
+        time.sleep(0.15)
+        stop.set()
+        thread.join(timeout=2)
+        self.assertGreaterEqual(state["index"], 4)
+        self.assertEqual(len(sent), 1, sent)
+
     def test_fresh_worker_event_updates_progress_when_the_label_is_unchanged(self):
         sent = []
         stop = threading.Event()
