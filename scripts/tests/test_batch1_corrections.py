@@ -383,7 +383,8 @@ class Batch1Corrections(unittest.TestCase):
             return None
         with patch.object(orc, "_wait_launch", side_effect=wait_but_do_not_record), \
                 patch.object(orc, "process_identity", return_value=None), \
-                patch.object(orc, "control", side_effect=KeyboardInterrupt("crash")):
+                patch.object(orc, "_run_cancel_action",
+                             side_effect=KeyboardInterrupt("crash")):
             with self.assertRaises(KeyboardInterrupt):
                 orc.run_checks(self.rundir, self.state, self.cfg, self.project, batch)
         saved = orc.read_json(self.rundir / "state.json")
@@ -405,7 +406,8 @@ class Batch1Corrections(unittest.TestCase):
                                      "OPENAI_API_KEY": ""}), \
                 patch.object(orc, "_wait_launch", side_effect=wait_but_do_not_record), \
                 patch.object(orc, "process_identity", return_value=None), \
-                patch.object(orc, "control", side_effect=KeyboardInterrupt("crash")):
+                patch.object(orc, "_run_cancel_action",
+                             side_effect=KeyboardInterrupt("crash")):
             with self.assertRaises(KeyboardInterrupt):
                 orc.call_model(self.rundir, self.state, self.cfg, "architect",
                                "plan", "prompt", self.project)

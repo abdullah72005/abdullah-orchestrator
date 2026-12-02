@@ -414,6 +414,13 @@ class CallModelGrantWaitTests(unittest.TestCase):
                                  cfg=self.cfg)
         orc.save(self.rundir, self.state)
         holder = self.start_holder()
+        # The subject is grant-ledger deadline/contention classification.
+        # Read-only path confinement has separate required regressions; admit
+        # the pinned usage-billed route for both negative controls below.
+        boundary = patch.object(orc, "read_only_adapter_boundary_blocker",
+                                return_value=None)
+        boundary.start()
+        self.addCleanup(boundary.stop)
         try:
             self.cfg["limits"]["max_grant_lock_wait_seconds"] = 5.0
             with self.assertRaisesRegex(RuntimeError, "deadline|ledger"):
