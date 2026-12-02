@@ -99,10 +99,16 @@ verification evidence `2`.
   Docker image pulls or host-mediated MCP elicitation (unsupported).
 - Windows desktop, live Codex/Claude/Antigravity binaries and DrvFs journal
   semantics are documented release-evidence limits, not claims from this batch.
-- The default deterministic suite is **366 tests (~13 minutes serial)**, down
-  from 1,634 (~1h47m). Release-era, audit-probe and duplicated TDD modules moved
-  to `scripts/tests_archive/` and run only on demand; current contract and
-  safety coverage remains in `scripts/tests/`.
+- The default deterministic suite was reduced from 1,634 tests (~1h47m serial)
+  by moving release-era, audit-probe and superseded TDD modules to
+  `scripts/tests_archive/`. Required CI now covers the reduced discovery tree
+  **plus** a separate `restored` job for the correction/reconnect lifecycle and
+  quiet Implementer, and `test_v121_parallel_writers.py` carries its full
+  25-test pre-reduction set. See `scripts/tests/README.md` for the coverage map.
+- A bounded-parallel request on the maintainer WSL host fell back to serial
+  (`workers: 1`) because Windows host-memory headroom was unavailable. CI runs
+  the required suites serially; a true two-worker run is still an open local
+  limit, not a claimed result.
 
 ## [1.2.5] — 2026-12-01
 

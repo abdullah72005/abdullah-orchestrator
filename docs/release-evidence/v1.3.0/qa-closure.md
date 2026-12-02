@@ -13,7 +13,7 @@ Status values: **Fixed** (code plus a regression or mock fixture),
 | QA #6–8 process identity | Fixed | `boot_id`, `pid_start`, verified ownership before any signal; legacy/reused/marker-only identities fail closed |
 | QA #6–8 launch identity/legacy route | Partial | Existing typed reconcile/launch-missing route retained; containment-uncertain survivors are reported, not signalled; no new teardown CLI |
 | QA #3/#19, P2-c/f locks and leases | Fixed | Bounded typed run/lease contention, nested same-thread detection, adopt under run lock, recovery recheck, durable transition audit, proof-gated remount rebind |
-| QA #3/#19, P2-c/f conflict lookup and retire | Partial | Conflict scan capped and reuses persisted identity; a contended retire returns the typed retryable reason, but does not itself name the active attempt |
+| QA #3/#19, P2-c/f conflict lookup and retire | Partial | Conflict scan capped and reuses persisted identity; contended retire returns the typed retryable reason. `docs/troubleshooting.md` now gives the exact `interrupt` → `reconcile` → `retire` order. The refusal names the active target (`active_job`/`active_check`) but not its attempt ID; naming it is a code change outside finding 9. |
 | P2-e/f state, journal, worktrees | Fixed | Previous-generation recovery, corrupt-run listing, cross-process journal lock, filesystem refusal, owner-only modes, temp cleanup, scoped worktree removal |
 | QA #5 verification recipes | Fixed | Positive argument-aware recipes, unconditional push/deploy/publish/install/network/destructive denies, executable SHA-256 at admission and spawn, same policy in preflight/evidence/reuse |
 | QA #15, P2-d, P3 source identity | Fixed | File mode, index flags, submodule content, checkout-local excludes, path-like input, narrow disposable outputs, incomplete declared-only provenance |
@@ -26,14 +26,14 @@ Status values: **Fixed** (code plus a regression or mock fixture),
 | QA #16 stale host fallback | Fixed | Semantic route fingerprint excludes raw digests/unrelated providers; redacted diff and refresh prerequisite; stale fallback display retired |
 | QA #20, P2-a/b shared projection | Fixed | Status/recap/stage/preview share the attempt projection; completed recap drops resolved items; elapsed-only progress coalesces |
 | QA #11/#12 MCP framing | Fixed | UTF-8 stdio, tested revision negotiation, malformed/batch/notification handling, request-ID collision refusal, `finally` cleanup, supervisor/product versions separated |
-| QA #17, P2-i installer | Fixed | Codex entry registered and inspected twice, `ABDULLAH_CONFIG` honored, seconds-based timeout remediation, Antigravity manual fallback; live host binaries not run |
-| QA #18 quiet Implementer | Fixed | Fixture readiness event plus bounded thread/child cleanup; bounded parallel runner recheck is still a release task |
+| QA #17, P2-i installer | Partial | Fixture-level Codex/Claude registration records, `ABDULLAH_CONFIG`, seconds-based timeout and Antigravity manual fallback pass. Live Codex/Claude/Antigravity binaries were not run, so this is not a live-host acceptance claim |
+| QA #18 quiet Implementer | Fixed | Event-based readiness plus bounded cleanup; deliberate containment survivors are now killed in `tearDown` so they cannot leak into later modules; the two quiet-Implementer cases run in the required `restored` CI job with the correction/reconnect lifecycle. A bounded-parallel request on the WSL host fell back to serial (`workers: 1`) and is recorded as such |
 | P2-l/m help and release docs | Partial | Product version, consent, retry, migration/rollback and release notes updated; historical manifest entries without retained logs are annotated; no tag or publication |
 | P3 paused-run refusal | Fixed | Typed continuation and machine-readable refusal payload |
 | P3 source path/coverage | Fixed | Path-like `source_snapshot`; disabled heuristic reports incomplete coverage |
 | P3 decision identity | Fixed | Run/batch identity retained in decision bindings |
 | P3 adapter version parsing | Fixed | Anchored ASCII version parsing with nonzero-exit handling |
-| P3 final progress ordering | Partial | Lifecycle changes remain immediate and final result is last in tests; ordering is emitter-side |
+| P3 final progress ordering | Fixed | `test_v13_ws5_mcp_release.ProgressOrderingTests` drives `_emit_stage_progress` with injected snapshots: elapsed-only ticks are coalesced, lifecycle changes emit, and the final snapshot is emitted last before the emitter returns |
 | P3 legacy evidence acknowledgement | Fixed | Historical audit meaning with `certifies_current_evidence=false` |
 | P3 single-batch short circuit | Already satisfied | Fast path still requires passed verification, completed review, per-batch reference and final evidence; recovered decisions without preceding final checks pause |
 | Stale host-fallback regression | Fixed | Cosmetic route equivalence and stale display regressions in `test_v13_ws4_transport`/existing route suites |

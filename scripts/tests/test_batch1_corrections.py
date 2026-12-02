@@ -25,6 +25,18 @@ class Batch1Corrections(unittest.TestCase):
         baseline.fast_route_resolution(self)
         self.runs = self.root / "runs"
 
+    def tearDown(self):
+        # Deliberate survivor fixtures must not leak into the next module.
+        for run_id in ("test-run00", "other-run"):
+            for stat in orc._processes_for_run(run_id):
+                if stat.get("pid") in {os.getpid(), os.getppid()}:
+                    continue
+                try:
+                    os.kill(stat["pid"], signal.SIGKILL)
+                except OSError:
+                    pass
+        baseline.ControlTests.tearDown(self)
+
     def _repo(self, name):
         base = self.root / name
         base.mkdir(parents=True, exist_ok=True)

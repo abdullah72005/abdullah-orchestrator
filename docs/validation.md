@@ -64,11 +64,28 @@ fixtures. Live paid routes, deployment, real Docker pulls, Windows desktop and
 host-mediated MCP elicitation are **not** covered and remain release-evidence
 limits.
 
-The default deterministic suite was reduced from 1,634 tests (~1h47m serial) to
-**366 tests (~13m serial)** by moving release-era, audit-probe and duplicated
-TDD modules to `scripts/tests_archive/`. Historical modules remain runnable on
-demand; current contract and safety coverage stays in `scripts/tests/`. See
-[scripts/tests/README.md](../scripts/tests/README.md).
+The required gate covers more than the reduced discovery tree. CI has two
+required jobs:
+
+- **`deterministic`** runs `python3 -m unittest discover -s scripts/tests` on
+  Python 3.10, 3.12 and 3.13, then repeats the two hermetic checks with exported
+  `ABDULLAH_STATE_DIR`, `ABDULLAH_CHECKOUT_REGISTRY` and `ABDULLAH_CONFIG`
+  overrides. It includes the full 25-test parallel-writer module restored from
+  the pre-reduction tree.
+- **`restored`** runs the archived correction/reconnect lifecycle and quiet
+  Implementer cases that the reduction removed from discovery:
+  `test_v121_combined_lifecycle.CombinedLifecycleTests`,
+  `test_v124_controlling_chat.ControllingChatLifecycleTests` and the two
+  `test_interactive_recovery.InteractiveWorkflowTests` quiet cases.
+
+The remaining archive stays manual on purpose: it duplicates current contract
+coverage or asserts superseded command surfaces, and the full archive was
+measured at roughly 1h47m serial. The split keeps the load-bearing exceptions
+required without making every pull request pay that cost. The module-by-module
+coverage map is
+[scripts/tests/README.md](../scripts/tests/README.md). The restored job is a
+serial runner in CI; the opt-in parallel helper is a developer diagnostic, not
+the gate.
 
 **Reviewer packet proof (v1.2.2 repair).** `test_v122_reviewer_packet_proof.py`
 builds a disposable linked worktree, records a real writer delta, runs a

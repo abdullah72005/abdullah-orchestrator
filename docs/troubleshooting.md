@@ -144,7 +144,21 @@ python3 scripts/orchestrator.py adopt <LEGACY_RUN>
 ```
 
 If the conflicting run is actually still working, stop it — never retire live
-work.
+work. `retire` is administrative abandonment; it refuses while `active_job` or
+`active_check` is not proven stopped, and the refusal names that target. Resolve
+in this order and keep the artifacts:
+
+```bash
+python3 scripts/orchestrator.py interrupt <OWNER_RUN> --reason "stop before retirement"
+python3 scripts/orchestrator.py reconcile <OWNER_RUN>
+python3 scripts/orchestrator.py retire <OWNER_RUN> \
+  --reason "abandoned after reconciliation" --acknowledge "artifacts preserved"
+```
+
+If `reconcile` reports an uncertain or launch-missing boundary, use the audited
+`--launch-missing --evidence '...'` form below rather than deleting state. A
+successful retirement records `mode: administrative_abandonment`, the preserved
+job/verification counts and any proven termination evidence.
 
 ### `Uncertain active dispatch: reconcile exact process/session/checkout first`
 
@@ -254,18 +268,31 @@ or provenance binding will reject it. Keep verification argv direct, for example
 # deterministic suite, no model calls
 python3 -m unittest discover -s scripts/tests -v
 
-# one module
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts/tests \
-  python3 -m unittest test_v31_review_recovery -v
+# one module; archived lifecycle modules need the archive on PYTHONPATH
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
+  python3 -m unittest test_v121_combined_lifecycle -v
 
 # opt-in real OpenCode introspection (still no inference)
 ABDULLAH_OPENCODE_V2_BIN="$(command -v opencode)" \
   python3 -m unittest discover -s scripts/tests -p "test_opencode_v2_integration.py"
 ```
 
-Seven skips in the default suite are expected: they are the opt-in module above.
-A skip is never a pass. If the suite tries to launch a real `codex`, `claude` or
-`opencode`, that is a test bug — the guard should have replaced it.
+The default suite reports expected platform/opt-in skips (the real-OpenCode
+introspection module and platform-gated cases). A skip is never a pass. If the
+suite tries to launch a real `codex`, `claude` or `opencode`, that is a test bug
+— the guard should have replaced it.
+
+The correction/reconnect lifecycle and quiet Implementer are required CI
+coverage even though their modules live in `scripts/tests_archive/`. Run the
+same gate locally with:
+
+```bash
+PYTHONPATH=scripts:scripts/tests:scripts/tests_archive python3 -m unittest -v \
+  test_v121_combined_lifecycle.CombinedLifecycleTests \
+  test_v124_controlling_chat.ControllingChatLifecycleTests \
+  test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
+  test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
+```
 
 ## When to stop and report
 

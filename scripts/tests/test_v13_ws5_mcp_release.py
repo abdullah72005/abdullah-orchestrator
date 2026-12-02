@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -116,6 +117,45 @@ class McpHandshakeTests(unittest.TestCase):
         self.assertIn(-32600, codes)
         self.assertTrue(any(item.get("result", {}).get("content")
                             for item in responses))
+
+
+class ProgressOrderingTests(unittest.TestCase):
+    @staticmethod
+    def _snapshot(**overrides):
+        snapshot = {
+            "attempt_id": "attempt-1",
+            "active": True,
+            "ownership": "owned",
+            "stage": "implement",
+            "role": "implementer",
+            "elapsed_seconds": 1.0,
+        }
+        snapshot.update(overrides)
+        return snapshot
+
+    def test_final_progress_is_last_and_elapsed_ticks_are_coalesced(self):
+        snapshots = iter([
+            self._snapshot(),
+            self._snapshot(elapsed_seconds=2.0),
+            self._snapshot(active=False, ownership="complete",
+                           elapsed_seconds=3.0, outcome="complete"),
+        ])
+        sent = []
+
+        def reader(_run_id):
+            return next(snapshots, None)
+
+        def send(_token, sequence, message):
+            sent.append((sequence, message))
+            return True
+
+        orc._emit_stage_progress(
+            send, "token", "run-1", {"attempt": "attempt-1"},
+            threading.Event(), snapshot_reader=reader, interval=0.0)
+
+        self.assertEqual([sequence for sequence, _ in sent], [1, 2])
+        self.assertIn("complete", sent[-1][1])
+        self.assertNotIn("2s", sent[0][1])
 
 
 class ReleaseIdentityTests(unittest.TestCase):

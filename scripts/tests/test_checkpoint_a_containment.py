@@ -21,6 +21,18 @@ class CheckpointAContainment(unittest.TestCase):
         baseline.fast_route_resolution(self)
         self.runs = self.root / "runs"
 
+    def tearDown(self):
+        # Several cases deliberately create surviving marked processes to prove
+        # fail-closed reconciliation. If an assertion fails before its own
+        # cleanup, the survivor would leak into the next module and make it
+        # nondeterministic. Clean every run identity this module uses.
+        for run_id in ("test-run00", "final-owner", "other-project-run"):
+            for stat in orc._processes_for_run(run_id):
+                if stat.get("pid") in {os.getpid(), os.getppid()}:
+                    continue
+                self._kill_pid(stat["pid"])
+        baseline.ControlTests.tearDown(self)
+
     def _save(self, state=None):
         orc.save(self.rundir, state or self.state)
 
