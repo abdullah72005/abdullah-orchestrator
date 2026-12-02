@@ -1371,8 +1371,46 @@ def _run_state(run_id):
     return _safe_read(Path(DEFAULT_STATE) / str(run_id) / "state.json")
 
 
+def _read_lease_file(path):
+    """One typed registry reader: missing, invalid, unreadable or valid.
+
+    ``_safe_read`` collapses a missing file and a corrupt file to ``None``; that
+    is exactly the distinction ownership admission must preserve.  A corrupt or
+    unreadable record is never treated as "absent" and is never overwritten.
+    """
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {"state": "missing", "record": None, "path": str(path),
+                "sha256": None, "error": None}
+    except OSError as exc:
+        return {"state": "unreadable", "record": None, "path": str(path),
+                "sha256": None, "error": f"{exc.__class__.__name__}: {exc}"}
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return {"state": "invalid", "record": None, "path": str(path),
+                "sha256": digest, "error": f"{exc.__class__.__name__}: {exc}"}
+    if not isinstance(value, dict):
+        return {"state": "invalid", "record": None, "path": str(path),
+                "sha256": digest, "error": "registry record is not a JSON object"}
+    run_id = value.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        return {"state": "invalid", "record": value, "path": str(path),
+                "sha256": digest, "error": "registry record has no run_id"}
+    return {"state": "valid", "record": value, "path": str(path),
+            "sha256": digest, "error": None}
+
+
+def _checkout_lease_state(key):
+    return _read_lease_file(_lease_path(key))
+
+
 def _lease_record(key):
-    return _safe_read(_lease_path(key))
+    """Validated registry record, or None when missing/corrupt/unreadable."""
+    return _checkout_lease_state(key)["record"]
 
 
 def _conflict_resolution(owner_id=None, run_id=None, kind="conflict"):
@@ -1389,6 +1427,28 @@ def _conflict_resolution(owner_id=None, run_id=None, kind="conflict"):
             "python3 <SKILL_DIR>/scripts/orchestrator.py checkout-recover "
             "--project <project> --owner <owner-run> --reason '<reason>' "
             "--acknowledge '<scope>'")
+        return " ".join(commands)
+    if kind in {"invalid", "unreadable"}:
+        commands.append(
+            "python3 <SKILL_DIR>/scripts/orchestrator.py checkout-status "
+            "--project <project>")
+        commands.append(
+            "python3 <SKILL_DIR>/scripts/orchestrator.py checkout-recover "
+            "--project <project> --owner <owner-run> --reason '<reason>' "
+            "--acknowledge '<scope>'")
+        commands.append(
+            "Recovery backs up the exact corrupt/unreadable bytes before removal "
+            "and requires positive proof that the owner run has no active work "
+            "or marked processes; never delete the registry by hand.")
+        return " ".join(commands)
+    if kind == "generation_changed":
+        commands.append(
+            "python3 <SKILL_DIR>/scripts/orchestrator.py checkout-status "
+            "--project <project>")
+        commands.append(
+            "Inspect the owner run and registry generation; do not overwrite a "
+            "newer lease generation. Re-adopt only the current generation with "
+            "`python3 <SKILL_DIR>/scripts/orchestrator.py adopt <run>`.")
         return " ".join(commands)
     if kind in {"inconsistent", "containment"}:
         commands.append(
@@ -1534,6 +1594,7 @@ def _owner_block(owner_id, record):
 def acquire_checkout_lease(project: Path, run_id, lease_id=None):
     """Atomically reserve one checkout for one run; fail closed on conflict."""
     identity = checkout_identity(project)
+    requested_lease_id = lease_id
     lease_id = lease_id or uuid.uuid4().hex
     # Refuse obvious legacy conflicts before creating any registry artifact.
     pre = find_checkout_conflicts(identity, exclude_run=run_id)
@@ -1547,7 +1608,16 @@ def acquire_checkout_lease(project: Path, run_id, lease_id=None):
             resolution=_conflict_resolution(pre[0]["run_id"], run_id, kind))
     with _lease_lock(identity["key"]):
         path = _lease_path(identity["key"])
-        existing = _safe_read(path)
+        observed = _read_lease_file(path)
+        if observed["state"] in {"invalid", "unreadable"}:
+            raise CheckoutOwnedError(
+                f"Checkout registry record at {path} is {observed['state']}; "
+                "ownership is uncertain and no lease may be taken or overwritten. "
+                "Inspect it and use the backup-first `checkout-recover` path.",
+                owner=observed.get("record") or {}, state=observed["state"],
+                resolution=_conflict_resolution(run_id=run_id,
+                                                kind=observed["state"]))
+        existing = observed["record"]
         if isinstance(existing, dict) and existing.get("run_id") not in {None, run_id}:
             owner_id = existing.get("run_id")
             status, owner_state = _owner_block(owner_id, existing)
@@ -1591,6 +1661,17 @@ def acquire_checkout_lease(project: Path, run_id, lease_id=None):
                     owner=existing, state="conflict",
                     resolution=_conflict_resolution(owner_id, run_id, "conflict"))
             # final owner without active work: replace below.
+        elif (isinstance(existing, dict) and existing.get("run_id") == run_id
+              and requested_lease_id
+              and existing.get("lease_id") not in {None, requested_lease_id}):
+            # A stale state/lease generation must never silently replace the
+            # registry's current generation (for example after a concurrent
+            # adopt/recovery wrote a newer owner record).
+            raise CheckoutOwnedError(
+                f"Checkout lease generation changed for run {run_id!r}; "
+                "refusing to overwrite the current registry generation",
+                owner=existing, state="generation_changed",
+                resolution=_conflict_resolution(run_id, run_id, "generation_changed"))
         conflicts = find_checkout_conflicts(
             identity, exclude_run=run_id,
             git_budget=CHECKOUT_CONFLICT_LOCKED_GIT_BUDGET_SECONDS)
@@ -1624,7 +1705,14 @@ def activate_checkout_lease(project, run_id, lease_id):
     identity = checkout_identity(project)
     with _lease_lock(identity["key"]):
         path = _lease_path(identity["key"])
-        record = _safe_read(path)
+        observed = _read_lease_file(path)
+        if observed["state"] in {"invalid", "unreadable"}:
+            raise CheckoutOwnedError(
+                "Checkout lease record is invalid or unreadable during activation; "
+                "ownership cannot be re-proved and the registry is unchanged",
+                owner=observed.get("record") or {}, state=observed["state"],
+                resolution=_conflict_resolution(run_id, run_id, observed["state"]))
+        record = observed["record"]
         if not isinstance(record, dict) or record.get("run_id") != run_id:
             raise CheckoutOwnedError(
                 "Checkout lease disappeared or changed during run creation",
@@ -1686,7 +1774,11 @@ def _device_only_rebind_allowed(state, identity, lease):
         return False, "the filesystem device number did not change"
     if old[1] != new[1] or new[1] == "0":
         return False, "the checkout inode changed"
-    record = _lease_record(lease.get("checkout_key"))
+    observed = _checkout_lease_state(lease.get("checkout_key"))
+    if observed["state"] != "valid":
+        return False, (f"the previous registry record is {observed['state']}; "
+                       "ownership cannot be re-proved")
+    record = observed["record"]
     if not isinstance(record, dict) or record.get("run_id") != run_id:
         return False, "the previous registry record is not owned by this run"
     if (record.get("lease_id") and lease.get("lease_id")
@@ -1712,13 +1804,40 @@ def _rebind_checkout_lease(state, identity, lease):
         for key in keys:
             stack.enter_context(_lease_lock(key))
         old_path = _lease_path(old_key)
-        record = _safe_read(old_path)
+        observed = _read_lease_file(old_path)
+        if observed["state"] in {"invalid", "unreadable"}:
+            raise CheckoutOwnedError(
+                "Cannot rebind: the recorded checkout lease is "
+                f"{observed['state']}; ownership cannot be re-proved",
+                owner=observed.get("record") or {}, state=observed["state"],
+                resolution=_conflict_resolution(run_id, run_id, observed["state"]))
+        if observed["state"] == "missing":
+            raise CheckoutOwnedError(
+                "Cannot rebind: the recorded checkout lease is missing",
+                state="orphaned",
+                resolution=_conflict_resolution(run_id, run_id, "orphaned"))
+        record = observed["record"]
         if not isinstance(record, dict) or record.get("run_id") != run_id:
             raise CheckoutOwnedError(
                 "Cannot rebind: the recorded checkout lease is not owned by this run",
                 owner=record or {}, state="identity_changed",
                 resolution=_conflict_resolution(run_id, run_id, "conflict"))
-        occupant = _safe_read(_lease_path(new_key))
+        if (record.get("lease_id") and lease.get("lease_id")
+                and record.get("lease_id") != lease.get("lease_id")):
+            raise CheckoutOwnedError(
+                "Cannot rebind: the registry lease generation changed",
+                owner=record, state="generation_changed",
+                resolution=_conflict_resolution(run_id, run_id, "generation_changed"))
+        occupant_state = _read_lease_file(_lease_path(new_key))
+        if occupant_state["state"] in {"invalid", "unreadable"}:
+            raise CheckoutOwnedError(
+                "Cannot rebind: the remounted checkout key has an "
+                f"{occupant_state['state']} registry record",
+                owner=occupant_state.get("record") or {},
+                state=occupant_state["state"],
+                resolution=_conflict_resolution(run_id, run_id,
+                                                occupant_state["state"]))
+        occupant = occupant_state["record"]
         if (isinstance(occupant, dict)
                 and occupant.get("run_id") not in {None, run_id}):
             raise CheckoutOwnedError(
@@ -1759,7 +1878,14 @@ def ensure_checkout_lease(state, *, adopt_legacy=True):
     lease = state.get("project_lease")
     if isinstance(lease, dict) and lease.get("checkout_key"):
         if lease.get("checkout_key") != identity["key"]:
-            record = _lease_record(identity["key"])
+            current = _checkout_lease_state(identity["key"])
+            if current["state"] in {"invalid", "unreadable"}:
+                raise CheckoutOwnedError(
+                    "Checkout registry record for the current checkout is "
+                    f"{current['state']}; ownership is uncertain",
+                    owner=current.get("record") or {}, state=current["state"],
+                    resolution=_conflict_resolution(run_id, run_id, current["state"]))
+            record = current["record"]
             if isinstance(record, dict) and record.get("run_id") == run_id:
                 # A previous rebind already moved the registry; re-sync state.
                 _apply_rebound_lease(state, lease, identity)
@@ -1774,7 +1900,14 @@ def ensure_checkout_lease(state, *, adopt_legacy=True):
                         resolution="Inspect the checkout and run `orchestrator.py adopt <run>` after resolving identity.")
                 _rebind_checkout_lease(state, identity, lease)
                 _apply_rebound_lease(state, lease, identity)
-        record = _lease_record(identity["key"])
+        observed = _checkout_lease_state(identity["key"])
+        if observed["state"] in {"invalid", "unreadable"}:
+            raise CheckoutOwnedError(
+                "Checkout registry record is "
+                f"{observed['state']}; ownership is uncertain and admission is refused",
+                owner=observed.get("record") or {}, state=observed["state"],
+                resolution=_conflict_resolution(run_id, run_id, observed["state"]))
+        record = observed["record"]
         if not isinstance(record, dict) or record.get("run_id") != run_id:
             return acquire_checkout_lease(Path(project), run_id, lease.get("lease_id"))
         if record.get("status") == "initializing":
@@ -1814,8 +1947,9 @@ def release_checkout_lease(state):
     lease = state.get("project_lease") or {}
     with _lease_lock(identity["key"]):
         path = _lease_path(identity["key"])
-        record = _safe_read(path)
-        if not isinstance(record, dict) or record.get("run_id") != run_id:
+        observed = _read_lease_file(path)
+        record = observed["record"]
+        if observed["state"] != "valid" or not isinstance(record, dict) or record.get("run_id") != run_id:
             return
         if lease.get("lease_id") and record.get("lease_id") != lease.get("lease_id"):
             return
@@ -1842,10 +1976,18 @@ def checkout_conflict(state):
         return None
     try:
         identity = checkout_identity(Path(project))
-        record = _lease_record(identity["key"])
+        lease_state = _checkout_lease_state(identity["key"])
+        record = lease_state["record"]
         conflicts = find_checkout_conflicts(identity, exclude_run=run_id)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return None
+    if lease_state["state"] in {"invalid", "unreadable"}:
+        # A corrupt/unreadable registry record is an ownership conflict.  It
+        # must block admission until a backup-first recovery proves no owner.
+        return {"kind": lease_state["state"], "owner": lease_state.get("record") or {},
+                "lease_state": lease_state["state"],
+                "resolution": _conflict_resolution(run_id, run_id,
+                                                   lease_state["state"])}
     if isinstance(record, dict) and record.get("run_id") not in {None, run_id}:
         status, owner_state = _owner_block(record.get("run_id"), record)
         if status in {"initializing", "orphaned", "active", "inconsistent", "containment"}:
@@ -1861,10 +2003,13 @@ def checkout_conflict(state):
 
 def checkout_status(project):
     identity = checkout_identity(Path(project))
-    record = _lease_record(identity["key"])
+    lease_state = _checkout_lease_state(identity["key"])
+    record = lease_state["record"]
     conflicts = find_checkout_conflicts(identity)
-    owner_id = record.get("run_id") if isinstance(record, dict) else None
-    if owner_id:
+    owner_id = record.get("run_id") if lease_state["state"] == "valid" else None
+    if lease_state["state"] in {"invalid", "unreadable"}:
+        resolution = _conflict_resolution(None, None, lease_state["state"])
+    elif owner_id:
         status, _owner_state = _owner_block(owner_id, record)
         resolution = _conflict_resolution(owner_id, None, status)
     elif conflicts:
@@ -1873,8 +2018,11 @@ def checkout_status(project):
         resolution = _conflict_resolution(conflicts[0]["run_id"], None, kind)
     else:
         resolution = None
-    return {"ok": True, "checkout": identity, "lease": record, "conflicts": conflicts,
-            "resolution": resolution}
+    return {"ok": True, "checkout": identity, "lease": record,
+            "lease_state": lease_state["state"],
+            "lease_error": lease_state.get("error"),
+            "lease_sha256": lease_state.get("sha256"),
+            "conflicts": conflicts, "resolution": resolution}
 
 
 def _append_lease_audit(identity, entry):
@@ -3271,17 +3419,11 @@ def _opencode_run_bounded(argv, cwd, env, timeout, *, cancel=None, deadline=None
         if proc is not None:
             if stopped_early:
                 # The expected response was observed; end the probe promptly.
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                _kill_owned_process(proc, record)
             try:
                 proc.wait(timeout=OPENCODE_INSPECTION_WAIT_SECONDS)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                _kill_owned_process(proc, record)
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
@@ -5940,6 +6082,105 @@ def assert_state_compatible(state):
     return compatibility
 
 
+def _checkout_recovery_proof(owner_id, owner_state, record):
+    """Positive-proof gate shared by normal and backup-first recovery.
+
+    Recovery never assumes that absent work means safe ownership: a readable
+    owner state must be final with proven-stopped executions, and an unreadable
+    owner state always refuses.  With no readable state, the recorded owner
+    process (when any) must be proven not alive and no run marker may survive.
+    """
+    if owner_state is not None:
+        for target in ("active_job", "active_check"):
+            item = owner_state.get(target)
+            if not isinstance(item, dict) or not item:
+                continue
+            inspection = inspect_execution(item, run_id=owner_id, include_run=False)
+            if not inspection["stopped"]:
+                raise RuntimeError(
+                    f"Owner run {owner_id!r} has active or uncertain execution "
+                    f"({target}: {_containment_detail(inspection)}); reconcile/interrupt first")
+        if owner_state.get("status") not in FINAL_STATES:
+            raise RuntimeError(
+                "Owner run is not final; retire it explicitly with `orchestrator.py retire` "
+                "or reconcile its execution first")
+        if owner_state.get("active_job") or owner_state.get("active_check"):
+            raise RuntimeError(
+                "Owner run still records active work; reconcile or prove termination before recovery")
+    else:
+        owner_identity = (record or {}).get("owner_identity") or {
+            "pid": (record or {}).get("owner_pid")}
+        if _identity_alive(owner_identity):
+            raise RuntimeError("Recorded owner process is still alive; retry or interrupt it first")
+    live = _state_containment_survivors(owner_state or {}, owner_id)
+    if live:
+        raise RuntimeError(
+            "Processes still carry this run's identity; inspect/terminate them first: " +
+            ", ".join(str(item["pid"]) for item in live))
+
+
+def _recover_uncertain_checkout_lease(identity, path, observed, owner_id,
+                                      owner_dir, owner_state_path, reason,
+                                      acknowledge):
+    """Backup-first recovery for an invalid/unreadable registry record.
+
+    The exact bytes are preserved before removal, and the transition is only
+    applied while the same registry state/digest is re-observed under the
+    checkout lock.  Admission remains refused until this explicit proof gate.
+    """
+    if owner_state_path.exists() and _safe_read(owner_state_path) is None:
+        raise RuntimeError(
+            f"Owner run {owner_id!r} has an unreadable or corrupt state file; "
+            "inspect it before clearing checkout ownership (registry unchanged)")
+    owner_lock = (exclusive(owner_dir, blocking=True)
+                  if owner_dir.is_dir() else contextlib.nullcontext())
+    with owner_lock:
+        owner_state = _safe_read(owner_state_path)
+        with _lease_lock(identity["key"]):
+            path = _lease_path(identity["key"])
+            current = _read_lease_file(path)
+            if (current["state"] not in {"invalid", "unreadable"}
+                    or current.get("state") != observed.get("state")
+                    or current.get("sha256") != observed.get("sha256")):
+                raise RuntimeError(
+                    "Checkout registry changed during recovery; inspect and retry")
+            _checkout_recovery_proof(owner_id, owner_state,
+                                     observed.get("record") or {})
+            raw = path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != observed.get("sha256"):
+                raise RuntimeError(
+                    "Checkout registry bytes changed during recovery; inspect and retry")
+            backup_dir = leases_root() / "recovered"
+            _secure_dir(backup_dir)
+            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S")
+            backup = backup_dir / (
+                f"{identity['key']}-{stamp}-{digest[:12]}."
+                f"{observed['state']}.json")
+            with backup.open("xb") as stream:
+                stream.write(raw)
+            _secure_file(backup)
+            if hashlib.sha256(backup.read_bytes()).hexdigest() != digest:
+                raise RuntimeError(
+                    "Checkout registry backup failed digest validation; registry unchanged")
+            path.unlink()
+            audit_path = _append_lease_audit(identity, {
+                "action": "checkout_recover", "at": now(),
+                "actor": _operator_actor(), "project": identity["path"],
+                "owner": owner_id, "reason": reason, "acknowledge": acknowledge,
+                "record": observed.get("record"),
+                "registry_state": observed["state"],
+                "registry_sha256": digest, "backup": str(backup),
+                "owner_state_summary": ({key: owner_state.get(key) for key in
+                                         ("id", "status", "phase", "project", "updated_at",
+                                          "active_job", "active_check")}
+                                        if isinstance(owner_state, dict) else None),
+                "registry": str(path)})
+    return {"ok": True, "project": identity["path"], "owner": owner_id,
+            "lease_state": observed["state"], "backup": str(backup),
+            "audit": audit_path}
+
+
 def checkout_recover(project, owner_id, reason, acknowledge):
     """Explicitly clear an orphaned/stale registry record after evidence review.
 
@@ -5948,6 +6189,10 @@ def checkout_recover(project, owner_id, reason, acknowledge):
     first read and the unlink is never stripped of its lease.  Lock order is
     established run -> checkout at the removal step; the registry lock is held
     only for reads before it.
+
+    A corrupt or unreadable registry record is never treated as absent: the
+    backup-first path preserves the exact bytes and still requires positive
+    proof that no active owner remains.
     """
     _operator_action_allowed("checkout-recover")
     reason = (reason or "").strip()
@@ -5960,14 +6205,24 @@ def checkout_recover(project, owner_id, reason, acknowledge):
     except ValueError:
         owner_dir = Path(DEFAULT_STATE) / str(owner_id)
     owner_state_path = owner_dir / "state.json"
+    path = _lease_path(identity["key"])
+    uncertain = None
     with _lease_lock(identity["key"]):
-        path = _lease_path(identity["key"])
-        record = _safe_read(path)
-        if not isinstance(record, dict):
+        observed = _read_lease_file(path)
+        if observed["state"] == "missing":
             raise RuntimeError("No checkout lease record exists")
-        if record.get("run_id") != owner_id:
-            raise RuntimeError(f"Registry owner is {record.get('run_id')!r}, not {owner_id!r}")
-        observed_lease_id = record.get("lease_id")
+        if observed["state"] in {"invalid", "unreadable"}:
+            uncertain = observed
+        else:
+            record = observed["record"]
+            if record.get("run_id") != owner_id:
+                raise RuntimeError(
+                    f"Registry owner is {record.get('run_id')!r}, not {owner_id!r}")
+            observed_lease_id = record.get("lease_id")
+    if uncertain is not None:
+        return _recover_uncertain_checkout_lease(
+            identity, path, uncertain, owner_id, owner_dir,
+            owner_state_path, reason, acknowledge)
     if owner_state_path.exists() and _safe_read(owner_state_path) is None:
         raise RuntimeError(
             f"Owner run {owner_id!r} has an unreadable or corrupt state file; "
@@ -5978,38 +6233,17 @@ def checkout_recover(project, owner_id, reason, acknowledge):
         owner_state = _safe_read(owner_state_path)
         with _lease_lock(identity["key"]):
             path = _lease_path(identity["key"])
-            record = _safe_read(path)
-            if (not isinstance(record, dict) or record.get("run_id") != owner_id
+            current = _read_lease_file(path)
+            if current["state"] != "valid":
+                raise RuntimeError(
+                    "Checkout lease changed during recovery; inspect and retry")
+            record = current["record"]
+            if (record.get("run_id") != owner_id
                     or record.get("checkout_key") != identity["key"]
                     or record.get("lease_id") != observed_lease_id):
                 raise RuntimeError(
                     "Checkout lease changed during recovery; inspect and retry")
-            if owner_state is not None:
-                for target in ("active_job", "active_check"):
-                    item = owner_state.get(target)
-                    if not isinstance(item, dict) or not item:
-                        continue
-                    inspection = inspect_execution(item, run_id=owner_id, include_run=False)
-                    if not inspection["stopped"]:
-                        raise RuntimeError(
-                            f"Owner run {owner_id!r} has active or uncertain execution "
-                            f"({target}: {_containment_detail(inspection)}); reconcile/interrupt first")
-                if owner_state.get("status") not in FINAL_STATES:
-                    raise RuntimeError(
-                        "Owner run is not final; retire it explicitly with `orchestrator.py retire` "
-                        "or reconcile its execution first")
-                if owner_state.get("active_job") or owner_state.get("active_check"):
-                    raise RuntimeError(
-                        "Owner run still records active work; reconcile or prove termination before recovery")
-            else:
-                owner_identity = record.get("owner_identity") or {"pid": record.get("owner_pid")}
-                if _identity_alive(owner_identity):
-                    raise RuntimeError("Recorded owner process is still alive; retry or interrupt it first")
-            live = _state_containment_survivors(owner_state or {}, owner_id)
-            if live:
-                raise RuntimeError(
-                    "Processes still carry this run's identity; inspect/terminate them first: " +
-                    ", ".join(str(item["pid"]) for item in live))
+            _checkout_recovery_proof(owner_id, owner_state, record)
             path.unlink()
             audit_path = _append_lease_audit(identity, {
                 "action": "checkout_recover", "at": now(), "actor": _operator_actor(),
@@ -6054,9 +6288,13 @@ def retire_run(run_id, reason, acknowledge):
                 continue
             inspection = inspect_execution(identity_item, run_id=run_id, include_run=False)
             if not inspection["stopped"]:
+                attempt = identity_item.get("id") or target
                 raise RuntimeError(
-                    f"Cannot retire {run_id}: {target} is not proven stopped "
-                    f"({_containment_detail(inspection)}); interrupt/reconcile it first")
+                    f"Cannot retire {run_id}: current attempt {attempt!r} ({target}) is not "
+                    f"proven stopped ({_containment_detail(inspection)}). Run "
+                    f"`python3 <SKILL_DIR>/scripts/orchestrator.py interrupt {run_id} --reason '<why>'` "
+                    f"then `python3 <SKILL_DIR>/scripts/orchestrator.py reconcile {run_id}` "
+                    "before retiring.")
             terminations.append({"target": target, "liveness": inspection["liveness"],
                                  "survivors": inspection["survivors"]})
         live = _state_containment_survivors(state, run_id)
@@ -6362,11 +6600,117 @@ def job_liveness(job):
 
 
 def _signal_members(members, sig):
+    """Deprecated compatibility shim; callers must use _signal_identities.
+
+    Kept for external callers that pass already-verified process records.
+    """
     for stat in members:
         try:
             os.kill(stat["pid"], sig)
         except OSError:
             pass
+
+
+def _capture_identities(stats):
+    """Capture the first (pid, starttime) seen per PID at enumeration."""
+    tracked, seen = [], set()
+    for stat in stats or []:
+        if not isinstance(stat, dict):
+            continue
+        pid = stat.get("pid")
+        start = stat.get("starttime", stat.get("pid_start"))
+        if not pid or start is None:
+            continue
+        try:
+            pid = int(pid)
+            start = int(start)
+        except (TypeError, ValueError):
+            continue
+        if pid in seen:
+            continue
+        seen.add(pid)
+        tracked.append({"pid": pid, "pid_start": start})
+    return tracked
+
+
+def _tracked_liveness(identities):
+    """Re-resolve captured identities: live, replaced (reused PID), vanished."""
+    live, replaced, vanished = [], [], []
+    for identity in identities:
+        stat = process_stat(identity["pid"])
+        if not stat:
+            vanished.append(identity["pid"])
+            continue
+        if stat.get("starttime") != identity["pid_start"]:
+            replaced.append({"pid": identity["pid"],
+                             "expected_start": identity["pid_start"],
+                             "observed_start": stat.get("starttime")})
+        elif stat.get("state") in {"Z", "X", "x"}:
+            vanished.append(identity["pid"])
+        else:
+            live.append(stat)
+    return live, replaced, vanished
+
+
+def _signal_identities(identities, sig):
+    """Signal only identities still matching their captured start time.
+
+    The start time is re-read immediately before every ``os.kill`` so a PID
+    reassigned after enumeration (between signal rounds or between the final
+    stop proof and the signal) is reported replaced and left untouched.
+    """
+    signalled, replaced, vanished = [], [], []
+    for identity in identities:
+        stat = process_stat(identity["pid"])
+        if not stat:
+            vanished.append(identity["pid"])
+            continue
+        if stat.get("starttime") != identity["pid_start"]:
+            replaced.append({"pid": identity["pid"],
+                             "expected_start": identity["pid_start"],
+                             "observed_start": stat.get("starttime")})
+            continue
+        if stat.get("state") in {"Z", "X", "x"}:
+            vanished.append(identity["pid"])
+            continue
+        try:
+            os.kill(identity["pid"], sig)
+            signalled.append(identity["pid"])
+        except OSError:
+            vanished.append(identity["pid"])
+    return {"signalled": signalled, "replaced": replaced,
+            "vanished": vanished}
+
+
+def _kill_owned_process(proc, record=None, sig=signal.SIGKILL):
+    """Last-resort kill for a still-retained Popen child, never a raw group.
+
+    Popen keeps the child unreaped while ``poll()`` is None, so its PID cannot
+    be reused.  When a recorded identity exists it must still match; otherwise
+    the caller receives a typed refusal instead of a bare group signal.
+    """
+    if proc is None:
+        return {"sent": False, "reason": "no_process"}
+    if proc.poll() is not None:
+        return {"sent": False, "reason": "already_exited"}
+    identity = job_identity(record) if isinstance(record, dict) else {}
+    pid = identity.get("pid")
+    start = identity.get("pid_start")
+    try:
+        if pid is not None and int(pid) != int(proc.pid):
+            return {"sent": False, "reason": "identity_mismatch"}
+    except (TypeError, ValueError):
+        return {"sent": False, "reason": "identity_mismatch"}
+    stat = process_stat(proc.pid)
+    if not stat:
+        return {"sent": False, "reason": "process_missing"}
+    if start is not None and stat.get("starttime") != start:
+        return {"sent": False, "reason": "identity_uncertain"}
+    try:
+        os.kill(proc.pid, sig)
+    except OSError as exc:
+        return {"sent": False, "reason": exc.__class__.__name__}
+    return {"sent": True, "reason": "sigkill", "pid": proc.pid}
 
 
 def _descendant_pids(pid):
@@ -6473,59 +6817,144 @@ def terminate_identity(job, grace=8):
     owner = verification["owner_stat"]
     owner_identity = {"pid": owner["pid"], "pid_start": owner["starttime"],
                       "boot_id": ident.get("boot_id")}
-    live = _owner_members(owner)
-    descendants = _descendant_pids(owner["pid"])
-    tracked = set(descendants) | {item["pid"] for item in live}
-    signalled = sorted({item["pid"] for item in live} | descendants)
-    _signal_members(live, signal.SIGTERM)
-    _signal_members(_live_extra(descendants), signal.SIGTERM)
+    # Capture the exact identity of every target at enumeration.  All later
+    # signals and the final stop proof re-verify this (pid, starttime) pair, so
+    # a PID reused by an unrelated process is never signalled or reported as an
+    # owned survivor.
+    tracked = _capture_identities(
+        list(_owner_members(owner)) + _live_extra(_descendant_pids(owner["pid"])))
+    rounds = []
+    replaced = {}
+
+    def refresh_tracked():
+        if not _owner_alive(owner_identity):
+            return
+        known = {item["pid"] for item in tracked}
+        for identity in _capture_identities(_owner_members(owner)):
+            if identity["pid"] not in known:
+                tracked.append(identity)
+                known.add(identity["pid"])
+
+    def signal_round(sig):
+        refresh_tracked()
+        result = _signal_identities(tracked, sig)
+        for item in result["replaced"]:
+            replaced[item["pid"]] = item
+        rounds.append({"signal": int(sig), **result})
+        return result
+
+    signal_round(signal.SIGTERM)
     deadline = time.monotonic() + max(0.1, grace)
     while time.monotonic() < deadline:
-        if not _owner_members(owner) and not _live_extra(tracked):
+        refresh_tracked()
+        remaining, just_replaced, _vanished = _tracked_liveness(tracked)
+        for item in just_replaced:
+            replaced[item["pid"]] = item
+        if not remaining:
             break
         time.sleep(0.1)
-    remaining_members = _owner_members(owner)
-    extra = _live_extra(tracked)
-    if remaining_members or extra:
-        _signal_members(remaining_members, signal.SIGKILL)
-        _signal_members(extra, signal.SIGKILL)
+    remaining, just_replaced, _vanished = _tracked_liveness(tracked)
+    for item in just_replaced:
+        replaced[item["pid"]] = item
+    if remaining:
+        signal_round(signal.SIGKILL)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            if not _owner_members(owner) and not _live_extra(tracked):
+            refresh_tracked()
+            remaining, just_replaced, _vanished = _tracked_liveness(tracked)
+            for item in just_replaced:
+                replaced[item["pid"]] = item
+            if not remaining:
                 break
             time.sleep(0.1)
-    final_members = _owner_members(owner)
-    extra = _live_extra(tracked)
-    remaining_pids = [stat["pid"] for stat in final_members]
-    remaining_pids += [stat["pid"] for stat in extra
-                       if stat["pid"] not in remaining_pids]
-    stopped = not _owner_alive(owner_identity) and not final_members and not extra
+    refresh_tracked()
+    final_live, final_replaced, _vanished = _tracked_liveness(tracked)
+    for item in final_replaced:
+        replaced[item["pid"]] = item
+    remaining_pids = [stat["pid"] for stat in final_live]
+    signalled = sorted({pid for item in rounds for pid in item["signalled"]})
+    replaced_pids = sorted(replaced)
+    # A reused PID proves the original process exited, but it also makes the
+    # stop proof ambiguous.  Fail closed with a typed uncertain result rather
+    # than claiming a live owned execution was stopped.
+    stopped = (not _owner_alive(owner_identity) and not final_live
+               and not replaced_pids)
+    method = "sigterm_sigkill"
+    reason = None
+    if replaced_pids:
+        method = "identity_uncertain"
+        reason = "target_replaced"
     return {"stopped": stopped,
             "remaining": remaining_pids,
+            "replaced": replaced_pids,
+            "replaced_detail": [replaced[pid] for pid in replaced_pids],
             "zombies": [stat["pid"] for stat in _all_process_stats()
-                        if stat["pid"] in tracked
+                        if stat["pid"] in {item["pid"] for item in tracked}
                         and stat["state"] in {"Z", "X", "x"}],
-            "descendants": sorted(tracked), "signalled": signalled,
-            "method": "sigterm_sigkill", "identity": ident}
+            "descendants": sorted(item["pid"] for item in tracked),
+            "signalled": signalled, "rounds": rounds,
+            "method": method, "reason": reason, "identity": ident}
 
 
 def _terminate_session_children(leader_pid, grace=2):
-    """Guard helper: kill every non-zombie member of the guard's session."""
+    """Guard helper: stop verified members of the guard's own session.
+
+    Membership is captured as (pid, starttime) at enumeration and re-verified
+    immediately before each signal, so a reused PID is never signalled.  A
+    replaced identity is reported instead of silently counted as stopped.
+    """
     me = os.getpid()
-    members = [stat for stat in _all_process_stats()
-               if stat["session"] == leader_pid and stat["pid"] != me]
-    _signal_members(members, signal.SIGTERM)
-    deadline = time.monotonic() + grace
+
+    def snapshot():
+        return [stat for stat in _all_process_stats()
+                if stat["session"] == leader_pid and stat["pid"] != me
+                and stat["state"] not in {"Z", "X", "x"}]
+
+    tracked = _capture_identities(snapshot())
+    rounds = []
+    replaced = {}
+
+    def signal_round(sig):
+        known = {item["pid"] for item in tracked}
+        for identity in _capture_identities(snapshot()):
+            if identity["pid"] not in known:
+                tracked.append(identity)
+                known.add(identity["pid"])
+        result = _signal_identities(tracked, sig)
+        for item in result["replaced"]:
+            replaced[item["pid"]] = item
+        rounds.append({"signal": int(sig), **result})
+
+    signal_round(signal.SIGTERM)
+    deadline = time.monotonic() + max(0.1, grace)
     while time.monotonic() < deadline:
-        members = [stat for stat in _all_process_stats()
-                   if stat["session"] == leader_pid and stat["pid"] != me
-                   and stat["state"] not in {"Z", "X", "x"}]
-        if not members:
-            return
+        remaining, just_replaced, _vanished = _tracked_liveness(tracked)
+        for item in just_replaced:
+            replaced[item["pid"]] = item
+        if not remaining:
+            break
         time.sleep(0.1)
-    members = [stat for stat in _all_process_stats()
-               if stat["session"] == leader_pid and stat["pid"] != me]
-    _signal_members(members, signal.SIGKILL)
+    remaining, just_replaced, _vanished = _tracked_liveness(tracked)
+    for item in just_replaced:
+        replaced[item["pid"]] = item
+    if remaining:
+        signal_round(signal.SIGKILL)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            remaining, just_replaced, _vanished = _tracked_liveness(tracked)
+            for item in just_replaced:
+                replaced[item["pid"]] = item
+            if not remaining:
+                break
+            time.sleep(0.1)
+    final_live, final_replaced, _vanished = _tracked_liveness(tracked)
+    for item in final_replaced:
+        replaced[item["pid"]] = item
+    return {"clean": not final_live and not replaced,
+            "tracked": sorted(item["pid"] for item in tracked),
+            "remaining": [stat["pid"] for stat in final_live],
+            "replaced": sorted(replaced), "rounds": rounds,
+            "scope": "guard session"}
 
 
 def _guard_entry(argv):
@@ -14014,14 +14443,14 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                     try:
                         proc.wait(timeout=8)
                     except subprocess.TimeoutExpired:
-                        os.killpg(proc.pid, signal.SIGKILL)
+                        _kill_owned_process(proc, job)
                     raise InterruptedError(f"Run {action} requested")
                 if time.monotonic() - started > timeout:
                     terminate_identity(job, grace=8)
                     try:
                         proc.wait(timeout=8)
                     except subprocess.TimeoutExpired:
-                        os.killpg(proc.pid, signal.SIGKILL)
+                        _kill_owned_process(proc, job)
                     raise TimeoutError(f"{role} ran beyond configured {timeout}s")
                 if live_permission is None and time.monotonic() - started >= 1.0:
                     observed = _prompt_signal_from_file(out_file, route)
@@ -14035,7 +14464,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                         try:
                             proc.wait(timeout=8)
                         except subprocess.TimeoutExpired:
-                            os.killpg(proc.pid, signal.SIGKILL)
+                            _kill_owned_process(proc, job)
                         raise RuntimeError(
                             "Recognized authority/credential prompt from "
                             f"{role}; dispatch stopped before the configured "
@@ -14454,10 +14883,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                _kill_owned_process(proc, job)
 
 
 def _compose_image_identity(value):
@@ -14972,10 +15398,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                         try:
                             proc.wait(timeout=8)
                         except subprocess.TimeoutExpired:
-                            try:
-                                os.killpg(proc.pid, signal.SIGKILL)
-                            except OSError:
-                                pass
+                            _kill_owned_process(proc, state["active_check"])
                         escaped = _check_token_processes(token)
                         if escaped:
                             state["active_check"]["escaped_processes"] = escaped
@@ -14990,10 +15413,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                         try:
                             proc.wait(timeout=8)
                         except subprocess.TimeoutExpired:
-                            try:
-                                os.killpg(proc.pid, signal.SIGKILL)
-                            except OSError:
-                                pass
+                            _kill_owned_process(proc, state["active_check"])
                         escaped = _check_token_processes(token)
                         if escaped:
                             state["active_check"]["escaped_processes"] = escaped
@@ -15013,10 +15433,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                             try:
                                 proc.wait(timeout=8)
                             except subprocess.TimeoutExpired:
-                                try:
-                                    os.killpg(proc.pid, signal.SIGKILL)
-                                except OSError:
-                                    pass
+                                _kill_owned_process(proc, state["active_check"])
                             escaped = _check_token_processes(token)
                             if escaped:
                                 state["active_check"]["escaped_processes"] = escaped
@@ -15075,10 +15492,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                     try:
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except OSError:
-                            pass
+                        _kill_owned_process(proc, state["active_check"])
         # A check is contained by its own exact check identity (token, job id,
         # launch and recorded tree), never by a bare run-wide marker that an
         # unrelated stopped process from the same run could carry.
@@ -27261,6 +27675,26 @@ def _record_launch_missing(folder, state, target, identity, evidence, *,
     return str(path)
 
 
+def _record_identity_reconciliation(folder, state, target, identity, inspection,
+                                     *, reason, evidence):
+    """Durably record a proved boundary where the recorded PID was reused.
+
+    The replacement identity is deliberately not signalled; the start-time
+    mismatch is the positive proof that the owned execution exited.
+    """
+    job_id = identity.get("id") or target
+    path = (Path(folder) / "jobs"
+            / f"reconciliation-identity-{job_id}-{uuid.uuid4().hex[:8]}.json")
+    record = {"action": "identity_reconciliation", "at": now(),
+              "actor": _operator_actor(), "target": target, "job": identity,
+              "reason": reason, "evidence": evidence,
+              "replacement_untouched": True,
+              "inspection": inspection}
+    atomic_json(path, record)
+    state.setdefault("identity_reconciliations", []).append(record)
+    return str(path)
+
+
 def modify(run_id, action, role=None, retry_verification=False,
            launch_missing=False, evidence=None, confirmation=None):
     authorization = None
@@ -27582,7 +28016,29 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         lane_targets = _uncertain_parallel_lane_ids(state)
         if (not state.get("active_job") and not state.get("active_check")
                 and not lane_targets):
-            raise RuntimeError("No uncertain job/check identity to reconcile")
+            # Marker-only and legacy/missing-launch interruptions have no
+            # active identity to inspect.  Reconcile only after positive proof
+            # that no marked process remains: the survivor being gone is the
+            # proof, and it never licenses signalling a reused PID.
+            survivors = _state_containment_survivors(state, state.get("id"))
+            if survivors:
+                raise RuntimeError(
+                    "No active job/check identity, but marked run process(es) remain: "
+                    + ", ".join(str(item["pid"]) for item in survivors)
+                    + "; inspect/terminate them before reconciliation")
+            state.setdefault("reconciliations", []).append({
+                "at": now(), "mode": "marker_only_absent_identity",
+                "actor": _operator_actor(),
+                "survivors_observed": [],
+                "result": "no marked process remains"})
+            state["status"] = "paused"
+            state["pause_reason"] = (
+                "Reconciled a marker-only/legacy interruption after proving no "
+                "marked process remains; resume explicitly.")
+            save(folder, state)
+            journal_event(folder, state, "reconciled_marker_only",
+                          survivors=[])
+            return True
         if (state["status"] == "running" and not retry_verification
                 and state.get("active_job")
                 and _finished_dispatch_recovery_ready(folder, state)):
@@ -27611,6 +28067,15 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                 if launch_missing and reason == "no_process_identity":
                     _record_launch_missing(folder, state, target, item, evidence,
                                            run_id=state.get("id"), include_run=True)
+                elif reason == "pid_reused":
+                    # A start-time mismatch proves the recorded process exited.
+                    # The replacement is a different process and stays untouched;
+                    # record that exact proof so the run is not stranded.
+                    _record_identity_reconciliation(
+                        folder, state, target, item, inspection,
+                        reason="pid_reused",
+                        evidence="recorded PID start time no longer matches; "
+                                 "the replacement process is not owned and was not signalled")
                 else:
                     raise RuntimeError(
                         f"{target} execution identity is unproven ({_containment_detail(inspection)}); "
