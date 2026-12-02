@@ -451,7 +451,8 @@ class AntigravityHostTests(unittest.TestCase):
                              return_value={"ok": True, "missing": []}):
             result = orc.answer_consultation(
                 "test-run00", "approve",
-                confirmation="approve-plan:test-run00")
+                confirmation=orc.plan_approval_challenge(
+                    orc.load("test-run00")[1]))
         self.assertTrue(result["ok"])
         self.assertEqual(result["decision"], "accept")
         folder, state = orc.load("test-run00")

@@ -25,10 +25,17 @@ and where the trust boundary sits.
 
 | Gate | Created by | Accepted only by |
 |---|---|---|
-| Explicit plan consultation | `plan_approval=true` at start | Interactive operator: `approve-plan <run> --confirm approve-plan:<run>` |
+| Explicit plan consultation | `plan_approval=true` at start | Interactive operator: `approve-plan <run> --confirm <challenge>` |
 | Imported handoff | `approved_handoff` + `authorize_handoff` | The same protected operator confirmation |
 | Worker/host fallback | A real failed dispatch | Interactive operator: `approve-fallback` / `approve-worker-fallback` |
 | Sensitive route change | Route authorization request | Interactive operator: `authorize-route` / `switch-role` |
+
+The `<challenge>` is `approve-plan:<run>:<digest>` and is derived from the
+displayed proposal digest, checkout/lease identity, approval kind, plan revision
+and amendment epoch. Take the exact value from `status`/`consult`; a command
+copied while viewing an earlier revision, a bare `approve-plan:<run>` token or a
+replayed confirmation is refused. An explicit or imported gate with missing or
+legacy confirmation data is not admitted; it requires a fresh bound confirmation.
 
 `orchestrator_consult` presents the proposal and records the user's verbatim
 reply as discussion. A coordinator-supplied `response`, `decision`, `actor` or
@@ -39,15 +46,17 @@ The trust boundary is the operator's control of the interactive terminal and the
 OS account. A confirmation token typed by the operator in that terminal is
 accepted; a token pasted from a model, a same-user process that allocates its own
 TTY, or a fabricated transcript is a residual same-user risk, not a supported
-consent route. MCP elicitation is not implemented for any supported client, so
-the terminal path is the only supported consent path. The server does not
-advertise an elicitation capability.
+consent route. No supported client advertises host-mediated elicitation
+(Codex, Claude and Antigravity are all terminal-fallback), so the terminal path
+is the only supported consent path. The server does not advertise an elicitation
+capability; re-verify the host matrix before enabling one.
 
 Approvals are persisted with the run, checkout identity, lease ID, approval kind,
 proposal digest, plan revision and amendment epoch. A material amendment
-invalidates older approvals and returns the run to consultation. An imported
-handoff stays at `awaiting_plan_approval` with `confirmed: false` until the
-protected terminal approval runs.
+invalidates older approvals and returns the run to consultation with a fresh
+challenge for the new proposal. An imported handoff stays at
+`awaiting_plan_approval` with `confirmed: false` until the protected terminal
+approval runs.
 
 ## Retry and recovery
 

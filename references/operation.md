@@ -88,7 +88,7 @@ The MCP server exposes small foreground tools:
 | `orchestrator_reconcile` | Clear a proven-stopped uncertain attempt; fails closed |
 | `orchestrator_runs` | List recent runs for new-chat recovery |
 
-Plan approval, fallback authorization, route grants and worker-fallback consent are deliberately **not** MCP tools. A model cannot approve its own plan, authorize its own fallback, or grant its own billed route. Automatic progression is the default: a valid plan proceeds without approval, and risk/complexity/writer count never create a gate. Only an explicit design-consultation request (`plan_approval: true`) pauses; the user answers in the controlling conversation and the coordinator records that exact reply with `orchestrator_consult` (a material reply versions the plan, acceptance needs no terminal command). Legacy/manual `orchestrator.py approve-plan`, `approve-fallback`, `authorize-route` and `approve-worker-fallback` remain human-only CLI actions with exact typed confirmation, and the MCP server rejects those names.
+Plan approval, fallback authorization, route grants and worker-fallback consent are deliberately **not** MCP tools. A model cannot approve its own plan, authorize its own fallback, or grant its own billed route. Automatic progression is the default: a valid plan proceeds without approval, and risk/complexity/writer count never create a gate. Only an explicit design-consultation request (`plan_approval: true`) pauses; the user answers in the controlling conversation and the coordinator records that exact reply with `orchestrator_consult` (a material reply versions the plan; acceptance requires the bound terminal `approve-plan <run> --confirm <challenge>` command from status/consult). Legacy/manual `orchestrator.py approve-plan`, `approve-fallback`, `authorize-route` and `approve-worker-fallback` remain human-only CLI actions with exact typed confirmation, and the MCP server rejects those names.
 
 Each `orchestrator_stage` call runs one stage in the foreground. Send one short
 line in the current chat with the worker, model and effort, task and expected
@@ -135,8 +135,10 @@ answered before a valid plan exists. Present the proposal and actual questions
 in chat. Handle the reply in the controlling conversation: a material answer or
 requirement change is recorded with `orchestrator_consult` (`response`,
 `decision: "amend"`), which creates a versioned amended plan; acceptance of the
-unchanged proposal is recorded with `decision: "accept"` and needs no terminal
-command. A reply bound to a superseded plan revision or amendment epoch is
+unchanged proposal must be run by the user in an interactive terminal as
+`approve-plan <run> --confirm <bound-challenge>` shown by status/consult, because
+`orchestrator_consult` cannot grant consent. A reply or command bound to a
+superseded proposal digest, checkout/lease, plan revision or amendment epoch is
 rejected. Discussion cannot grant paid-route or destructive authorization, and
 approval of an earlier plan never authorizes its revision. Legacy/manual
 `approve-plan` stays available to a human but is not part of this flow.

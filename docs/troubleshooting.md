@@ -100,8 +100,10 @@ timeout below the stage budget; keep the server-scoped bound above
 That is expected: automatic progression is the default. A gate exists only when
 the user explicitly requested design consultation (`plan_approval: true`).
 Answer in the controlling conversation; the coordinator records it with
-`orchestrator_consult`. Do not run `approve-plan` for an ordinary run, and do not
-treat consultation as paid-route or destructive-action authorization.
+`orchestrator_consult`, but acceptance requires the user to run the bound
+`approve-plan <run> --confirm <challenge>` terminal command from status/consult.
+Do not run `approve-plan` for an ordinary run, and do not treat consultation as
+paid-route or destructive-action authorization.
 
 ## Run lifecycle
 

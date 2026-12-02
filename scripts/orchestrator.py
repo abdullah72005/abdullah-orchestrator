@@ -5989,6 +5989,11 @@ def require_human_operator(action, run_id, confirmation=None, *, expected=None):
             f"{action} requires an interactive operator terminal (no TTY detected). "
             "MCP tools and non-interactive model shells cannot approve it.")
     expected = expected or f"{action}:{run_id}"
+    if action == "approve-plan" and expected == f"{action}:{run_id}":
+        raise RuntimeError(
+            "approve-plan requires the bound proposal challenge shown by "
+            "orchestrator_status or orchestrator_consult; a bare run-id token "
+            "cannot identify a displayed proposal.")
     if confirmation != expected:
         raise RuntimeError(
             f"Confirmation mismatch. Re-run with --confirm {expected!r} from an "
@@ -15836,6 +15841,18 @@ def invalidate_for_amendment(state, entry, *, material):
         state["plan"] = None
         state["plan_version"] = None
         state.pop("plan_authority", None)
+        handoff = state.get("handoff_authorization")
+        if isinstance(handoff, dict) and handoff.get("requested"):
+            # The imported proposal changed; the previous confirmation cannot
+            # authorize the new one.  The next recorded plan re-opens the gate.
+            handoff.update({
+                "confirmed": False,
+                "explicit_user_authorization": False,
+                "confirmation_invalidated_by": entry.get("id"),
+                "confirmation_invalidated_at": now()})
+            for key in ("confirmed_at", "confirmed_by", "confirmed_source",
+                        "approval_proposal_sha256"):
+                handoff.pop(key, None)
         state.pop("correction_replan", None)
         state["batch_index"] = 0
         # Batch-delta evidence stays archived, but the new revision must not
@@ -24581,6 +24598,21 @@ def advance(run_dir, state, cfg, deadline=None):
     # Defense in depth: every production entry point already verifies this, but
     # an internal caller must not execute a stage against an unowned checkout.
     ensure_checkout_lease(state, adopt_legacy=True)
+    # Defense in depth for direct/internal callers that bypass stage admission:
+    # no worker, verification or acceptance transition may run while a requested
+    # proposal gate still lacks a bound, current operator confirmation.
+    if state.get("phase") != "plan":
+        gate = _plan_confirmation_blocker(state)
+        if gate:
+            authority = state.get("plan_authority")
+            if isinstance(authority, dict) and authority.get("approved"):
+                authority["approved"] = False
+                authority["invalidated_by"] = gate.get("code")
+                authority["invalidated_at"] = now()
+            pause_with(run_dir, state, gate["message"],
+                       "awaiting_plan_approval"
+                       if _plan_gate_requested(state) else "blocked")
+            return
     merge_usage_events(run_dir, state)
     project = Path(state["project"])
     stage = state["phase"]
@@ -24772,21 +24804,23 @@ def advance(run_dir, state, cfg, deadline=None):
         state["diagnosis_verdict"] = None
         state["diagnosis_reason"] = None
         state.pop("verification_interrupted", None)
-        if state["plan_approval"]:
+        if state["plan_approval"] or _plan_gate_requested(state):
             state["consultation_request"] = _new_consultation_request(state)
             run_id = state.get("id")
+            confirmation = plan_approval_challenge(state)
             pause_with(
                 run_dir, state,
                 ("Plan approval is required. Present the proposal with "
                  "orchestrator_consult, then the operator accepts with "
-                 f"`operator: approve-plan {run_id} --confirm approve-plan:{run_id}` "
+                 f"`operator: approve-plan {run_id} --confirm {confirmation}` "
                  "from an interactive terminal"),
                 "awaiting_plan_approval")
             journal_event(run_dir, state, "consultation_requested",
                           request_id=state["consultation_request"]["id"],
                           proposal_sha256=state["consultation_request"]["proposal_sha256"],
                           plan_revision=state.get("plan_revision", 0),
-                          amendment_epoch=state.get("amendment_epoch", 0))
+                          amendment_epoch=state.get("amendment_epoch", 0),
+                          confirmation=confirmation)
         else:
             save(run_dir, state)
         return
@@ -27229,8 +27263,8 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
             state["consultation_request"] = _new_consultation_request(state)
             state["pause_reason"] = (
                 "Imported handoff awaits operator confirmation before worker "
-                f"admission: operator: approve-plan {identifier} --confirm "
-                f"approve-plan:{identifier}")
+                "admission; read orchestrator_status or orchestrator_consult for "
+                "the bound terminal confirmation command")
         save(folder, state)
         atomic_json(folder / "control.json", {"action": "run"})
         try:
@@ -27246,6 +27280,12 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
                                     "project_lease": lease})
             raise
         state["project_lease"] = active_lease
+        if state.get("status") == "awaiting_plan_approval" and state.get("plan") is not None:
+            confirmation = plan_approval_challenge(state)
+            state["pause_reason"] = (
+                "Imported handoff awaits operator confirmation before worker "
+                f"admission: operator: approve-plan {identifier} --confirm "
+                f"{confirmation}")
         save(folder, state)
         preflight = permission_preflight(state, cfg, project)
         save(folder, state)
@@ -27995,8 +28035,15 @@ def _record_identity_reconciliation(folder, state, target, identity, inspection,
 def modify(run_id, action, role=None, retry_verification=False,
            launch_missing=False, evidence=None, confirmation=None):
     authorization = None
+    approval_expected = None
     if action in HUMAN_ONLY_ACTIONS:
-        authorization = require_human_operator(action, run_id, confirmation)
+        expected = None
+        if action == "approve-plan":
+            _, preview_state = load(run_id)
+            approval_expected = plan_approval_challenge(preview_state)
+            expected = approval_expected
+        authorization = require_human_operator(
+            action, run_id, confirmation, expected=expected)
     if action == "cancel":
         _operator_action_allowed("cancel")
     if launch_missing:
@@ -28013,13 +28060,72 @@ def modify(run_id, action, role=None, retry_verification=False,
         folder, state = load(run_id)
         launch = modify_locked(folder, state, run_id, action, role, retry_verification,
                                launch_missing=launch_missing, evidence=evidence,
-                               authorization=authorization)
+                               authorization=authorization,
+                               expected_confirmation=approval_expected)
     if action == "reconcile":
         # CLI-facing confirmation only; MCP calls reconcile_run directly so the
         # JSON-RPC stdout stream stays protocol-clean.
         print("Reconciled. Check candidate source and resume when safe.")
     if launch:
         detach(run_id)
+
+
+PLAN_APPROVAL_BINDING_VERSION = 3
+# Host-mediated confirmation is not advertised by any supported client, so the
+# server must not enable it.  The terminal command remains the consent route;
+# re-verify this matrix before adding an elicitation path.
+HOST_MEDIATED_CONFIRMATION_SUPPORT = {
+    "codex": False, "claude": False, "antigravity": False}
+
+
+def _plan_approval_checkout(state):
+    """Checkout/lease identity captured by an operator-visible challenge."""
+    project = state.get("project")
+    lease = state.get("project_lease")
+    lease = lease if isinstance(lease, dict) else {}
+    return {
+        "canonical_path": (os.path.realpath(str(project)) if project else None),
+        "lease_id": lease.get("lease_id"),
+        "checkout_key": lease.get("checkout_key"),
+    }
+
+
+def _plan_approval_binding(state, *, approval_kind="plan"):
+    """Canonical identity of the proposal an operator is asked to confirm.
+
+    It deliberately excludes the evidence ``authority_epoch``: review recovery
+    advances that epoch without revoking an otherwise unchanged plan approval.
+    """
+    plan = state.get("plan")
+    proposal_sha = content_hash(plan) if plan is not None else state.get("plan_version")
+    return {
+        "version": PLAN_APPROVAL_BINDING_VERSION,
+        "run_id": state.get("id"),
+        "approval_kind": approval_kind,
+        "proposal_sha256": proposal_sha,
+        "plan_version": state.get("plan_version"),
+        "plan_revision": int(state.get("plan_revision", 0) or 0),
+        "amendment_epoch": int(state.get("amendment_epoch", 0) or 0),
+        "checkout": _plan_approval_checkout(state),
+    }
+
+
+def plan_approval_challenge(state, *, approval_kind="plan"):
+    """Exact one-time operator token bound to the displayed proposal.
+
+    A command copied while viewing an earlier revision therefore fails: the
+    digest changes with the proposal, checkout/lease identity, approval kind,
+    plan revision or amendment epoch.
+    """
+    binding = _plan_approval_binding(state, approval_kind=approval_kind)
+    return f"approve-plan:{state.get('id')}:{content_hash(binding)[:16]}"
+
+
+def _plan_gate_requested(state):
+    """True when this run has an explicit consultation or imported-handoff gate."""
+    handoff = state.get("handoff_authorization")
+    return (bool(state.get("plan_approval"))
+            or bool(isinstance(handoff, dict) and handoff.get("requested")))
 
 
 def record_plan_approval(state, *, source, authorization=None, consult_id=None):
@@ -28030,23 +28136,23 @@ def record_plan_approval(state, *, source, authorization=None, consult_id=None):
     ``approval_kind``/``proposal_sha256``/checkout binding lets admission and
     review reject a stale or replayed confirmation.
     """
-    project = os.path.realpath(str(state.get("project")))
-    lease = state.get("project_lease") if isinstance(state.get("project_lease"),
-                                                      dict) else {}
     request = state.get("consultation_request")
     request = request if isinstance(request, dict) else {}
     plan = state.get("plan")
     proposal_sha = (content_hash(plan) if plan is not None
                     else state.get("plan_version"))
     authorization = authorization if isinstance(authorization, dict) else {}
+    binding = _plan_approval_binding(state)
+    challenge = plan_approval_challenge(state)
     approval = {
-        "version": 2,
+        "version": PLAN_APPROVAL_BINDING_VERSION,
         "approval_kind": "plan",
         "confirmed": True,
         "run_id": state.get("id"),
-        "checkout": {"canonical_path": project,
-                     "lease_id": lease.get("lease_id"),
-                     "checkout_key": lease.get("checkout_key")},
+        "checkout": dict(binding["checkout"]),
+        "binding": binding,
+        "challenge": challenge,
+        "challenge_sha256": hashlib.sha256(challenge.encode()).hexdigest(),
         "proposal_sha256": proposal_sha,
         "plan_version": state.get("plan_version"),
         "plan_revision": state.get("plan_revision", 0),
@@ -28084,15 +28190,23 @@ def _plan_confirmation_blocker(state):
     """Why the current plan approval is not confirmed, or None.
 
     Read-only.  It is used by review/recovery and again under the run lock
-    immediately before dispatch, so a gate created or amended after a preview
-    can never be admitted by a stale status projection.
+    immediately before dispatch, so a gate created, amended or replayed after a
+    preview can never be admitted by a stale status projection.  An explicit or
+    imported gate requires a version-3 approval bound to the displayed proposal;
+    missing or legacy confirmation data never counts as consent.
     """
     plan = state.get("plan")
     plan_sha = content_hash(plan) if plan is not None else state.get("plan_version")
     handoff = state.get("handoff_authorization")
-    if isinstance(handoff, dict) and int(handoff.get("version", 0) or 0) >= 2:
-        if not handoff.get("requested"):
-            return None
+    handoff_gate = (isinstance(handoff, dict)
+                    and bool(handoff.get("requested")))
+    gate = _plan_gate_requested(state)
+    if gate and plan is None:
+        # No proposal has been displayed yet (for example during a replan or a
+        # diagnosis hop).  There is nothing for the gate to confirm; plan
+        # admission still requires a valid plan through its own checks.
+        return None
+    if handoff_gate and int(handoff.get("version", 0) or 0) >= 2:
         if (int(handoff.get("plan_revision", -1)) != int(state.get("plan_revision", 0))
                 or int(handoff.get("amendment_epoch", -1))
                 != int(state.get("amendment_epoch", 0))):
@@ -28119,42 +28233,124 @@ def _plan_confirmation_blocker(state):
                     "amendment_epoch": handoff.get("amendment_epoch")}
     authority = state.get("plan_authority")
     approval = authority.get("approval") if isinstance(authority, dict) else None
-    if isinstance(approval, dict):
-        if approval.get("approval_kind") == "plan" and approval.get("confirmed") is False:
-            return {"code": "plan_not_approved",
-                    "message": ("The recorded plan approval is unconfirmed; obtain "
-                                "the interactive operator confirmation"),
-                    "plan_revision": approval.get("plan_revision"),
-                    "amendment_epoch": approval.get("amendment_epoch")}
-        if approval.get("proposal_sha256") and plan_sha and \
-                approval.get("proposal_sha256") != plan_sha:
-            return {"code": "plan_changed",
-                    "message": ("The plan approval digest belongs to different plan "
-                                "content; obtain a fresh plan approval"),
-                    "plan_revision": state.get("plan_revision", 0),
-                    "amendment_epoch": state.get("amendment_epoch", 0)}
-        if (int(approval.get("plan_revision", -1)) != int(state.get("plan_revision", 0))
-                or int(approval.get("amendment_epoch", -1))
-                != int(state.get("amendment_epoch", 0))):
-            return {"code": "plan_changed",
-                    "message": ("The plan approval belongs to a superseded revision "
-                                "or amendment epoch; obtain a fresh plan approval"),
-                    "plan_revision": approval.get("plan_revision"),
-                    "amendment_epoch": approval.get("amendment_epoch")}
+    if not gate:
+        # Automatic progression never creates a consent gate.  Preserve the
+        # historical consistency checks for any recorded approval, but an
+        # ordinary run without an approval record is admitted normally.
+        if isinstance(approval, dict):
+            if (approval.get("approval_kind") == "plan"
+                    and approval.get("confirmed") is False):
+                return {"code": "plan_not_approved",
+                        "message": ("The recorded plan approval is unconfirmed; obtain "
+                                    "the interactive operator confirmation"),
+                        "plan_revision": approval.get("plan_revision"),
+                        "amendment_epoch": approval.get("amendment_epoch")}
+            if approval.get("proposal_sha256") and plan_sha and \
+                    approval.get("proposal_sha256") != plan_sha:
+                return {"code": "plan_changed",
+                        "message": ("The plan approval digest belongs to different plan "
+                                    "content; obtain a fresh plan approval"),
+                        "plan_revision": state.get("plan_revision", 0),
+                        "amendment_epoch": state.get("amendment_epoch", 0)}
+            if (int(approval.get("plan_revision", -1))
+                    != int(state.get("plan_revision", 0))
+                    or int(approval.get("amendment_epoch", -1))
+                    != int(state.get("amendment_epoch", 0))):
+                return {"code": "plan_changed",
+                        "message": ("The plan approval belongs to a superseded revision "
+                                    "or amendment epoch; obtain a fresh plan approval"),
+                        "plan_revision": approval.get("plan_revision"),
+                        "amendment_epoch": approval.get("amendment_epoch")}
+        return None
+    stale_code = ("handoff_confirmation_required" if handoff_gate
+                  else "plan_not_approved")
+    if not (isinstance(authority, dict) and authority.get("approved")):
+        return {"code": stale_code,
+                "message": ("The plan proposal is not approved for this revision; "
+                            "show the bound terminal confirmation command and wait "
+                            "for the user to run it"),
+                "plan_revision": state.get("plan_revision", 0),
+                "amendment_epoch": state.get("amendment_epoch", 0)}
+    if not isinstance(approval, dict):
+        return {"code": stale_code,
+                "message": ("The plan proposal has no confirmed operator approval; "
+                            "show the bound terminal confirmation command and wait "
+                            "for the user to run it"),
+                "plan_revision": state.get("plan_revision", 0),
+                "amendment_epoch": state.get("amendment_epoch", 0)}
+    if approval.get("proposal_sha256") and plan_sha and \
+            approval.get("proposal_sha256") != plan_sha:
+        return {"code": "plan_changed",
+                "message": ("The plan approval digest belongs to different plan "
+                            "content; obtain a fresh plan approval"),
+                "plan_revision": state.get("plan_revision", 0),
+                "amendment_epoch": state.get("amendment_epoch", 0)}
+    if (int(approval.get("plan_revision", -1)) != int(state.get("plan_revision", 0))
+            or int(approval.get("amendment_epoch", -1))
+            != int(state.get("amendment_epoch", 0))):
+        return {"code": "plan_changed",
+                "message": ("The plan approval belongs to a superseded revision "
+                            "or amendment epoch; obtain a fresh plan approval"),
+                "plan_revision": approval.get("plan_revision"),
+                "amendment_epoch": approval.get("amendment_epoch")}
+    if approval.get("confirmed") is not True:
+        return {"code": stale_code,
+                "message": ("The recorded plan approval is unconfirmed; obtain "
+                            "the interactive operator confirmation"),
+                "plan_revision": approval.get("plan_revision"),
+                "amendment_epoch": approval.get("amendment_epoch")}
+    if (int(approval.get("version", 0) or 0) < PLAN_APPROVAL_BINDING_VERSION
+            or not isinstance(approval.get("binding"), dict)
+            or approval.get("approval_kind") != "plan"):
+        return {"code": stale_code,
+                "message": ("The recorded plan approval predates the bound proposal "
+                            "challenge; obtain a fresh confirmation showing the "
+                            "current proposal digest, checkout and revision"),
+                "plan_revision": state.get("plan_revision", 0),
+                "amendment_epoch": state.get("amendment_epoch", 0)}
+    current = _plan_approval_binding(state)
+    if approval.get("binding") != current:
+        proposal_keys = ("run_id", "approval_kind", "proposal_sha256",
+                         "plan_version", "plan_revision", "amendment_epoch")
+        changed = [key for key in proposal_keys
+                   if (approval.get("binding") or {}).get(key) != current.get(key)]
+        if not changed:
+            changed = ["checkout"]
+        return {"code": "plan_changed",
+                "message": ("The plan approval binding (" + ", ".join(changed)
+                            + ") no longer matches this run's current proposal, "
+                            "checkout or lease; obtain a fresh bound confirmation"),
+                "plan_revision": state.get("plan_revision", 0),
+                "amendment_epoch": state.get("amendment_epoch", 0)}
     return None
+
+
+def _plan_gate_pending(state):
+    """True only while a displayed proposal still lacks valid bound consent."""
+    return bool(state.get("plan") is not None
+                and _plan_gate_requested(state)
+                and _plan_confirmation_blocker(state) is not None)
 
 
 def _approve_plan_transition_locked(folder, state, run_id, *,
                                     authorization=None,
                                     source="operator:approve-plan",
-                                    consult_id=None):
+                                    consult_id=None,
+                                    expected_confirmation=None):
     if state.get("status") != "awaiting_plan_approval":
         raise RuntimeError("Run is not awaiting plan approval")
     ensure_checkout_lease(state, adopt_legacy=True)
+    challenge = plan_approval_challenge(state)
+    if expected_confirmation is not None and expected_confirmation != challenge:
+        raise RuntimeError(
+            "Stale plan confirmation: the proposal, checkout/lease, revision or "
+            "amendment epoch changed. Show the current command and wait for the "
+            f"user to run it (current confirmation: {challenge}).")
     blocker = _plan_confirmation_blocker(state)
     # The stored gate itself is the pending confirmation.  Only a genuinely
-    # stale/unconfirmed prior approval is refused here.
-    if blocker and blocker.get("code") == "plan_changed":
+    # stale/binding-mismatched prior approval is refused here; an absent or
+    # legacy approval is exactly what this protected transition replaces.
+    if blocker and blocker.get("code") in {"plan_changed"}:
         raise RuntimeError(blocker["message"])
     approval = record_plan_approval(
         state, source=source, authorization=authorization, consult_id=consult_id)
@@ -28201,11 +28397,12 @@ def _approve_plan_transition_locked(folder, state, run_id, *,
 
 def modify_locked(folder, state, run_id, action, role=None, retry_verification=False,
                   launch_missing=False, evidence=None, authorization=None,
-                  consult_id=None):
+                  consult_id=None, expected_confirmation=None):
     if action == "approve-plan":
         return _approve_plan_transition_locked(
             folder, state, run_id, authorization=authorization,
-            source="operator:approve-plan", consult_id=consult_id)
+            source="operator:approve-plan", consult_id=consult_id,
+            expected_confirmation=expected_confirmation)
     if action == "approve-fallback":
         if state.get("active_job") or state.get("active_check"):
             raise RuntimeError("Reconcile the in-flight operation before authorizing a fallback")
@@ -28239,7 +28436,18 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         _finish_no_exec_refusal(state, folder, folder)
         if state["status"] == "uncertain" or state.get("active_job") or state.get("active_check"):
             raise RuntimeError("Uncertain active dispatch: reconcile exact process/session/checkout first; not safe to retry")
-        if state["status"] == "awaiting_plan_approval":
+        if state["status"] == "awaiting_plan_approval" or _plan_gate_pending(state):
+            if state.get("status") != "awaiting_plan_approval":
+                # A pause, interrupt or recovery must not erase an unanswered
+                # proposal gate.  Keep it visibly open instead of resuming into
+                # an unapproved dispatch.
+                state["status"] = "awaiting_plan_approval"
+                state["pause_reason"] = (
+                    state.get("pause_reason")
+                    or "The plan confirmation gate remains open; answer it in the "
+                       "controlling conversation")
+                save(folder, state)
+                journal_event(folder, state, "resume_preserved_plan_gate")
             raise RuntimeError(
                 "This run requested explicit consultation; answer it in the "
                 "controlling conversation (orchestrator_consult) instead of resuming")
@@ -28965,6 +29173,8 @@ def _plan_approval_view(state):
         "source": authority.get("source"),
         "plan_version": authority.get("plan_version") or state.get("plan_version"),
         "plan_revision": authority.get("plan_revision", state.get("plan_revision", 0)),
+        "confirmation": (plan_approval_challenge(state)
+                         if required and state.get("plan") is not None else None),
     }
 
 
@@ -29760,7 +29970,7 @@ def decision_view(state, *, attempt_owner=None):
             cls="lease", prerequisites=["explicit_operator_checkout_resolution"],
             capability="interactive_operator_terminal", attempt_owner=attempt_owner)
     if status in {"awaiting_plan_approval", "needs_fallback_approval"}:
-        confirmation = f"approve-plan:{state.get('id')}"
+        confirmation = plan_approval_challenge(state)
         return _decision_payload(
             state, action=action, reason_code="approval_required",
             cls="human_authorization",
@@ -32065,6 +32275,13 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
         # here, before any worker/model dispatch or acceptance call.
         confirmation_blocker = _plan_confirmation_blocker(state)
         if confirmation_blocker:
+            authority = state.get("plan_authority")
+            if isinstance(authority, dict) and authority.get("approved"):
+                # A legacy/unbound flag must not keep claiming approval after
+                # admission rejects it; the gate remains the current truth.
+                authority["approved"] = False
+                authority["invalidated_by"] = confirmation_blocker.get("code")
+                authority["invalidated_at"] = now()
             target_status = ("awaiting_plan_approval"
                              if state.get("plan")
                              and (state.get("plan_approval")
@@ -32969,17 +33186,24 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         if state.get("interruptions"):
             state["interruptions"][-1]["stopped"] = stopped
         if stopped:
-            state["status"] = "paused"
-            if job and check:
+            if _plan_gate_pending(state):
+                # An interrupt must not erase an unanswered proposal gate.
+                state["status"] = "awaiting_plan_approval"
                 state["pause_reason"] = (
-                    f"Interrupted by user: {reason}; verification will re-run on resume")
-            elif job:
-                state["pause_reason"] = f"Interrupted by user: {reason}"
-            elif check:
-                state["pause_reason"] = (
-                    f"Interrupted by user: {reason}; verification will re-run on resume")
+                    f"Interrupted by user: {reason}; the plan confirmation gate "
+                    "remains open")
             else:
-                state["pause_reason"] = f"Interrupted by user: {reason}"
+                state["status"] = "paused"
+                if job and check:
+                    state["pause_reason"] = (
+                        f"Interrupted by user: {reason}; verification will re-run on resume")
+                elif job:
+                    state["pause_reason"] = f"Interrupted by user: {reason}"
+                elif check:
+                    state["pause_reason"] = (
+                        f"Interrupted by user: {reason}; verification will re-run on resume")
+                else:
+                    state["pause_reason"] = f"Interrupted by user: {reason}"
         else:
             state["status"] = "uncertain"
             state["pause_reason"] = f"Interruption could not be verified: {reason}"
@@ -33209,18 +33433,26 @@ def acknowledge_legacy_verification(run_id, reason, acknowledge):
 
 
 def approve_plan_run(run_id, confirmation=None):
-    authorization = require_human_operator("approve-plan", run_id, confirmation)
     folder, state = load(run_id)
     with exclusive(folder):
         folder, state = load(run_id)
-        modify_locked(folder, state, run_id, "approve-plan",
-                      authorization=authorization)
-        folder, state = load(run_id)
+        if state.get("status") != "awaiting_plan_approval":
+            raise RuntimeError("Run is not awaiting plan approval")
+        ensure_checkout_lease(state, adopt_legacy=True)
+        expected = plan_approval_challenge(state)
+        authorization = require_human_operator(
+            "approve-plan", run_id, confirmation, expected=expected)
+        # Consent and the authorized transition are recorded under this same
+        # run lock; the transition's save is the only durable state write.
         state["human_authorization"] = authorization
-        save(folder, state)
+        modify_locked(folder, state, run_id, "approve-plan",
+                      authorization=authorization,
+                      expected_confirmation=expected)
+        folder, state = load(run_id)
         journal_event(folder, state, "human_authorization", **authorization)
     return {"ok": True, "run_id": run_id, "status": state["status"],
             "phase": state["phase"], "human_authorization": authorization,
+            "approval": (state.get("plan_authority") or {}).get("approval"),
             "permission_preflight": state.get("permission_preflight"),
             "next_action": next_action_for(state)}
 
@@ -34305,7 +34537,7 @@ def _record_consultation_discussion(state, text, decision, request):
 
 def _consultation_refusal(state, code, *, message=None):
     run_id = state.get("id")
-    confirmation = f"approve-plan:{run_id}"
+    confirmation = plan_approval_challenge(state)
     return {
         "ok": False,
         "run_id": run_id,
@@ -34331,7 +34563,7 @@ def consultation_view(state):
     record = state.get("consultation")
     record = record if isinstance(record, dict) else {}
     request = state.get("consultation_request")
-    required = bool(state.get("plan_approval"))
+    required = _plan_gate_requested(state)
     current = (state.get("plan_version"), state.get("plan_revision", 0),
                state.get("amendment_epoch", 0))
     answered = (record.get("plan_version"), record.get("plan_revision"),
@@ -34350,8 +34582,10 @@ def consultation_view(state):
     else:
         status = "pending"
     run_id = state.get("id")
-    accept_action = (f"operator: approve-plan {run_id} --confirm approve-plan:{run_id}"
+    accept_action = (f"operator: approve-plan {run_id} --confirm "
+                     f"{plan_approval_challenge(state)}"
                      if required else None)
+    host = state.get("host")
     return {"required": required, "status": status,
             "plan_version": current[0], "plan_revision": current[1],
             "amendment_epoch": current[2],
@@ -34365,6 +34599,10 @@ def consultation_view(state):
             "stale": stale,
             "requires_interactive_terminal": required,
             "accept_action": accept_action,
+            "host_mediated_confirmation": {
+                "host": host,
+                "supported": bool(HOST_MEDIATED_CONFIRMATION_SUPPORT.get(host)),
+                "fallback": "interactive operator terminal"},
             "discussion_count": len(state.get("consultation_discussion") or []),
             "next_action": ("orchestrator_consult" if status == "awaiting_user"
                             else None)}
@@ -34391,10 +34629,11 @@ def answer_consultation(run_id, response, decision=None, confirmation=None):
     if decision not in {"accept", "amend"}:
         raise ValueError("decision must be 'accept' or 'amend'")
     folder, state = load(run_id)
-    if not state.get("plan_approval"):
+    if not _plan_gate_requested(state):
         raise RuntimeError(
-            "This run did not request explicit consultation; ordinary runs "
-            "progress automatically and a gate cannot be created after the fact")
+            "This run did not request explicit consultation or import a handoff "
+            "gate; ordinary runs progress automatically and a gate cannot be "
+            "created after the fact")
     if state.get("status") != "awaiting_plan_approval":
         raise RuntimeError("The run is not awaiting a consultation response")
     record = None
@@ -34403,6 +34642,10 @@ def answer_consultation(run_id, response, decision=None, confirmation=None):
         if state.get("status") != "awaiting_plan_approval":
             raise RuntimeError(
                 "The run left the consultation gate before the response was recorded")
+        if state.get("plan") is None:
+            raise RuntimeError(
+                "No current plan proposal is available to consult; produce the "
+                "plan before asking the user to accept it")
         request = _ensure_consultation_request(state)
         if not _consultation_request_current(state, request):
             discussion = _record_consultation_discussion(state, text, decision, request)
@@ -34438,9 +34681,11 @@ def answer_consultation(run_id, response, decision=None, confirmation=None):
                           amendment_epoch=record["amendment_epoch"])
         else:
             discussion = _record_consultation_discussion(state, text, decision, request)
+            ensure_checkout_lease(state, adopt_legacy=True)
+            expected = plan_approval_challenge(state)
             try:
                 authorization = require_human_operator(
-                    "approve-plan", run_id, confirmation)
+                    "approve-plan", run_id, confirmation, expected=expected)
             except RuntimeError as exc:
                 save(folder, state)
                 journal_event(folder, state, "consultation_refused",
@@ -34463,7 +34708,8 @@ def answer_consultation(run_id, response, decision=None, confirmation=None):
             state.setdefault("consultation_history", []).append(dict(record))
             _approve_plan_transition_locked(
                 folder, state, run_id, authorization=authorization,
-                source="user_consultation_accept", consult_id=record["id"])
+                source="user_consultation_accept", consult_id=record["id"],
+                expected_confirmation=expected)
     if decision == "amend":
         amended = amend_run(run_id, text, architect_review=True,
                             kind="requirement")
@@ -34819,7 +35065,12 @@ MCP_TOOLS = [
          "goal": {"type": "string", "description": "Precise engineering goal"},
          "host": {"type": "string", "enum": list(CONTROLLING_HOSTS),
                   "description": "Explicit controlling host; required"},
-         "plan_approval": {"type": "boolean", "default": False},
+         "plan_approval": {"type": "boolean", "default": False,
+                           "description": ("Explicit design-consultation gate. "
+                                           "Acceptance requires the bound "
+                                           "interactive terminal challenge shown "
+                                           "by status/consult; this tool cannot "
+                                           "approve.")},
          "require_explorer": {"type": "boolean", "default": False},
          "allow_explorer": {"type": "boolean", "default": False},
          "explorer_policy": {"type": "string", "enum": ["none", "on_demand", "required"]},
@@ -34932,9 +35183,10 @@ MCP_TOOLS = [
     {"name": "orchestrator_consult", "description":
      "Present the proposal and record the user's exact reply as discussion. "
      "This tool carries NO consent authority: accepting an unchanged plan is "
-     "refused here and requires the protected interactive operator terminal "
-     "`approve-plan <run> --confirm approve-plan:<run>`. Any other answer is a "
-     "material amendment that replans. Ordinary runs never consult.",
+     "refused here and requires the bound interactive terminal command "
+     "`approve-plan <run> --confirm <challenge>` returned by status/consult. "
+     "Any other answer is a material amendment that replans. Ordinary runs "
+     "never consult.",
      "inputSchema": _schema({
          "run_id": {"type": "string"},
          "response": {"type": "string",
@@ -35594,7 +35846,7 @@ def main(argv=None):
             p.add_argument("--host", choices=CONTROLLING_HOSTS,
                            help="Assert the persisted controlling host; a contradiction is refused")
         if name in ("approve-plan", "approve-fallback"):
-            p.add_argument("--confirm", help="Exact typed confirmation, e.g. approve-plan:<run>")
+            p.add_argument("--confirm", help="Exact typed confirmation; approve-plan requires the bound challenge from status/consult")
         if name == "status":
             p.add_argument("--follow", action="store_true",
                            help="Read-only terminal observer; follows the run until it finishes")
@@ -35656,7 +35908,7 @@ def main(argv=None):
     co.add_argument("--decision", choices=("accept", "amend"),
                     help="Omit to let the supervisor classify the exact reply")
     co.add_argument("--confirm",
-                    help="Required to accept: approve-plan:<run> typed by the operator")
+                    help="Required to accept: the bound approve-plan:<run>:<digest> challenge typed by the operator")
     sd = subs.add_parser("set-default", help="Human-only validated future-run default "
                                               "change: preview, then apply with a backup")
     sd.add_argument("--role", required=True,

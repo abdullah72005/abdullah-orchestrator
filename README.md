@@ -213,9 +213,10 @@ action and a bounded recovery classification.
 Design consultation remains opt-in (`plan_approval: true`). The user answers in
 the controlling conversation and the coordinator records that exact reply with
 `orchestrator_consult`; a material reply becomes a versioned amendment, and
-accepting the unchanged plan needs no terminal command. Paid-route,
-destructive-operation, deployment, credential and external-access authorization
-stay separate human-only actions.
+acceptance of the unchanged plan requires the user to run the bound
+`approve-plan <run> --confirm <challenge>` terminal command from status/consult.
+Paid-route, destructive-operation, deployment, credential and external-access
+authorization stay separate human-only actions.
 
 **Configure models** in one place: MCP `orchestrator_models` or
 `orchestrator.py models [RUN]`. It shows Architect (per host), Explorer,
@@ -425,11 +426,13 @@ uses the blocker for a question that must be answered before a valid plan is
 possible. The coordinator presents that actual proposal or question. The user's
 reply is handled in the controlling conversation and recorded with
 `orchestrator_consult`: a material answer becomes a versioned amended plan, while
-accepting the unchanged plan needs no terminal command. A stale reply from an
-older plan revision is rejected. Chat discussion never grants paid-route or
-destructive authorization, and approval of an earlier plan cannot authorize its
-revision. Once an amendment supersedes a blocked question, status reports
-replanning pending rather than the answered question.
+acceptance of the unchanged plan requires the user to run the bound
+`approve-plan <run> --confirm <challenge>` terminal command from status/consult.
+A stale reply or command from an older proposal digest or plan revision is
+rejected. Chat discussion never grants paid-route or destructive authorization,
+and approval of an earlier plan cannot authorize its revision. Once an amendment
+supersedes a blocked question, status reports replanning pending rather than the
+answered question.
 
 Protected human-only actions are **not** MCP tools and run in your own terminal
 when needed:
@@ -442,7 +445,8 @@ python3 scripts/orchestrator.py authorize-check <RUN> --argv '["python3","-m","u
 ```
 
 `approve-plan` remains available for a legacy/manual gate but is no longer the
-normal consultation path.
+normal consultation path; when a gate exists, show the bound challenge from
+status/consult instead of a bare run-id token.
 
 > [!WARNING]
 > The CLI `start` command is **not** the state-only `orchestrator_start` tool.
@@ -580,9 +584,10 @@ regardless of risk, complexity or writer count. Design consultation remains
 opt-in: an explicit request creates a gate, and the user answers in the
 controlling conversation. The coordinator records that reply with
 `orchestrator_consult`; a material reply creates a versioned amended plan, a
-stale reply is rejected, and accepting an unchanged proposal needs no separate
-command. Human-only `approve-plan`, `authorize-route`, `approve-fallback` and
-`retire` remain CLI-only.
+stale reply or command is rejected, and accepting an unchanged proposal requires
+the bound `approve-plan <run> --confirm <challenge>` terminal command shown by
+status/consult. Human-only `approve-plan`, `authorize-route`, `approve-fallback`
+and `retire` remain CLI-only.
 
 ### Model controls
 

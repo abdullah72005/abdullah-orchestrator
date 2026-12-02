@@ -32,11 +32,12 @@ described as a limitation.
   the proposal and records the user's reply as discussion, but a
   coordinator/model-supplied response, decision or actor carries zero authority.
   Accepting an unchanged plan requires the protected `approve-plan` operator
-  path (TTY plus the exact `approve-plan:<run>` token). A server-originated
-  one-time request binds the reply to the proposal digest, plan revision and
-  amendment epoch; a stale reply is refused. Host-mediated elicitation is not
-  implemented for any supported client, so the terminal path is the supported
-  consent route.
+  path (TTY plus the exact `approve-plan:<run>:<digest>` challenge bound to the
+  displayed proposal, checkout/lease identity, approval kind, plan revision and
+  amendment epoch). A server-originated one-time request binds the reply to the
+  proposal digest, plan revision and amendment epoch; a stale or replayed reply
+  is refused. Host-mediated elicitation is not implemented for any supported
+  client, so the terminal path is the supported consent route.
 - **Imported handoffs request confirmation.** `authorize_handoff` persists the
   imported proposal and a versioned `handoff_authorization` record with
   `confirmed: false`. It does not set plan approval or advance the phase; the

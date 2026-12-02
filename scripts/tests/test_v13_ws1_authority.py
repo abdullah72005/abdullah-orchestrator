@@ -139,10 +139,12 @@ class ConsultationAuthorityTests(unittest.TestCase):
         self.assertFalse(refused["ok"])
         self.assertEqual(refused["refusal"]["code"],
                          "human_confirmation_required")
+        folder, state = orc.load("test-run00")
+        challenge = orc.plan_approval_challenge(state)
         self.assertEqual(refused["next_action"],
                          "operator: approve-plan test-run00 --confirm "
-                         "approve-plan:test-run00")
-        folder, state = orc.load("test-run00")
+                         + challenge)
+        self.assertEqual(refused["refusal"]["confirmation"], challenge)
         self.assertEqual(state["status"], "awaiting_plan_approval")
         self.assertFalse(state["plan_authority"]["approved"])
         self.assertEqual(len(state["consultation_discussion"]), 1)
@@ -156,12 +158,14 @@ class ConsultationAuthorityTests(unittest.TestCase):
                           return_value=authorization), \
                 patch.object(orc, "permission_preflight",
                              return_value={"ok": True, "missing": []}):
-            first = orc.approve_plan_run("test-run00", "approve-plan:test-run00")
+            first = orc.approve_plan_run("test-run00", challenge)
         self.assertTrue(first["ok"])
         folder, state = orc.load("test-run00")
         self.assertEqual(state["status"], "running")
         approval = state["plan_authority"]["approval"]
         self.assertEqual(approval["approval_kind"], "plan")
+        self.assertEqual(approval["version"],
+                         orc.PLAN_APPROVAL_BINDING_VERSION)
         self.assertTrue(approval["confirmed"])
         self.assertEqual(approval["proposal_sha256"],
                          orc.content_hash(state["plan"]))
@@ -171,7 +175,7 @@ class ConsultationAuthorityTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not awaiting"):
             with patch.object(orc, "require_human_operator",
                               return_value=authorization):
-                orc.approve_plan_run("test-run00", "approve-plan:test-run00")
+                orc.approve_plan_run("test-run00", challenge)
 
         # A revision change invalidates that approval.
         state["plan_revision"] = int(state.get("plan_revision", 0)) + 1
@@ -188,7 +192,8 @@ class ConsultationAuthorityTests(unittest.TestCase):
         with patch.object(orc, "require_human_operator",
                           return_value={"actor": "operator"}):
             result = orc.answer_consultation(
-                "test-run00", "approve", confirmation="approve-plan:test-run00")
+                "test-run00", "approve",
+                confirmation=orc.plan_approval_challenge(state))
         self.assertFalse(result["ok"])
         self.assertEqual(result["refusal"]["code"], "consultation_stale")
         folder, state = orc.load("test-run00")
@@ -237,7 +242,8 @@ class HandoffGateTests(unittest.TestCase):
                           return_value={"actor": "operator"}), \
                 patch.object(orc, "permission_preflight",
                              return_value={"ok": True, "missing": []}):
-            orc.approve_plan_run(run_id, f"approve-plan:{run_id}")
+            orc.approve_plan_run(run_id, orc.plan_approval_challenge(
+                orc.load(run_id)[1]))
         folder, approved = orc.load(run_id)
         self.assertEqual(approved["status"], "running")
         self.assertEqual(approved["phase"], "implement")

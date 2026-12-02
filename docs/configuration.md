@@ -575,10 +575,12 @@ python3 scripts/orchestrator.py consult <RUN_ID> --response "Looks good."       
 ```
 
 MCP equivalent: `orchestrator_consult`. A material reply creates a versioned
-amended plan; accepting the unchanged proposal needs no `approve-plan` command.
-A reply bound to a superseded plan revision or amendment epoch is rejected.
-Consultation never grants paid-route, destructive, deployment, credential or
-external-access authority.
+amended plan; accepting the unchanged proposal requires the user to run the
+bound `approve-plan <run> --confirm <challenge>` terminal command from
+status/consult. A reply or command bound to a superseded proposal digest,
+checkout/lease, plan revision or amendment epoch is rejected. Consultation never
+grants paid-route, destructive, deployment, credential or external-access
+authority.
 
 `status`, `stage` and `resume` expose the same bounded `progression` view:
 `automatic`, `consultation_required`, recovery classification and the recorded

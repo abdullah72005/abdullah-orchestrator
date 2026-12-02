@@ -16,10 +16,12 @@ verification evidence `2`.
 ### Consent and continuation
 
 - Plan consent and imported handoffs now require the protected interactive
-  operator confirmation (`approve-plan:<run>`); `orchestrator_consult` records
-  discussion only and cannot manufacture consent. Approvals bind the run,
-  checkout, lease, approval kind, proposal digest, revision and amendment epoch,
-  and are rechecked at admission. Existing unconfirmed handoffs stay gated.
+  operator confirmation bound to the displayed proposal
+  (`approve-plan:<run>:<digest>`); `orchestrator_consult` records discussion only
+  and cannot manufacture consent. Approvals bind the run, checkout, lease,
+  approval kind, proposal digest, revision and amendment epoch, and are rechecked
+  at every admission path; stale, replayed, bare run-id and legacy/unbound
+  confirmations are refused. Existing unconfirmed handoffs stay gated.
 - One typed admission decision (`decision_view`) drives stage, status, recap,
   preview and recovery with stable reason codes and prerequisites, recomputed
   under the run lock before dispatch.
