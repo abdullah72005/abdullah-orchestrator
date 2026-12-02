@@ -25750,6 +25750,28 @@ def _projection_evidence_entries(root, packet, excluded):
     return entries
 
 
+def _projection_ancestry_admitted(root, relative):
+    """True when every parent of ``relative`` is a real directory under root.
+
+    The selected name is only checkout content when its ancestry is. Walk from
+    the resolved root with no-follow semantics: a symlinked (or non-directory)
+    parent component means the name does not denote the reviewed path, so its
+    canonical target must never be admitted (an existing link could otherwise
+    canonicalize an allowed-looking name onto ignored content). Excluding such
+    paths is the intended fail-closed behavior, not a widening of the view.
+    """
+    probe = Path(root)
+    for part in Path(relative).parts[:-1]:
+        probe = probe / part
+        try:
+            info = os.lstat(probe)
+        except OSError:
+            return False
+        if (info.st_mode & 0o170000) != 0o040000:
+            return False
+    return True
+
+
 def _projection_scan(project, evidence_packet=None):
     """(files, excluded, error) for a source-bound read projection.
 
@@ -25757,10 +25779,13 @@ def _projection_scan(project, evidence_packet=None):
     one authoritative, digest-verified review evidence packet. Ignored content
     is never selected. Files are ``(absolute_source, relative, digest)``
     triples; ``digest`` is the authoritative packet digest for evidence and
-    ``None`` for source. A safe internal symlink is dereferenced only when its
-    real target is itself a member of the same source selection; an escaping,
-    ignored, broken or secret target is excluded. Secret filenames are counted
-    but never named in the manifest.
+    ``None`` for source. A selected path is admitted only when every parent
+    component is a real directory under the root; a path under a symlinked
+    parent is excluded before any canonicalization so it cannot launder
+    ignored content. A safe internal leaf symlink is dereferenced only when its
+    resolved real target is itself a member of the same admitted selection; an
+    escaping, ignored, broken or secret target is excluded. Secret filenames
+    are counted but never named in the manifest.
     """
     root = Path(project).resolve()
     files = []
@@ -25787,25 +25812,33 @@ def _projection_scan(project, evidence_packet=None):
             if any(_secret_read_name(part) for part in relative.parts):
                 excluded["secret"] += 1
             continue
+        if not _projection_ancestry_admitted(root, relative):
+            # A parent component that is already a link (or not a directory)
+            # means this name does not denote reviewed checkout content. Refuse
+            # it before canonicalization instead of admitting the target it
+            # happens to resolve to.
+            excluded["unsafe_links"].append(relative.as_posix())
+            continue
         source = root / relative
         if source.is_symlink():
             links.append((relative, source))
             continue
         if not source.is_file():
             continue
-        files.append((Path(os.path.realpath(source)), relative, None))
-        members.add(os.path.realpath(source))
+        files.append((Path(root / relative), relative, None))
+        members.add(relative.as_posix())
     for relative, source in links:
         try:
             target = source.resolve(strict=True)
-        except (OSError, RuntimeError):
+            canonical_relative = target.relative_to(root)
+        except (OSError, RuntimeError, ValueError):
             excluded["unsafe_links"].append(relative.as_posix())
             continue
         if (not target.is_relative_to(root)
                 or not target.is_file()
                 or _secret_read_name(target.name)
-                or not _projection_path_allowed(target.relative_to(root))
-                or os.path.realpath(target) not in members):
+                or not _projection_path_allowed(canonical_relative)
+                or canonical_relative.as_posix() not in members):
             # The link name is selectable but its content is not: an ignored
             # or otherwise unselected target must not enter the view through
             # an allowed-looking name.
