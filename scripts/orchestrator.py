@@ -14240,6 +14240,15 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     read_projection = None
     worker_root = Path(project)
     if role in READ_ONLY_PROJECTION_ROLES:
+        # A read-only role may only launch through an adapter whose *launched*
+        # process stays inside the projection. An adapter that cannot prove
+        # that is refused here, before any projection or model child exists.
+        adapter_problem = read_only_adapter_boundary_blocker(
+            route.get("provider"), role)
+        if adapter_problem:
+            raise RuntimeError(
+                "Dispatch not attempted (read adapter boundary): "
+                + adapter_problem)
         # The native read/glob/grep permission resources are search patterns,
         # not canonical paths. Give the read-only worker a supervisor-owned
         # projection outside the checkout instead of claiming a boundary the
@@ -14674,14 +14683,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         raise RuntimeError(
             "Dispatch not attempted (executable): " + executable_problem)
     env = dict(env)
-    if not strong:
-        # The guarded child's cwd is the checkout; bind PWD to the same
-        # resolved project so the CLI cannot chdir back to an ambient parent.
-        env = _opencode_checkout_env(env, worker_root)
-    elif read_projection is not None:
-        # Native host fallbacks also honour PWD; bind it to the projection so
-        # a fallback cannot resolve project files outside the read boundary.
-        env = _opencode_checkout_env(env, worker_root)
+    env = dispatch_worker_env(env, worker_root, strong=strong,
+                              read_projection=read_projection)
+    assert_dispatch_worker_context(env, worker_root, read_projection,
+                                   strong=strong)
     if state is not None:
         env["ABDULLAH_RUN_ID"] = str(state.get("id") or state.get("run_id") or "")
         env["ABDULLAH_JOB_ID"] = job_id
@@ -14738,8 +14743,13 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         if compaction_executable_problem:
             break
         env = dict(env)
-        if not strong:
-            env = _opencode_checkout_env(env, project)
+        # Compaction must not move the adapter back to the source checkout: a
+        # read-only worker keeps the exact projection context of an ordinary
+        # launch, on every compaction round.
+        env = dispatch_worker_env(env, worker_root, strong=strong,
+                                  read_projection=read_projection)
+        assert_dispatch_worker_context(env, worker_root, read_projection,
+                                       strong=strong)
         if state is not None:
             env["ABDULLAH_RUN_ID"] = str(state.get("id") or state.get("run_id") or "")
             env["ABDULLAH_JOB_ID"] = job_id
@@ -24569,27 +24579,248 @@ def _projection_path_allowed(relative):
     return True
 
 
-def _projection_scan(project):
-    """(files, excluded, error) for a source-bound read projection.
+READ_ONLY_CONFINED_ADAPTERS = frozenset({"opencode"})
+READ_ONLY_PROJECTION_ROOT_MODE = 0o700
+READ_ONLY_PROJECTION_CREATE_MODE = 0o600
+READ_ONLY_PROJECTION_READ_MODE = 0o400
+READ_ONLY_PROJECTION_MANIFEST_MODE = 0o600
 
-    Files are ``(absolute_source, relative)`` pairs. A safe internal symlink is
-    dereferenced to its target; an escaping, broken or secret target is
-    excluded. Secret filenames are counted but never named in the manifest.
+
+def read_only_adapter_boundary_blocker(provider, role):
+    """Why this adapter cannot prove path confinement for a read-only role.
+
+    A read-only worker is only safe when the *launched* adapter keeps its read
+    tools inside the supervisor-owned projection. OpenCode's generated worker
+    profile denies external directories and runs from that projection. Native
+    host fallbacks (codex/claude/antigravity) read anything the OS user can, so
+    an adapter's own extra checks are not evidence about the launched process.
+    Such an adapter must not be dispatched for a read-only role.
     """
-    root = Path(project).resolve()
+    if role not in READ_ONLY_PROJECTION_ROLES:
+        return None
+    if provider in READ_ONLY_CONFINED_ADAPTERS:
+        return None
+    label = provider or "the selected adapter"
+    return (
+        f"{label} cannot demonstrate canonical-path confinement for the "
+        f"read-only {role} role: its read tools are not bounded to the "
+        "supervisor-owned projection. Dispatch is refused before launch; use "
+        "an OpenCode route, or add a reviewed confinement proof for this "
+        "adapter and register it as confined.")
+
+
+def _ignore_pattern_regex(pattern):
+    """Translate one gitignore glob into an anchored regex.
+
+    ``*`` and ``?`` never cross ``/``; ``**`` does; character classes pass
+    through; an escaped character is literal.
+    """
+    out = ["^"]
+    index = 0
+    length = len(pattern)
+    while index < length:
+        char = pattern[index]
+        if char == "*":
+            if pattern.startswith("**", index):
+                if pattern.startswith("**/", index):
+                    out.append("(?:.*/)?")
+                    index += 3
+                else:
+                    out.append(".*")
+                    index += 2
+            else:
+                out.append("[^/]*")
+                index += 1
+        elif char == "?":
+            out.append("[^/]")
+            index += 1
+        elif char == "[":
+            end = pattern.find("]", index + 1)
+            if end == -1:
+                out.append(r"\[")
+                index += 1
+            else:
+                body = pattern[index + 1:end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append("[" + body.replace("\\", "\\\\") + "]")
+                index = end + 1
+        elif char == "\\" and index + 1 < length:
+            out.append(re.escape(pattern[index + 1]))
+            index += 2
+        else:
+            out.append(re.escape(char))
+            index += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _parse_ignore_file(path, base):
+    """(rules, error) for one gitignore-format file rooted at ``base``."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError as exc:
+        return None, f"cannot read ignore rules {path}: {exc}"
+    rules = []
+    for line in text.splitlines():
+        entry = line.rstrip()
+        if not entry or entry.startswith("#"):
+            continue
+        negated = entry.startswith("!")
+        if negated:
+            entry = entry[1:]
+        if entry.startswith("\\#") or entry.startswith("\\!"):
+            entry = entry[1:]
+        dir_only = entry.endswith("/")
+        if dir_only:
+            entry = entry[:-1]
+        anchored = entry.startswith("/") or "/" in entry
+        entry = entry.lstrip("/")
+        if not entry:
+            continue
+        rules.append({"base": Path(base).parts, "negated": negated,
+                      "dir_only": dir_only, "anchored": anchored,
+                      "regex": _ignore_pattern_regex(entry)})
+    return rules, None
+
+
+def _add_ignore_file(rules, path, base):
+    """Extend ``rules`` from one ignore file; return an error string or None."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    parsed, error = _parse_ignore_file(path, base)
+    if error:
+        return error
+    rules.extend(parsed)
+    return None
+
+
+def _global_ignore_paths():
+    candidates = []
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        candidates.append(Path(xdg) / "git" / "ignore")
+    candidates.append(Path(os.path.expanduser("~/.config/git/ignore")))
+    return candidates
+
+
+def _ignore_rule_matches(rule, relative, is_dir):
+    parts = relative.parts
+    base = rule["base"]
+    if parts[:len(base)] != base:
+        return False
+    sub = parts[len(base):]
+    if not sub:
+        return False
+    if rule["dir_only"] and not is_dir:
+        return False
+    if rule["anchored"]:
+        return rule["regex"].fullmatch("/".join(sub)) is not None
+    # An unanchored pattern matches a basename at any depth below its base.
+    return rule["regex"].fullmatch(sub[-1]) is not None
+
+
+def _ignored_by_rules(rules, relative, is_dir):
+    ignored = False
+    for rule in rules:
+        if _ignore_rule_matches(rule, relative, is_dir):
+            ignored = not rule["negated"]
+    return ignored
+
+
+def _git_projection_paths(root):
+    """(paths, error, available) from Git for tracked+untracked-unignored source.
+
+    ``available`` is False when Git cannot select this checkout (no binary or
+    not a repository), which routes the caller through the ignore-aware safe
+    walk instead. Paths are relative to ``root`` because Git is invoked there.
+    """
+    git = shutil.which("git")
+    if not git:
+        return None, None, False
+    try:
+        listed = subprocess.run(
+            [git, "-C", str(root), "ls-files", "-z", "--cached", "--others",
+             "--exclude-standard"],
+            capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, None, False
+    if listed.returncode != 0:
+        # Not a repository (or Git refused): the ignore-aware walk must decide.
+        return None, None, False
+    names = [item.decode("utf-8", "surrogateescape")
+             for item in listed.stdout.split(b"\0") if item]
+    return names, None, True
+
+
+def _walk_projection_paths(root):
+    """Ignore-aware fallback selection used only when Git cannot select.
+
+    Checkout .gitignore files, .git/info/exclude and the global excludes file
+    are applied in order (last match wins). An unreadable ignore file fails
+    closed instead of silently projecting ignored content.
+    """
+    rules = []
+    for extra in [*_global_ignore_paths(), Path(root) / ".git" / "info" / "exclude"]:
+        error = _add_ignore_file(rules, extra, Path("."))
+        if error:
+            return None, error, "walk"
+    candidates = []
+    stack = [Path(root)]
+    while stack:
+        current = stack.pop()
+        error = _add_ignore_file(rules, current / ".gitignore",
+                                 current.relative_to(root))
+        if error:
+            return None, error, "walk"
+        try:
+            entries = sorted(os.scandir(current), key=lambda item: item.name)
+        except OSError as exc:
+            return None, f"cannot inspect {current}: {exc}", "walk"
+        for entry in entries:
+            path = Path(entry.path)
+            try:
+                relative = path.relative_to(root)
+            except ValueError:
+                continue
+            if (relative.parts[0] == ".git"
+                    or any(part in RUNTIME_SKIP_PARTS for part in relative.parts)):
+                continue
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if _ignored_by_rules(rules, relative, is_dir):
+                continue
+            if is_dir:
+                stack.append(path)
+                continue
+            if entry.is_symlink() or entry.is_file(follow_symlinks=False):
+                candidates.append(relative.as_posix())
+    return candidates, None, "walk"
+
+
+def _projection_source_selection(root):
+    """(relative paths, error, selection kind) for a source-bound projection."""
+    paths, error, available = _git_projection_paths(root)
+    if available:
+        return paths, error, "git"
+    return _walk_projection_paths(root)
+
+
+def _projection_evidence_files(root, excluded):
+    """Explicit supervisor-owned review evidence under .git/<review dir>."""
+    evidence_root = Path(root) / ".git" / REVIEW_PROJECTION_DIR
     files = []
-    excluded = {"secret": 0, "unsafe_links": [], "skipped_directories": 0}
-    stack = [root]
+    if evidence_root.is_symlink() or not evidence_root.is_dir():
+        return files
+    stack = [evidence_root]
     while stack:
         current = stack.pop()
         try:
             entries = sorted(os.scandir(current), key=lambda item: item.name)
-        except OSError as exc:
-            return None, excluded, f"cannot inspect {current}: {exc}"
+        except OSError:
+            excluded["skipped_directories"] += 1
+            continue
         for entry in entries:
-            if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
-                return None, excluded, (
-                    "too many files to prove the read/search boundary")
             path = Path(entry.path)
             try:
                 relative = path.relative_to(root)
@@ -24597,36 +24828,9 @@ def _projection_scan(project):
                 excluded["unsafe_links"].append(str(path))
                 continue
             if entry.is_symlink():
-                if not _projection_path_allowed(relative):
-                    excluded["secret"] += 1
-                    continue
-                try:
-                    target = path.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    excluded["unsafe_links"].append(relative.as_posix())
-                    continue
-                if (not target.is_relative_to(root)
-                        or not target.is_file()
-                        or _secret_read_name(target.name)
-                        or not _projection_path_allowed(
-                            target.relative_to(root))):
-                    excluded["unsafe_links"].append(relative.as_posix())
-                    continue
-                files.append((target, relative))
+                excluded["unsafe_links"].append(relative.as_posix())
                 continue
             if entry.is_dir(follow_symlinks=False):
-                if relative.parts[0] == ".git":
-                    if len(relative.parts) == 1:
-                        review_evidence = root / ".git" / REVIEW_PROJECTION_DIR
-                        if review_evidence.is_dir():
-                            stack.append(review_evidence)
-                        else:
-                            excluded["skipped_directories"] += 1
-                    elif _projection_path_allowed(relative):
-                        stack.append(path)
-                    else:
-                        excluded["skipped_directories"] += 1
-                    continue
                 if _projection_path_allowed(relative):
                     stack.append(path)
                 else:
@@ -24634,12 +24838,119 @@ def _projection_scan(project):
                 continue
             if not entry.is_file(follow_symlinks=False):
                 continue
-            if not _projection_path_allowed(relative):
-                if any(_secret_read_name(part) for part in relative.parts):
-                    excluded["secret"] += 1
+            if (not _projection_path_allowed(relative)
+                    or any(_secret_read_name(part) for part in relative.parts)):
+                excluded["secret"] += 1
                 continue
             files.append((path, relative))
+    return files
+
+
+def _projection_scan(project):
+    """(files, excluded, error) for a source-bound read projection.
+
+    Selection is the reviewed tracked/untracked-unignored source set plus the
+    supervisor-owned review evidence. Ignored content is never selected. Files
+    are ``(absolute_source, relative)`` pairs. A safe internal symlink is
+    dereferenced to its target; an escaping, broken or secret target is
+    excluded. Secret filenames are counted but never named in the manifest.
+    """
+    root = Path(project).resolve()
+    files = []
+    excluded = {"secret": 0, "unsafe_links": [], "skipped_directories": 0,
+                "ignored": 0, "selection": None}
+    selected, error, selection = _projection_source_selection(root)
+    if error:
+        return None, excluded, error
+    excluded["selection"] = selection
+    if selected is None:
+        return None, excluded, "cannot select the source for the read boundary"
+    for name in selected:
+        if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
+            return None, excluded, (
+                "too many files to prove the read/search boundary")
+        relative = Path(name)
+        if (not relative.parts or relative.is_absolute()
+                or ".." in relative.parts):
+            excluded["unsafe_links"].append(relative.as_posix())
+            continue
+        if not _projection_path_allowed(relative):
+            if any(_secret_read_name(part) for part in relative.parts):
+                excluded["secret"] += 1
+            continue
+        source = root / relative
+        if source.is_symlink():
+            try:
+                target = source.resolve(strict=True)
+            except (OSError, RuntimeError):
+                excluded["unsafe_links"].append(relative.as_posix())
+                continue
+            if (not target.is_relative_to(root)
+                    or not target.is_file()
+                    or _secret_read_name(target.name)
+                    or not _projection_path_allowed(
+                        target.relative_to(root))):
+                excluded["unsafe_links"].append(relative.as_posix())
+                continue
+            files.append((target, relative))
+            continue
+        if not source.is_file():
+            continue
+        files.append((source, relative))
+    files.extend(_projection_evidence_files(root, excluded))
+    if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
+        return None, excluded, (
+            "too many files to prove the read/search boundary")
     return files, excluded, None
+
+
+def _ensure_private_projection_directory(path, root):
+    """Create (or harden) a projected directory chain at mode 0700."""
+    path.mkdir(parents=True, exist_ok=True, mode=READ_ONLY_PROJECTION_ROOT_MODE)
+    current = path
+    while current == root or root in current.parents:
+        if current.stat().st_mode & 0o777 != READ_ONLY_PROJECTION_ROOT_MODE:
+            os.chmod(current, READ_ONLY_PROJECTION_ROOT_MODE)
+        if current == root:
+            break
+        current = current.parent
+
+
+def dispatch_worker_env(env, worker_root, *, strong, read_projection):
+    """Bind PWD to the exact worker root on ordinary and compacted launches."""
+    child_env = dict(env or {})
+    if not strong or read_projection is not None:
+        child_env = _opencode_checkout_env(child_env, worker_root)
+    return child_env
+
+
+def assert_dispatch_worker_context(env, worker_root, read_projection=None, *,
+                                   strong=False):
+    """Read back the effective context and refuse a drifted projection.
+
+    Only a launched context the supervisor bound itself is checked; a strong
+    host without a projection keeps its own ambient environment untouched.
+    """
+    expected = Path(worker_root).expanduser().resolve()
+    if strong and read_projection is None:
+        return expected
+    declared = (env or {}).get("PWD")
+    if declared is None:
+        raise RuntimeError(
+            "the dispatched worker context has no bound PWD: expected "
+            f"{expected}")
+    actual = Path(declared).expanduser().resolve()
+    if actual != expected:
+        raise RuntimeError(
+            "the dispatched worker context drifted from its root: PWD "
+            f"{actual} != worker root {expected}")
+    if read_projection is not None:
+        projection = Path(read_projection.get("root") or "").resolve()
+        if actual != projection:
+            raise RuntimeError(
+                "the dispatched read-only worker context is not the projection:"
+                f" PWD {actual} != projection {projection}")
+    return expected
 
 
 def source_bound_projection_blocker(project):
@@ -24659,13 +24970,15 @@ def source_bound_projection_blocker(project):
     return None
 
 
-def build_source_bound_projection(project, destination):
+def build_source_bound_projection(project, destination, *, role=None):
     """Copy only permitted checkout contents into a supervisor-owned root.
 
-    The projection is a real directory outside the checkout. Secret filenames,
-    escaping links and ignored runtime/secret paths are excluded before any
-    read/search, and safe templates plus supervisor review evidence are kept.
-    The returned manifest never contains secret contents or secret filenames.
+    The projection is a real, private (0700) directory outside the checkout.
+    Selection is the tracked/untracked-unignored source set plus supervisor
+    review evidence; secret filenames, ignored runtime content, escaping links
+    and broken links are excluded before any read/search. The returned manifest
+    never contains secret contents or secret filenames and binds every file
+    (including review evidence) to a digest.
     """
     if project is None:
         return {"ok": False, "blocker": (
@@ -24686,6 +24999,10 @@ def build_source_bound_projection(project, destination):
     if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
         return {"ok": False, "blocker": (
             "too many files to prove the read/search boundary")}
+    if target_root.is_symlink():
+        return {"ok": False, "blocker": (
+            f"{target_root} is a symlink; refusing to replace it with a read "
+            "projection")}
     if target_root.exists():
         marker = _safe_read(target_root / READ_ONLY_PROJECTION_MANIFEST)
         try:
@@ -24699,18 +25016,40 @@ def build_source_bound_projection(project, destination):
                 "refusing to write a read projection over it")}
         shutil.rmtree(target_root)
     try:
-        target_root.mkdir(parents=True)
+        # Create privately from the first filesystem operation: mkdir with the
+        # final mode, then chmod defensively so an inherited umask cannot widen
+        # it, then verify the mode the role will actually see.
+        target_root.parent.mkdir(
+            parents=True, exist_ok=True, mode=READ_ONLY_PROJECTION_ROOT_MODE)
+        os.mkdir(target_root, READ_ONLY_PROJECTION_ROOT_MODE)
+        os.chmod(target_root, READ_ONLY_PROJECTION_ROOT_MODE)
     except OSError as exc:
         return {"ok": False, "blocker": f"cannot create projection root: {exc}"}
+    observed_mode = target_root.stat().st_mode & 0o777
+    if observed_mode != READ_ONLY_PROJECTION_ROOT_MODE:
+        shutil.rmtree(target_root, ignore_errors=True)
+        return {"ok": False, "blocker": (
+            f"projection root mode {observed_mode:03o} is not private 700")}
     manifest_files = {}
     total_bytes = 0
     try:
         for source, relative in sorted(files, key=lambda item: item[1].as_posix()):
             destination_path = target_root / relative
-            destination_path.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_private_projection_directory(destination_path.parent,
+                                                 target_root)
             digest = hashlib.sha256()
             size = 0
-            with source.open("rb") as reader, destination_path.open("xb") as writer:
+            # Re-assert the copy boundary: a source swapped to a symlink after
+            # selection must not be followed into unselected content.
+            source_flags = os.O_RDONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                source_flags |= os.O_NOFOLLOW
+            source_fd = os.open(source, source_flags)
+            fd = os.open(destination_path,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         READ_ONLY_PROJECTION_CREATE_MODE)
+            with os.fdopen(source_fd, "rb") as reader, \
+                    os.fdopen(fd, "wb") as writer:
                 for chunk in iter(lambda: reader.read(1024 * 1024), b""):
                     size += len(chunk)
                     if total_bytes + size > READ_ONLY_PROJECTION_MAX_BYTES:
@@ -24718,24 +25057,35 @@ def build_source_bound_projection(project, destination):
                             "projected source exceeds the read projection budget")
                     digest.update(chunk)
                     writer.write(chunk)
+            os.chmod(destination_path, READ_ONLY_PROJECTION_READ_MODE)
             total_bytes += size
             manifest_files[relative.as_posix()] = {
                 "sha256": digest.hexdigest(), "bytes": size}
+        evidence = {
+            name: record["sha256"] for name, record in manifest_files.items()
+            if name.startswith(f".git/{REVIEW_PROJECTION_DIR}/")}
         manifest = {
-            "version": 1,
+            "version": 2,
             "generated_by": "abdullah-orchestrator",
             "source": str(root),
+            "role": role,
+            "source_selection": excluded.get("selection"),
             "files": manifest_files,
             "file_count": len(manifest_files),
             "bytes": total_bytes,
+            "evidence": evidence,
+            "evidence_count": len(evidence),
             "excluded": {
                 "secret_file_count": excluded["secret"],
                 "unsafe_link_count": len(excluded["unsafe_links"]),
                 "skipped_directory_count": excluded["skipped_directories"]},
-            "policy": ("source-bound read-only projection: permitted source, "
-                       "safe templates and verified review evidence only"),
+            "policy": ("source-bound read-only projection: tracked/unignored "
+                       "source, safe templates and digest-bound review evidence "
+                       "only; created private (0700) and copied read-only (0400)"),
         }
-        atomic_json(target_root / READ_ONLY_PROJECTION_MANIFEST, manifest)
+        manifest_path = target_root / READ_ONLY_PROJECTION_MANIFEST
+        atomic_json(manifest_path, manifest)
+        os.chmod(manifest_path, READ_ONLY_PROJECTION_MANIFEST_MODE)
     except (OSError, RuntimeError, ValueError) as exc:
         shutil.rmtree(target_root, ignore_errors=True)
         return {"ok": False, "blocker": f"cannot build read projection: {exc}"}
@@ -24745,7 +25095,9 @@ def build_source_bound_projection(project, destination):
             "manifest_sha256": hashlib.sha256(json.dumps(
                 manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")
             ).hexdigest(), "files": len(manifest_files),
-            "bytes": total_bytes}
+            "bytes": total_bytes, "role": role,
+            "root_mode": READ_ONLY_PROJECTION_ROOT_MODE,
+            "evidence": len(evidence)}
 
 
 def read_only_worker_projection(role, project, destination):
@@ -24753,7 +25105,7 @@ def read_only_worker_projection(role, project, destination):
     if role not in READ_ONLY_PROJECTION_ROLES:
         return {"ok": False, "blocker": (
             f"{role!r} is not a read-only worker role; no projection applies")}
-    return build_source_bound_projection(project, destination)
+    return build_source_bound_projection(project, destination, role=role)
 
 
 def projection_prompt_paths(text, project, projection_root):
@@ -24883,6 +25235,22 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             continue
         blocking = pending_role(role)
         if blocking and role in READ_ONLY_PROJECTION_ROLES:
+            # The launched adapter must itself be confined; a merely configured
+            # projection does not make an adapter that reads the whole disk safe.
+            adapter_problem = read_only_adapter_boundary_blocker(
+                route.get("provider"), role)
+            if adapter_problem:
+                add({
+                    "kind": "read_projection", "role": role,
+                    "action": ("select an OpenCode route or an adapter with a "
+                               "reviewed path-confinement proof"),
+                    "reason": adapter_problem,
+                    "resolution": ("Read-only Explorer/Reviewer dispatch needs "
+                                   "a launched adapter that stays inside the "
+                                   "supervisor-owned projection. An adapter "
+                                   "whose own checks are unproven must not be "
+                                   "dispatched.")}, True)
+                continue
             # A read-only role cannot be canonical-path restricted by the
             # native read/glob/grep rules alone. Require a supervised
             # source-bound projection, or fail before any dispatch.
