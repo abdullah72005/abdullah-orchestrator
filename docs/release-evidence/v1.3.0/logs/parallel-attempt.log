@@ -1,10 +1,9 @@
 bounded parallel test run
-revision: 7daeb4d0a303bd0172410452e67b3fe262a237c9 (dirty)
-selected: 25 unique tests (571 discovery entries)
+revision: f26ce2c1c9661a0f699abf4346d7c2f3cac017db (dirty)
+selected: 25 unique tests (589 discovery entries)
 workers: 1 (requested 2), CPU budget: 4, CPUs per worker: [[0, 1, 2, 3]], nice: 10
 serial fallback: the Windows host memory headroom is unavailable under WSL, so a conservative serial run is required
-source changed during execution: 4700bc5243558390e3924ebcb421d75514dd59515389329427d0c895ff8be289 -> 60d7da7bb069790125c84b40cacd0dc057e6589dbf2301d2d017a42a347860dc
-evidence: local diagnostics (source changed during execution; checkout was dirty)
-serial:test_v121_parallel_writers exit=0 ran=25 failures=0 errors=0 skipped=0 /tmp/abdullah-tests-fmy1cmiw/serial-test_v121_parallel_writers.log
+evidence: local diagnostics (checkout was dirty)
+serial:test_v121_parallel_writers exit=0 ran=25 failures=0 errors=0 skipped=0 /tmp/abdullah-tests-0fqin5sn/serial-test_v121_parallel_writers.log
 aggregate: accounted=25/25 ran=25 failures=0 errors=0 skipped=0 class-skipped-tests=0 exit=0
-wall=138.20
+wall=104.40

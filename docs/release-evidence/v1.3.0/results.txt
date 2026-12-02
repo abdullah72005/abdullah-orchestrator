@@ -1,4 +1,4 @@
-v1.3.0 candidate — test-suite and verification evidence
+v1.3.0 candidate — test-suite and verification evidence (correction 04)
 
 Baseline: 564ce71ac12c06b92cd2fd8f2b1d6ba1afb72cf7 (main)
 Branch:   v1.3-qa-remediation
@@ -6,22 +6,30 @@ Platform: Ubuntu 22.04 (WSL2), Python 3.10.12, git 2.34.1
 Host:     WSL2, 4 logical CPUs; the opt-in bounded-parallel runner is not
           claimed here (see LIMITS)
 
-TESTED SOURCE/TEST REVISION (correction 03 integrated)
-  commit: 7daeb4d
-  tree:   bab0f2318017b9a948cd74b35dcbb353e51ce05e
+TESTED SOURCE/TEST REVISION (correction 04 integrated)
+  commit: f26ce2c1c9661a0f699abf4346d7c2f3cac017db
+  tree:   991590311199020bbd361186a33915f7b1927a61
   The evidence commit after this revision adds only
-  docs/release-evidence/v1.3.0/ files and documentation notes; scripts/,
-  tests/ and .github/ are byte-identical to the tested tree.
+  docs/release-evidence/v1.3.0/ files, scripts/tests/README.md and
+  documentation notes; scripts/orchestrator.py and the test modules are
+  byte-identical to the tested tree.
   The 21 preserved v1.2.x handoff files are on disk, untracked, and are not
   part of the final tree. Their content remains in intermediate commit 6dd7dac
   (21 files) and was untracked by b306907 without deletion.
 
+CLEAN-HOST CONDITION
+  All commands below ran with PATH=/usr/local/bin:/usr/bin:/bin, which has no
+  host pytest (`shutil.which("pytest")` is None). This reproduces the clean
+  Ubuntu WSL archive condition that exposed correction-04 finding 1; the
+  supervisor never resolves a container command token on the host check PATH.
+
 REQUIRED GATE 1 — deterministic discovery
-  command: python3 -m unittest discover -s scripts/tests -v
-  result:  Ran 571 tests in 1044.333s
+  command: PATH=/usr/local/bin:/usr/bin:/bin \
+             python3 -m unittest discover -s scripts/tests -v
+  result:  Ran 589 tests in 903.576s
   status:  OK (skipped=7)
   exit:    0
-  wall:    1046.32s
+  wall:    905.52s
   raw log: logs/deterministic.log
 
 REQUIRED GATE 2 — restored correction/reconnect/evidence-reuse/interrupt coverage
@@ -36,62 +44,89 @@ REQUIRED GATE 2 — restored correction/reconnect/evidence-reuse/interrupt cover
              test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action \
              test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
              test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
-  result:  Ran 24 tests in 450.787s
+  result:  Ran 24 tests in 425.452s
   status:  OK (skipped=0)
   exit:    0
-  wall:    451.63s
+  wall:    426.15s
   raw log: logs/restored.log
-  Hermetic repeat under exported overrides: 24 tests in 453.826s, OK, exit 0
+  Hermetic repeat under exported ABDULLAH_* overrides: 24 tests in 433.446s,
+  OK, exit 0, wall 434.04s
   raw log: logs/hermetic-restored.log
+  This job was re-run because correction 04 changes interruption/custody.
 
-REQUIRED GATE 3 — paid-route fallback authority (hermetic)
-  command: PYTHONPATH=scripts:scripts/tests:scripts:tests_archive \
+REQUIRED GATE 3 — paid-route fallback authority (unchanged scope)
+  command: PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
              python3 -m unittest -v test_v125_fallback_authority
-  env:     ABDULLAH_STATE_DIR / ABDULLAH_CHECKOUT_REGISTRY /
-           ABDULLAH_CONFIG exported to disposable paths
-  result:  Ran 15 tests in 446.668s
-  status:  OK (skipped=0)
-  exit:    0
-  wall:    447.35s
+  reused:  correction-03 evidence on the byte-identical fallback module:
+           15 tests in 446.668s, OK, skipped=0, exit 0
   raw log: logs/fallback.log
+  Correction 04 does not touch route selection, grants or fallback slots; the
+  seven deterministic fallback cases in default discovery ran again inside the
+  589-test gate.
 
 HERMETIC DETERMINISTIC CHECKS
   export ABDULLAH_STATE_DIR / ABDULLAH_CHECKOUT_REGISTRY / ABDULLAH_CONFIG
-  python3 -m unittest discover -s scripts/tests -p test_orchestrator.py
-    14 tests in 31.349s, OK, skipped=0, exit 0
-  python3 -m unittest discover -s scripts/tests -p test_batch1_corrections.py
-    16 tests in 15.223s, OK, skipped=0, exit 0
+  PATH=/usr/local/bin:/usr/bin:/bin \
+    python3 -m unittest discover -s scripts/tests -p test_orchestrator.py
+    14 tests in 26.775s, OK, skipped=0, exit 0
+  PATH=/usr/local/bin:/usr/bin:/bin \
+    python3 -m unittest discover -s scripts/tests -p test_batch1_corrections.py
+    16 tests in 11.574s, OK, skipped=0, exit 0
   raw logs: logs/hermetic-orchestrator.log, logs/hermetic-batch1.log
+
+FOCUSED AND BOUNDED-PARALLEL CHECKS (final tree)
+  test_v121_parallel_writers + ProgressOrderingTests + the 7 deterministic
+  fallback cases: 33 tests in 83.724s, OK, exit 0, wall 84.24s
+    raw log: logs/focused.log
+  test_parallel_test_runner + test_structured_output_schemas:
+    55 tests in 7.119s, OK, exit 0
+    raw log: logs/restored-modules.log
+  python3 scripts/run_tests_parallel.py --parallel \
+    --module test_v121_parallel_writers --timeout 900
+    requested 2 workers, admitted 1 (serial fallback: Windows host-memory
+    headroom unavailable under WSL); 25/25 accounted, 0 failures, exit 0,
+    wall 104.40s
+    raw log: logs/parallel-attempt.log
+
+TARGETED CORRECTION-04 REGRESSIONS (final tree)
+  test_b03_r01_docker_exec.py            14 tests, OK
+  test_b02_r01_docker_binding.py         15 tests, OK
+  test_b01_r01_verification.py            7 tests, OK
+  test_v13_ws3_verification.py           14 tests, OK
+  test_b04_r01_control_custody.py         9 tests, OK
+  test_b03_r01_cancel_lock.py             8 tests, OK
+  test_b02_r01_cancel_control.py          7 tests, OK
+  test_b04_r01_projection_ancestry.py     5 tests, OK
+  test_b03_r01_projection_content.py     13 tests, OK
+  test_b02_r01_projection_boundary.py    11 tests, OK
+  test_b01_r01_readonly_projection.py     6 tests, OK
+  test_v122_reviewer_packet_proof.py      5 tests, OK
+  test_v13_ws4_transport.py              17 tests, OK
+  Pre-fix proof for finding 1: on the same scrubbed PATH the guarded-spawn
+  test failed with "Verification executable identity changed between
+  admission and spawn: 'pytest'". Pre-fix proofs for findings 2 and 3 are in
+  the new modules (contended run-wide loss; parent-link laundering).
 
 COMPILATION / WHITESPACE
   python3 -m compileall -q scripts: exit 0
   git diff --check 564ce71..HEAD: clean, exit 0
   raw logs: logs/compile.log, logs/diff-check.log
 
-FOCUSED AND BOUNDED-PARALLEL CHECKS (final tree)
-  test_v121_parallel_writers + ProgressOrderingTests + the 7 deterministic
-  fallback cases: 33 tests in 116.379s, OK, exit 0, wall 116.95s
-    raw log: logs/focused.log
-  test_parallel_test_runner + test_structured_output_schemas:
-    55 tests in 6.874s, OK, exit 0
-    raw log: logs/restored-modules.log
-  python3 scripts/run_tests_parallel.py --parallel     --module test_v121_parallel_writers --timeout 900
-    requested 2 workers, admitted 1 (serial fallback: Windows host-memory
-    headroom unavailable under WSL); 25/25 accounted, 0 failures, exit 0,
-    wall 138.20s
-    raw log: logs/parallel-attempt.log
-
 CHECKSUM REPRODUCIBILITY
   The evidence bundle is verified from a clean archive of the commit:
     git archive --format=tar HEAD:docs/release-evidence/v1.3.0 | tar -x -C <tmp>
     (cd <tmp> && sha256sum -c SHA256SUMS.txt)
-  Result: 14/14 files OK, exit 0. `logs/fallback.log` is tracked; the scoped
-  `.gitignore` exception (`!docs/release-evidence/**/*.log`) keeps sanitized
-  evidence logs in the tree while other `*.log` stay ignored.
+  Result: 14/14 files OK, exit 0. `logs/fallback.log` remains tracked; the
+  scoped `.gitignore` exception (`!docs/release-evidence/**/*.log`) keeps
+  sanitized evidence logs in the tree while other `*.log` stay ignored.
 
 LIMITS
   GitHub-hosted CI was not executed here; the workflow commands above were run
   on the WSL host. Live paid routes, deployment, real Docker pulls, live host
   binaries (Codex, Claude Code, Antigravity), Windows desktop, DrvFs journal
-  semantics and host-mediated MCP elicitation were not run. Codex registration
-  merge/rollback and Docker exec translation are fixture-tested only.
+  semantics and host-mediated MCP elicitation were not run. Docker exec
+  translation, host-Docker identity refusal and Codex registration
+  merge/rollback are fixture-tested only. The bounded-parallel result remains a
+  serial fallback (workers: 1); no true two-worker run is claimed. The
+  fallback-authority gate is reused from correction 03, not re-executed on
+  this revision.

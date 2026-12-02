@@ -138,10 +138,14 @@ test_explicit_run_wide_interrupt_is_never_overwritten (test_b03_r01_cancel_lock.
 test_admitted_exec_flags_are_mapped_exactly (test_b03_r01_docker_exec.ExecTranslationTests) ... ok
 test_indexed_exec_becomes_exact_container_id_exec (test_b03_r01_docker_exec.ExecTranslationTests) ... checked
 ok
+test_inner_command_is_recorded_and_policy_disagreement_is_refused (test_b03_r01_docker_exec.ExecTranslationTests) ... ok
 test_observation_and_execution_share_binary_and_context (test_b03_r01_docker_exec.ExecTranslationTests) ... ok
 test_selection_change_after_discovery_still_runs_the_admitted_container (test_b03_r01_docker_exec.ExecTranslationTests) ... checked
 ok
 test_untranslatable_exec_options_are_refused_before_spawn (test_b03_r01_docker_exec.ExecTranslationTests) ... ok
+test_container_command_digest_or_argv_change_is_refused (test_b03_r01_docker_exec.GuardedSpawnBoundaryTests) ... ok
+test_host_docker_identity_change_still_refuses_before_spawn (test_b03_r01_docker_exec.GuardedSpawnBoundaryTests) ... ok
+test_policy_keeps_the_inner_command_off_the_host_path (test_b03_r01_docker_exec.GuardedSpawnBoundaryTests) ... ok
 test_run_checks_spawns_the_admitted_exec_argv_and_context (test_b03_r01_docker_exec.GuardedSpawnBoundaryTests) ... ok
 test_compose_run_rm_is_still_refused_before_spawn (test_b03_r01_docker_exec.RunAndReuseTests) ... ok
 test_exec_reuse_requires_the_admitted_container_id (test_b03_r01_docker_exec.RunAndReuseTests) ... ok
@@ -161,6 +165,20 @@ test_a_parent_swapped_to_a_link_after_the_scan_refuses_the_copy (test_b03_r01_pr
 test_eligible_internal_source_is_projected_exactly (test_b03_r01_projection_content.LinkSelectionBoundaryTests) ... ok
 test_ignored_content_is_not_reachable_through_an_allowed_link (test_b03_r01_projection_content.LinkSelectionBoundaryTests) ... ok
 test_ordinary_read_only_worker_sees_only_the_authorized_view (test_b03_r01_projection_content.ReadOnlyWorkerSmokeTests) ... ok
+test_attempt_finalizer_never_deletes_a_run_wide_stop (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_attempt_publish_confines_itself_to_the_attempt_store (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_duplicate_cancel_with_a_live_owner_never_claims_a_verified_stop (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_legacy_attempt_bound_control_record_stays_owner_scoped (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_publish_reports_run_wide_control_without_writing (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_run_wide_stop_precedes_and_is_never_deleted_by_attempt_custody (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_run_wide_write_during_attempt_cleanup_keeps_the_operator_stop (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_run_wide_write_during_attempt_publish_keeps_both_custodies (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_timeout_bypass_run_wide_write_survives_concurrent_attempt_custody (test_b04_r01_control_custody.ControlCustodyTests) ... ok
+test_ordinary_read_only_worker_still_sees_the_allowed_view (test_b04_r01_projection_ancestry.ReadOnlyWorkerAncestrySmokeTests) ... ok
+test_a_parent_swapped_after_the_scan_is_still_refused (test_b04_r01_projection_ancestry.SelectedAncestryBoundaryTests) ... ok
+test_ordinary_source_and_eligible_leaf_link_are_preserved (test_b04_r01_projection_ancestry.SelectedAncestryBoundaryTests) ... ok
+test_parent_link_escaping_the_root_is_not_projected (test_b04_r01_projection_ancestry.SelectedAncestryBoundaryTests) ... ok
+test_parent_link_to_ignored_directory_is_not_laundered (test_b04_r01_projection_ancestry.SelectedAncestryBoundaryTests) ... ok
 test_checkout_conflict_refused_across_entry_points (test_batch1_corrections.Batch1Corrections) ... ok
 test_checkout_recover_refusals (test_batch1_corrections.Batch1Corrections) ... ok
 test_checkout_recover_releases_final_owner_and_orphan (test_batch1_corrections.Batch1Corrections) ... ok
@@ -577,10 +595,10 @@ test_route_observation_and_config_drift_are_detected (test_v31_worker_routes.Wor
 test_subscription_grant_is_one_shot_even_when_the_attempt_fails (test_v31_worker_routes.WorkerRouteTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 571 tests in 1044.333s
+Ran 589 tests in 903.576s
 
 OK (skipped=7)
 Explorer reconciled incomplete; inspect its log and descendants before a new request
 Explorer reconciled incomplete; inspect its log and descendants before a new request
 Explorer reconciled incomplete; inspect its log and descendants before a new request
-wall=1046.32
+wall=905.52

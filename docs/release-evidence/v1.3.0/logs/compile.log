@@ -1,2 +1,2 @@
-python3 -m compileall -q scripts
+PATH=/usr/local/bin:/usr/bin:/bin python3 -m compileall -q scripts
 exit=0
