@@ -202,14 +202,22 @@ substitute source of authorization.
 ## 1b. v1.3.1 coordinator trial
 
 A disposable Codex CLI `0.169.1` coordinator trial exercised the real MCP tools
-with fake workers on the v1.3.1 candidate. Scenario A kept the original
-foreground Implementer call active until its result and then advanced through
-verify/review/accept with one Implementer job. Scenario B reattached by run ID and
-attempt ID, received six consecutive `orchestrator_wait` pending results with no
-final reply, then followed the same saved result through acceptance with zero
-replacement launches. Sanitized host, tool path and limits are recorded in
+with fake workers at revisions `175726a` and `898d2c1`. Scenario A kept the
+original foreground Implementer call active until its result and then advanced
+through verify/review/accept with one Implementer job. Scenario B reattached by
+run ID and attempt ID, received repeated `orchestrator_wait` pending results with
+no final reply, then followed the same saved result through acceptance with zero
+replacement launches. A regression also finishes a 180-minute anchored attempt
+after its `stage_start` rotated out and observes the real outcome and saved
+verification action. Sanitized host, tool path and limits are recorded in
 [docs/release-evidence/coordinator-pending-v1.3.1/README.md](release-evidence/coordinator-pending-v1.3.1/README.md).
-Windows desktop, in-app Stop and desktop fresh-thread recovery were not exercised.
+
+A disposable Windows Codex Desktop fixture with fake workers, an MCP launcher,
+copyable prompts and a supervisor-side verifier is delivered in
+[docs/release-evidence/coordinator-desktop-v1.3.1/](release-evidence/coordinator-desktop-v1.3.1/).
+The fixture itself was validated through Codex CLI; **Windows desktop, in-app
+Stop and desktop fresh-thread recovery were not exercised and remain an open
+acceptance gate.**
 
 ## 2. v3.1 internal candidate evidence (historical)
 

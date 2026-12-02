@@ -1,0 +1,68 @@
+{
+  "host": "codex-cli-0.169.1",
+  "calls": [
+    {
+      "pending": true,
+      "next_action": "orchestrator_wait",
+      "final_allowed": false,
+      "stage": "implement",
+      "outcome": null
+    },
+    {
+      "pending": true,
+      "next_action": "orchestrator_wait",
+      "final_allowed": false,
+      "stage": "implement",
+      "outcome": null
+    },
+    {
+      "pending": false,
+      "next_action": "orchestrator_stage",
+      "final_allowed": false,
+      "stage": "implement",
+      "outcome": "complete"
+    },
+    {
+      "pending": null,
+      "next_action": "orchestrator_stage",
+      "final_allowed": false,
+      "stage": null,
+      "outcome": null
+    },
+    {
+      "pending": null,
+      "next_action": "orchestrator_stage",
+      "final_allowed": false,
+      "stage": "verify",
+      "outcome": "complete"
+    },
+    {
+      "pending": null,
+      "next_action": "orchestrator_stage",
+      "final_allowed": false,
+      "stage": null,
+      "outcome": null
+    },
+    {
+      "pending": null,
+      "next_action": "orchestrator_stage",
+      "final_allowed": false,
+      "stage": "review",
+      "outcome": "complete"
+    },
+    {
+      "pending": null,
+      "next_action": "orchestrator_stage",
+      "final_allowed": false,
+      "stage": null,
+      "outcome": null
+    },
+    {
+      "pending": null,
+      "next_action": "none",
+      "final_allowed": true,
+      "stage": "accept",
+      "outcome": "complete"
+    }
+  ]
+}

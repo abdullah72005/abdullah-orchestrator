@@ -11,6 +11,9 @@ uses [Semantic Versioning](https://semver.org/).
 state/config schema `3`, worker report contract `2` and verification evidence
 `2`. Sanitized Codex CLI coordinator evidence is recorded in
 [docs/release-evidence/coordinator-pending-v1.3.1/README.md](docs/release-evidence/coordinator-pending-v1.3.1/README.md).
+A disposable Windows Desktop fixture and its operator steps are in
+[docs/release-evidence/coordinator-desktop-v1.3.1/README.md](docs/release-evidence/coordinator-desktop-v1.3.1/README.md);
+the Desktop surface itself remains unverified.
 
 ### Migration safety
 

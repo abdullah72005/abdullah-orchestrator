@@ -40,11 +40,12 @@ def _run(cmd, **kwargs):
 def _fixture_env(root):
     fakebin = root / "bin"
     env = dict(os.environ)
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_HOME"):
+        env.pop(key, None)
     env.update({
         "ABDULLAH_STATE_DIR": str(root / "state"),
         "ABDULLAH_CONFIG": str(root / "config.json"),
         "ABDULLAH_CHECKOUT_REGISTRY": str(root / "checkouts.json"),
-        "ABDULLAH_SKIP_HOST_TRIAL": "1",
         "HOME": str(root / "home"),
         "XDG_CONFIG_HOME": "",
         "XDG_DATA_HOME": "",
