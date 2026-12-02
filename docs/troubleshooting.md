@@ -271,7 +271,10 @@ docker compose run test <cmd>
 
 The supervisor injects a unique `abdullah.attempt=<id>` label and binds the
 one-off container carrying that exact label; containers created concurrently by
-unrelated runs are ignored.
+unrelated runs are ignored. The supervised launch uses the same resolved
+`docker` executable and recorded `DOCKER_CONTEXT`/`DOCKER_HOST`/Compose
+environment that produced the inspection evidence — never a bare `docker` from
+the ambient PATH.
 
 `docker compose run --rm` is refused *before* the check starts: the one-off
 container is removed before the supervisor can observe its image, mount and
@@ -288,11 +291,17 @@ docker compose exec test <cmd>
 ```
 
 `docker compose exec` binds the exact service instance selected by `--index`
-(default 1). If the index cannot be resolved to one running container — for
-example a scaled service without container-number labels — the check is
-refused rather than inspecting whichever container `ps` listed first. A
-`-p/--project-name` or `COMPOSE_PROJECT_NAME` that disagrees with the resolved
-Compose configuration is also refused before spawn.
+(default 1). The admitted recipe is translated before spawn to
+`docker exec <container-id> ...`, so Compose cannot select a different
+instance at execution time if the service changes between discovery and launch.
+Only flags with an exact `docker exec` equivalent are translated (`--index`,
+`-i`/`-t`, `-e`/`--env`, `-w`/`--workdir`, `-u`/`--user`); `--detach`,
+run-only options and unknown options are refused before the check starts. If
+the index cannot be resolved to one running container — for example a scaled
+service without container-number labels — the check is refused rather than
+inspecting whichever container `ps` listed first. A `-p/--project-name` or
+`COMPOSE_PROJECT_NAME` that disagrees with the resolved Compose configuration is
+also refused before spawn.
 
 ## Tests and development
 

@@ -198,9 +198,15 @@ class CheckpointBProvenance(unittest.TestCase):
         exec_replies = [
             subprocess.CompletedProcess([], 0, stdout="cid123\n"),
             subprocess.CompletedProcess([], 0, stdout=json.dumps({
+                "Id": "cid123", "Name": "/demo_web_1",
                 "Image": "sha256:" + "1" * 64,
                 "Config": {"Image": "demo:test", "WorkingDir": "/workspace",
-                           "User": "1000", "Env": ["MODE=test", "TOKEN=secret"]},
+                           "User": "1000", "Env": ["MODE=test", "TOKEN=secret"],
+                           "Labels": {
+                               "com.docker.compose.service": "web",
+                               "com.docker.compose.project": "demo",
+                               "com.docker.compose.container-number": "1",
+                               "com.docker.compose.oneoff": "False"}},
                 "Mounts": [{"Type": "bind", "Source": str(self.project),
                             "Destination": "/workspace"}]}))]
         with patch.object(orc.subprocess, "run", side_effect=exec_replies):

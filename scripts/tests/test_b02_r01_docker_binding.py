@@ -229,11 +229,17 @@ class ComposeRunBindingTests(FakeDockerCase):
         self.assertFalse(proof["execution_bound"])
         attempt = proof["attempt_id"]
         self.assertTrue(attempt)
+        resolved_docker = os.path.realpath(self.valid_bin / "docker")
         self.assertEqual(executed,
-                         ["docker", "compose", "run", "--label",
+                         [resolved_docker, "compose", "run", "--label",
                           f"abdullah.attempt={attempt}", "web", "pytest"])
-        self.assertEqual(proof["docker_bin"],
-                         os.path.realpath(self.valid_bin / "docker"))
+        self.assertEqual(proof["execution"]["argv"], executed)
+        self.assertEqual(proof["execution"]["plan_argv"],
+                         ["docker", "compose", "run", "web", "pytest"])
+        self.assertEqual(proof["execution"]["target"],
+                         {"kind": "run", "label": f"abdullah.attempt={attempt}"})
+        self.assertEqual(proof["execution"]["binary"], resolved_docker)
+        self.assertEqual(proof["docker_bin"], resolved_docker)
 
         # The one-off container, a concurrent unrelated container from another
         # attempt, and the pre-existing container are all present afterwards.
@@ -347,9 +353,15 @@ class ComposeExecBindingTests(FakeDockerCase):
         proof, executed = self.prepare(
             ["docker", "compose", "exec", "--index", "2", "web", "pytest"],
             env=env)
+        resolved_docker = os.path.realpath(self.valid_bin / "docker")
         self.assertEqual(executed,
+                         [resolved_docker, "exec", "2" * 64, "pytest"])
+        self.assertEqual(proof["execution"]["argv"], executed)
+        self.assertEqual(proof["execution"]["plan_argv"],
                          ["docker", "compose", "exec", "--index", "2", "web",
                           "pytest"])
+        self.assertEqual(proof["execution"]["target"],
+                         {"kind": "container", "id": "2" * 64})
         self.assertTrue(proof["attested"], proof)
         self.assertEqual(proof["container_id"], "2" * 64)
         self.assertEqual(proof["execution_context"]["container_id"], "2" * 64)
@@ -364,7 +376,10 @@ class ComposeExecBindingTests(FakeDockerCase):
         self.assertEqual(finished["container_binding"]["container_id"], "2" * 64)
         self.assertEqual(
             orc._docker_evidence_problem(
-                {"argv": executed, "source_proof": finished}, self.project),
+                {"argv": ["docker", "compose", "exec", "--index", "2", "web",
+                          "pytest"],
+                 "executed_argv": executed, "source_proof": finished},
+                self.project),
             None)
 
     def test_exec_index_equals_form_and_default(self):

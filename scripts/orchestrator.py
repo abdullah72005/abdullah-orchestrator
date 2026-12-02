@@ -15655,6 +15655,181 @@ def _compose_exec_index(args):
     return str(index)
 
 
+# ``compose exec`` options that have a byte-for-byte ``docker exec``
+# equivalent.  Everything else is either consumed (``--index``), refused
+# (detach/run-only), or translated away only when it does not change what the
+# check observes.
+COMPOSE_EXEC_FLAG_MAP = {
+    "-i": "-i", "--interactive": "-i",
+    "-t": "-t", "--tty": "-t",
+}
+COMPOSE_EXEC_VALUE_MAP = {
+    "-e": "-e", "--env": "-e",
+    "-w": "-w", "--workdir": "-w",
+    "-u": "-u", "--user": "-u",
+}
+COMPOSE_EXEC_DROPPED_FLAGS = frozenset({"-T", "--no-TTY"})
+COMPOSE_EXEC_CONSUMED_OPTIONS = frozenset({"--index"})
+
+
+def _translate_compose_exec(args, container_id, docker_bin):
+    """Translate an admitted ``compose exec`` into exact-ID ``docker exec``.
+
+    Compose re-selects the service instance when it executes, so the container
+    resolved during discovery is not necessarily the one the check enters.  The
+    translated argv names the admitted container id instead and therefore keeps
+    observation and execution on the same target even when another instance
+    appears or disappears in between.
+
+    Only options with an exact ``docker exec`` counterpart are admitted.
+    Detach (unobservable exit status), run-only flags, and unknown options are
+    refused before spawn rather than silently dropped or reinterpreted.
+    """
+    if not container_id:
+        raise RuntimeError(
+            "Cannot translate Compose exec without the admitted container id; "
+            "the check was not started.")
+    translated = []
+    index = 0
+    service = None
+    while index < len(args):
+        token = str(args[index])
+        base, separator, inline = token.partition("=")
+        if token == "--":
+            index += 1
+            service = str(args[index]) if index < len(args) else None
+            index += 1
+            break
+        if base in COMPOSE_EXEC_CONSUMED_OPTIONS:
+            if separator:
+                value = inline
+                index += 1
+            else:
+                value = str(args[index + 1]) if index + 1 < len(args) else ""
+                index += 2
+            if not re.fullmatch(r"[1-9][0-9]*", value or ""):
+                raise RuntimeError(
+                    f"Invalid Compose exec {base} value {value!r}; the check "
+                    "was not started.")
+            continue
+        if base in COMPOSE_EXEC_VALUE_MAP:
+            if separator:
+                value = inline
+                index += 1
+            else:
+                if index + 1 >= len(args):
+                    raise RuntimeError(
+                        f"Missing value for Compose exec option {base}; the "
+                        "check was not started.")
+                value = str(args[index + 1])
+                index += 2
+            translated.extend([COMPOSE_EXEC_VALUE_MAP[base], value])
+            continue
+        if base in COMPOSE_EXEC_FLAG_MAP:
+            if separator:
+                raise RuntimeError(
+                    f"Compose exec option {token!r} cannot be translated to "
+                    "docker exec; the check was not started.")
+            translated.append(COMPOSE_EXEC_FLAG_MAP[base])
+            index += 1
+            continue
+        if base in COMPOSE_EXEC_DROPPED_FLAGS:
+            index += 1
+            continue
+        if base in {"-d", "--detach"}:
+            raise RuntimeError(
+                "Compose exec --detach returns before the check finishes, so "
+                "its exit status, log and container cannot be attested; the "
+                "check was not started. Run the check in the foreground.")
+        if token.startswith("-"):
+            raise RuntimeError(
+                f"Compose exec option {token!r} has no attested docker exec "
+                "equivalent; the check was not started. Use only --index, "
+                "-i/-t, -e/--env, -w/--workdir or -u/--user.")
+        service = token
+        index += 1
+        break
+    if not service:
+        raise RuntimeError("Cannot determine compose service from command")
+    command = [str(item) for item in args[index:]]
+    if not command:
+        raise RuntimeError(
+            "Compose exec names no check argv; the check was not started.")
+    return [str(docker_bin), "exec", *translated, str(container_id), *command]
+
+
+def _docker_execution_record(*, binary, env, context, target, plan_argv, argv,
+                             mount):
+    """One admitted record of what will actually execute and be observed."""
+    return {
+        "binary": str(binary),
+        "env": dict(env or {}),
+        "context": context,
+        "target": dict(target or {}),
+        "plan_argv": [str(item) for item in plan_argv],
+        "argv": [str(item) for item in argv],
+        "mount": dict(mount or {}),
+    }
+
+
+def _execution_record_problem(proof, plan_argv):
+    """Refuse evidence whose effective execution record was altered."""
+    execution = (proof or {}).get("execution")
+    if not isinstance(execution, dict):
+        return "Compose evidence has no admitted execution record"
+    binary = execution.get("binary")
+    docker_bin = proof.get("docker_bin")
+    if not binary:
+        return "Compose execution record names no executable"
+    if docker_bin:
+        try:
+            same_binary = os.path.realpath(str(binary)) == os.path.realpath(
+                str(docker_bin))
+        except (OSError, ValueError):
+            same_binary = False
+        if not same_binary:
+            return ("Compose execution binary differs from the docker binary "
+                    "used for observation")
+    recorded_env = execution.get("env")
+    if not isinstance(recorded_env, dict):
+        return "Compose execution record carries no Docker context"
+    if "docker_env" in proof and recorded_env != (proof.get("docker_env") or {}):
+        return ("Compose execution Docker/Compose context differs from the "
+                "context used for observation")
+    execution_plan = [str(item) for item in execution.get("plan_argv") or []]
+    if execution_plan != [str(item) for item in plan_argv]:
+        return ("Compose execution record does not name the approved plan argv")
+    argv = [str(item) for item in execution.get("argv") or []]
+    if not argv or Path(argv[0]).name != Path(str(binary)).name:
+        return "Compose execution record argv does not start with its executable"
+    target = execution.get("target")
+    if not isinstance(target, dict):
+        return "Compose execution record names no target"
+    operation = (proof.get("execution_context") or {}).get("operation")
+    if operation not in {"run", "exec"}:
+        return "Compose execution record has no attested operation"
+    if target.get("kind") != ("container" if operation == "exec" else "run"):
+        return ("Compose execution target kind disagrees with the attested "
+                "operation")
+    if operation == "exec":
+        if not proof.get("container_id") or target.get("id") != proof.get(
+                "container_id"):
+            return ("Compose execution target is not the admitted container id")
+        if str(target.get("id")) not in argv:
+            return ("Compose execution argv does not name the admitted "
+                    "container id")
+    else:
+        if target.get("label") != proof.get("attempt_label"):
+            return ("Compose execution target is not bound to the attempt label")
+        if str(target.get("label")) not in argv:
+            return "Compose execution argv does not carry the attempt label"
+    mount = execution.get("mount") or {}
+    source_mount = proof.get("source_mount") or {}
+    if source_mount and mount.get("source") != source_mount.get("source"):
+        return ("Compose execution record does not bind the attested source mount")
+    return None
+
+
 def _resolve_exec_container(project, prefix, service, args, timeout=30,
                             docker_bin="docker", env=None,
                             compose_project=None):
@@ -15743,6 +15918,10 @@ def _finalize_docker_exec(proof, project, timeout=30, env=None):
     if proof.get("attested") is not True or not proof.get("container_id"):
         return _docker_binding_failure(
             proof, "the held Compose exec container is not attested")
+    if proof.get("binding_version", 1) >= 2:
+        problem = _execution_record_problem(proof, proof.get("argv") or [])
+        if problem:
+            return _docker_binding_failure(proof, problem)
     docker_bin = str(proof.get("docker_bin") or "docker")
     probe_env = _docker_probe_env(proof, env)
     binding = _docker_container_binding(
@@ -15820,6 +15999,10 @@ def finalize_docker_source(proof, project, timeout=30, env=None):
         return proof
     if proof.get("kind") == "compose-exec":
         return _finalize_docker_exec(proof, project, timeout=timeout, env=env)
+    if proof.get("binding_version", 1) >= 2:
+        problem = _execution_record_problem(proof, proof.get("argv") or [])
+        if problem:
+            return _docker_binding_failure(proof, problem)
     prefix = [str(item) for item in proof.get("probe_prefix") or []]
     docker_bin = str(proof.get("docker_bin") or "docker")
     probe_env = _docker_probe_env(proof, env)
@@ -15979,14 +16162,22 @@ def _docker_evidence_problem(command, project):
     if proof.get("attestation_overrides"):
         return ("Compose evidence records attestation-breaking overrides: "
                 + ", ".join(str(item) for item in proof["attestation_overrides"]))
+    execution = proof.get("execution")
+    if proof.get("binding_version", 1) >= 2:
+        problem = _execution_record_problem(proof, argv)
+        if problem:
+            return problem
     executed = command.get("executed_argv")
     if isinstance(executed, list):
-        expected = argv
-        if proof.get("kind") == "compose-run" and proof.get("attempt_label"):
-            try:
-                expected = bind_compose_attempt(argv, proof)
-            except RuntimeError as error:
-                return f"Compose evidence cannot be reproduced: {error}"
+        if isinstance(execution, dict):
+            expected = [str(item) for item in execution.get("argv") or []]
+        else:
+            expected = argv
+            if proof.get("kind") == "compose-run" and proof.get("attempt_label"):
+                try:
+                    expected = bind_compose_attempt(argv, proof)
+                except RuntimeError as error:
+                    return f"Compose evidence cannot be reproduced: {error}"
         if [str(item) for item in executed] != expected:
             return ("Compose evidence records execution that differs from the "
                     "approved command beyond the supervisor attempt label")
@@ -16078,6 +16269,7 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
     Docker/Compose context.  A proof produced without it is a diagnostic
     (``binding_version`` 1) and never carries ``execution_bound``.
     """
+    cmd = [str(item) for item in cmd]
     if cmd[:2] != ["docker", "compose"]:
         basenames = [Path(item).name for item in cmd]
         indirect = "docker" in basenames or "docker-compose" in basenames
@@ -16150,6 +16342,7 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
     container_id = None
     containers_before = None
     exec_index = None
+    executed_argv = None
     build = None
     user = None
     entrypoint = None
@@ -16177,6 +16370,9 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
         if container_project:
             # The held container names the effective project exactly.
             compose_project = container_project
+        # Compose would re-select the instance at execution time; translate the
+        # admitted recipe to the exact container id resolved above.
+        executed_argv = _translate_compose_exec(args, container_id, docker_bin)
     else:
         conf = subprocess.run(
             [docker_bin, "compose", *prefix, "config", "--format", "json"],
@@ -16278,6 +16474,15 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
         unattestable_reason = (
             "compose run --rm removes the one-off container before the "
             "supervisor can observe its image, mount and working directory")
+    if op == "run":
+        executed_argv = bind_compose_attempt(
+            cmd, {"attempt_label": attempt_label, "docker_bin": docker_bin})
+    execution = _docker_execution_record(
+        binary=docker_bin, env=_docker_context_record(probe_env),
+        context=compose_project,
+        target=({"kind": "container", "id": container_id}
+                if op == "exec" else {"kind": "run", "label": attempt_label}),
+        plan_argv=cmd, argv=executed_argv, mount=source_mount)
     return {"kind": f"compose-{op}", "attested": attested,
             "pending_container_binding": op == "run",
             "binding_version": binding_version,
@@ -16305,6 +16510,7 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
             "source_mount": source_mount,
             "option_roles": option_roles,
             "attestation_overrides": [],
+            "execution": execution,
             "execution_context": {
                 "project": str(project_resolved), "service": service,
                 "operation": op, "compose_project": compose_project,
@@ -16336,7 +16542,20 @@ def bind_compose_attempt(cmd, proof):
         raise RuntimeError(
             "Compose run already carries a --label option; the supervisor "
             "reserves --label for its own attempt binding")
-    return argv[:position + 1] + ["--label", str(label)] + argv[position + 1:]
+    bound = argv[:position + 1] + ["--label", str(label)] + argv[position + 1:]
+    # Launch the same resolved executable that produced the inspection
+    # evidence; a bare ``docker`` would let a shim on the ambient PATH answer
+    # for a different daemon when the check finally runs.
+    binary = None
+    if isinstance(proof, dict):
+        execution = proof.get("execution")
+        if isinstance(execution, dict) and execution.get("binary"):
+            binary = execution["binary"]
+        elif proof.get("docker_bin"):
+            binary = proof["docker_bin"]
+    if binary:
+        bound[0] = str(binary)
+    return bound
 
 
 def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
@@ -16387,11 +16606,22 @@ def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
             raise RuntimeError(
                 "The exact Compose exec container could not be resolved; the "
                 "check was not started.")
-    if proof.get("kind") == "compose-run":
-        executed = bind_compose_attempt(argv, proof)
-    else:
-        executed = argv
-    return proof, executed
+        execution = proof.get("execution")
+        if not isinstance(execution, dict):
+            raise RuntimeError(
+                "Docker admission produced no execution record binding the "
+                "resolved binary, context and target; the check was not "
+                "started.")
+        problem = _execution_record_problem(proof, argv)
+        if problem:
+            raise RuntimeError(problem + "; the check was not started.")
+        executed = [str(item) for item in execution.get("argv") or []]
+        if not executed or Path(executed[0]).name != "docker":
+            raise RuntimeError(
+                "Docker admission produced no executable argv for the resolved "
+                "docker binary; the check was not started.")
+        return proof, executed
+    return proof, argv
 
 
 def _check_token_processes(token):
@@ -16631,6 +16861,16 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
         token = uuid.uuid4().hex
         check_id = f"check-{state['batch_index']}-{index}-{uuid.uuid4().hex[:8]}"
         check_env = scrubbed_env()
+        execution = mounts.get("execution") if isinstance(mounts, dict) else None
+        if isinstance(execution, dict) and isinstance(execution.get("env"), dict):
+            # The check must execute with exactly the Docker/Compose context
+            # that produced its inspection evidence, not an ambient selection.
+            recorded = execution["env"]
+            for key in COMPOSE_CONTEXT_ENV_KEYS:
+                if key in recorded:
+                    check_env[key] = recorded[key]
+                else:
+                    check_env.pop(key, None)
         check_env["ABDULLAH_CHECK_TOKEN"] = token
         check_env["ABDULLAH_JOB_ID"] = check_id
         check_env["ABDULLAH_RUN_ID"] = str(state.get("id", ""))
