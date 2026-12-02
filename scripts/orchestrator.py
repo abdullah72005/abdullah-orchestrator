@@ -33216,34 +33216,83 @@ def _safe_stage_task(state, stage, recorded=None):
         return None
 
 
+def _active_attempt_anchor(folder):
+    """The compact durable attempt record, when it names an attempt."""
+    try:
+        anchor = read_json(Path(folder) / ACTIVE_ATTEMPT_FILE)
+    except (OSError, ValueError):
+        return None
+    if isinstance(anchor, dict) and anchor.get("attempt"):
+        return anchor
+    return None
+
+
+def _record_anchor_terminal(folder, attempt_id, event):
+    """Persist the committed terminal beside the anchor.
+
+    Journal-tail rotation can remove both the start and the end of a long
+    attempt; without this the anchor would look live again afterwards. The
+    terminal is a fixed, small projection of the authoritative end record.
+    """
+    try:
+        anchor = _active_attempt_anchor(folder)
+        if anchor is None or anchor.get("attempt") != attempt_id:
+            return
+        anchor["terminal"] = {
+            "event": "stage_end",
+            "at": event.get("at"),
+            "attempt": event.get("attempt"),
+            "stage": event.get("stage"),
+            "role": event.get("role"),
+            "outcome": event.get("outcome"),
+            "next_action": event.get("next_action"),
+            "elapsed_seconds": event.get("elapsed_seconds"),
+            "error": event.get("error"),
+        }
+        atomic_json(Path(folder) / ACTIVE_ATTEMPT_FILE, anchor)
+    except (OSError, ValueError):
+        # The authoritative journal end record still exists; the anchor is an
+        # optimization for bounded reads, never the only evidence.
+        return
+
+
 def _attempt_markers(folder, records):
     """Newest start/end pair, paired by attempt identity when it is recorded.
 
     A compact durable attempt anchor survives heartbeat-driven journal-tail
-    rotation, so a live attempt keeps its identity for the whole budget.
+    rotation, so a live attempt keeps its identity for the whole budget. Once
+    its matching terminal is recorded, the same anchor supplies that result
+    instead of appearing live again.
     """
     started = ended = None
+    ends = []
     for event in records:
         kind = event.get("event")
         if kind == "stage_start":
-            started, ended = event, None
-        elif kind == "stage_end" and started is not None:
+            started, ended, ends = event, None, []
+        elif kind == "stage_end":
+            ends.append(event)
+            if started is None:
+                continue
             start_id = started.get("attempt")
             end_id = event.get("attempt")
             if start_id and end_id and start_id != end_id:
                 # A superseding attempt owns the newer end record, not this one.
                 continue
             ended = event
-    if started is None:
-        try:
-            anchor = read_json(Path(folder) / ACTIVE_ATTEMPT_FILE)
-        except (OSError, ValueError):
-            anchor = None
-        if (isinstance(anchor, dict) and anchor.get("attempt")
-                and (ended is None or ended.get("attempt") in
-                     (None, anchor.get("attempt")))):
-            started = anchor
-    return started, ended
+    if started is not None:
+        return started, ended
+    anchor = _active_attempt_anchor(folder)
+    if anchor is None:
+        return None, None
+    for event in reversed(ends):
+        if event.get("attempt") == anchor.get("attempt"):
+            return anchor, event
+    terminal = anchor.get("terminal")
+    if (isinstance(terminal, dict)
+            and terminal.get("attempt") == anchor.get("attempt")):
+        ended = terminal
+    return anchor, ended
 
 
 def _attempt_ownership(record):
@@ -33549,7 +33598,7 @@ def _attempt_bound_job(folder, records, attempt, candidate):
                 and event.get("job_id") == job_id):
             return candidate
     try:
-        anchor = read_json(Path(folder) / ACTIVE_ATTEMPT_FILE)
+        anchor = _active_attempt_anchor(folder)
     except (OSError, ValueError):
         anchor = None
     if (isinstance(anchor, dict) and anchor.get("attempt") == attempt
@@ -35636,7 +35685,7 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
                 state["last_stop"] = stop
             if conflict is None and crash is None:
                 save(folder, state)
-            journal_event(folder, state, "stage_end", stage=stage, role=role,
+            end_event = journal_event(folder, state, "stage_end", stage=stage, role=role,
                           summary=stage_summary(state, stage, folder),
                           elapsed_seconds=round(elapsed, 2),
                           error=end_error, next_action=next_action_for(state),
@@ -35646,6 +35695,7 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
                           route=started.get("route"),
                           stop_source=(stop or {}).get("source"),
                           stop_reason=(stop or {}).get("reason"))
+            _record_anchor_terminal(folder, attempt_id, end_event)
         if conflict is not None:
             return _checkout_conflict_payload(folder, state, conflict)
         return stage_payload(folder, state, stage, role, task, expected, elapsed, error,

@@ -35,6 +35,11 @@ state/config schema `3`, worker report contract `2` and verification evidence
   turn when that exact invocation can no longer be joined. It advances from the
   saved `next_action` through verification, review and acceptance instead of
   ending the turn while authorized work or a live owned attempt remains.
+- A long attempt that finished after its `stage_start` rotated out of the bounded
+  journal tail now pairs the durable anchor with its exact `stage_end` and returns
+  the real outcome and next action. The committed terminal is also kept beside the
+  anchor so later events cannot make the finished attempt look live again; a
+  newer attempt and a foreign late end are unaffected.
 
 ### Long-running OpenCode evidence
 

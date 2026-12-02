@@ -236,6 +236,69 @@ class LongRunningActivityTests(unittest.TestCase):
         self.assertEqual(snapshot["worker_stream_activity"],
                          "worker reasoning")
 
+    def test_finished_anchor_returns_its_terminal_result_under_pressure(self):
+        attempt, job, job_dir = self.start_attempt(elapsed=45 * 60)
+        self.write_events(job_dir, {
+            "type": "reasoning", "sessionID": "ses-long",
+            "timestamp": int(time.time() * 1000),
+            "part": {"type": "reasoning"}})
+        for bucket in range(180 * 2):  # 180 simulated minutes of heartbeats
+            orc._coalesced_heartbeat(
+                self.rundir, self.state, attempt, bucket * 30)
+        recent = orc.journal_tail_bounded(self.rundir, 200)
+        self.assertFalse([event for event in recent
+                          if event.get("event") == "stage_start"],
+                         "fixture did not rotate stage_start out of the tail")
+        # The same supervisor finishes the Implementer, clears the job and lets
+        # the workflow advance to verification.
+        self.state["active_job"] = None
+        self.state["phase"] = "verify"
+        orc.save(self.rundir, self.state)
+        orc.journal_event(
+            self.rundir, self.state, "stage_end", stage="implement",
+            role="implementer", attempt=attempt, outcome="complete",
+            next_action="orchestrator_stage", elapsed_seconds=10800.0)
+
+        snapshot = orc.stage_snapshot(self.rundir, self.state)
+        self.assertEqual(snapshot["attempt_id"], attempt)
+        self.assertFalse(snapshot["active"])
+        self.assertEqual(snapshot["outcome"], "complete")
+        self.assertEqual(snapshot["next_action"], "orchestrator_stage")
+        self.assertFalse(snapshot["final_allowed"])
+        self.assertEqual(snapshot["ownership"], "complete")
+        self.assertEqual(len(list((self.rundir / "jobs").iterdir())), 1)
+
+        waited = orc.wait_run("test-run00", attempt_id=attempt,
+                              timeout_seconds=0.2)
+        self.assertFalse(waited["pending"])
+        self.assertFalse(waited["timed_out"])
+        self.assertTrue(waited["attached"])
+        self.assertEqual(waited["outcome"], "complete")
+        self.assertEqual(waited["next_action"], "orchestrator_stage")
+        self.assertFalse(waited["final_allowed"])
+
+        # Later unrelated journal events cannot resurrect the finished anchor.
+        for index in range(40):
+            orc.journal_event(self.rundir, self.state, "stage_activity",
+                              attempt=attempt, activity="worker reasoning",
+                              job_id=job["id"])
+        again = orc.stage_snapshot(self.rundir, self.state)
+        self.assertFalse(again["active"])
+        self.assertEqual(again["outcome"], "complete")
+
+        # An old terminal row leaves a genuinely newer attempt untouched.
+        orc.journal_event(
+            self.rundir, self.state, "stage_start", stage="verify",
+            role=None, agent_label="Supervisor", task="run checks",
+            expected="checks", attempt="attempt-verify-new",
+            monotonic_started=time.monotonic(), boot_id=orc._boot_identity(),
+            owner_pid=os.getpid(),
+            owner_pid_start=(orc.process_identity(os.getpid()) or {}
+                             ).get("pid_start"))
+        newest = orc.stage_snapshot(self.rundir, self.state)
+        self.assertEqual(newest["attempt_id"], "attempt-verify-new")
+        self.assertTrue(newest["active"])
+
     def test_malformed_stop_receipt_cannot_skip_stage_end(self):
         orc.save(self.rundir, self.state)
         original_read = orc.read_json
