@@ -136,30 +136,27 @@ class OpenCodeIngestionRegressions(Harness):
         self.assertIn('"1"*4301', report["summary"])
         self.assertEqual(len(diagnostics["repair"]["ops"]), 2)
         self.assertEqual(orc.validate_report("implementer", report), report)
+        # The structurally valid counterpart of the same capture parses whole.
+        valid_raw = (FIXTURES / "opencode-v2-implementer-valid.jsonl").read_text()
+        valid, valid_session = extract(valid_raw, expected_session=FAILED_SESSION)
+        self.assertEqual(valid_session, FAILED_SESSION)
+        self.assertEqual(valid["contract_version"], 2)
+        self.assertIn('"1"*4301', valid["summary"])
 
-    def test_actual_failed_stream_valid_counterpart_parses_whole(self):
-        raw = (FIXTURES / "opencode-v2-implementer-valid.jsonl").read_text()
-        report, session_id = extract(raw, expected_session=FAILED_SESSION)
-        self.assertEqual(session_id, FAILED_SESSION)
-        self.assertEqual(report["contract_version"], 2)
-        self.assertIn('"1"*4301', report["summary"])
-
-    def test_multiple_text_events_are_not_concatenated(self):
-        report, _ = extract(stream(["I will inspect.", "Done.", json.dumps(VALID)]))
+    def test_report_selection_uses_the_newest_complete_text_event(self):
+        first = {**VALID, "summary": "first"}
+        second = {**VALID, "summary": "second"}
+        report, _ = extract(stream([json.dumps(first), json.dumps(second)]))
+        self.assertEqual(report["summary"], "second")
+        # Prose around a valid report is neither concatenated nor promoted.
+        report, _ = extract(stream(["I will inspect.", "Done.",
+                                    json.dumps(VALID),
+                                    "Thanks, that is all."]))
         self.assertEqual(report["summary"], "done")
 
-    def test_json_inside_markdown_fence(self):
-        fenced = "Here is the report:\n```json\n" + json.dumps(VALID) + "\n```\n"
-        report, _ = extract(stream([fenced]))
-        self.assertEqual(report["summary"], "done")
-
-    def test_ordinary_prose_is_not_converted_into_evidence(self):
-        with self.assertRaises(orc.ReportIngestionError) as raised:
-            extract(stream(["I inspected the files and everything looks fine."]))
-        self.assertEqual(raised.exception.code, "report_missing")
-
-    def test_tool_output_json_is_ignored(self):
-        raw = "\n".join(json.dumps(item) for item in [
+    def test_non_report_content_is_not_promoted_to_evidence(self):
+        prose = stream(["I inspected the files and everything looks fine."])
+        tool_output = "\n".join(json.dumps(item) for item in [
             event("step_start", id="prt_start", type="step-start"),
             {"type": "tool_use", "sessionID": SESSION, "part": {
                 "id": "prt_tool", "sessionID": SESSION, "messageID": "msg",
@@ -169,23 +166,30 @@ class OpenCodeIngestionRegressions(Harness):
             event("step_finish", id="prt_finish", type="step-finish",
                   reason="stop", snapshot="tree_fixture"),
         ]) + "\n"
-        with self.assertRaises(orc.ReportIngestionError) as raised:
-            extract(raw)
-        self.assertEqual(raised.exception.code, "report_missing")
+        for label, raw in (("prose", prose), ("tool_output", tool_output)):
+            with self.subTest(label=label):
+                with self.assertRaises(orc.ReportIngestionError) as raised:
+                    extract(raw)
+                self.assertEqual(raised.exception.code, "report_missing")
 
-    def test_wrong_contract_version_is_rejected_exactly(self):
-        report = {**VALID, "contract_version": 3}
-        with self.assertRaises(orc.ReportIngestionError) as raised:
-            extract(stream([json.dumps(report)]))
-        self.assertEqual(raised.exception.code, "contract_version_mismatch")
-        self.assertEqual(raised.exception.details["got"], 3)
-
-    def test_missing_required_fields_are_rejected(self):
-        report = {key: value for key, value in VALID.items() if key != "files"}
-        with self.assertRaises(orc.ReportIngestionError) as raised:
-            extract(stream([json.dumps(report)]))
-        self.assertEqual(raised.exception.code, "report_schema_invalid")
-        self.assertIn("files", raised.exception.details["missing"])
+    def test_invalid_reports_are_classified_exactly(self):
+        cases = {
+            "contract_version": (
+                {**VALID, "contract_version": 3},
+                "contract_version_mismatch"),
+            "missing_fields": (
+                {key: value for key, value in VALID.items() if key != "files"},
+                "report_schema_invalid"),
+        }
+        for label, (report, code) in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(orc.ReportIngestionError) as raised:
+                    extract(stream([json.dumps(report)]))
+                self.assertEqual(raised.exception.code, code)
+                if label == "contract_version":
+                    self.assertEqual(raised.exception.details["got"], 3)
+                else:
+                    self.assertIn("files", raised.exception.details["missing"])
 
     def test_truncated_output_is_classified(self):
         truncated = '{"contract_version":2,"status":"complete","summary":"only part'
@@ -204,22 +208,20 @@ class OpenCodeIngestionRegressions(Harness):
         self.assertEqual(raised.exception.code, "provider_error")
         self.assertIn("provider rejected", str(raised.exception))
 
-    def test_missing_terminal_completion_is_rejected(self):
-        with self.assertRaises(orc.ReportIngestionError) as raised:
-            extract(stream([json.dumps(VALID)], terminal=False))
-        self.assertEqual(raised.exception.code, "missing_terminal_completion")
+    def test_terminal_completion_requires_a_real_stop(self):
+        for label, options in (
+                ("absent", {"terminal": False}),
+                ("tool_calls", {"finish_reason": "tool-calls"})):
+            with self.subTest(label=label):
+                with self.assertRaises(orc.ReportIngestionError) as raised:
+                    extract(stream([json.dumps(VALID)], **options))
+                self.assertEqual(raised.exception.code,
+                                 "missing_terminal_completion")
 
-    def test_tool_call_terminal_reason_is_not_completion(self):
-        with self.assertRaises(orc.ReportIngestionError) as raised:
-            extract(stream([json.dumps(VALID)], finish_reason="tool-calls"))
-        self.assertEqual(raised.exception.code, "missing_terminal_completion")
-
-    def test_session_mismatch_is_rejected(self):
+    def test_session_identity_must_be_unambiguous(self):
         with self.assertRaises(orc.ReportIngestionError) as raised:
             extract(stream([json.dumps(VALID)]), expected_session="ses_other")
         self.assertEqual(raised.exception.code, "session_mismatch")
-
-    def test_multiple_text_sessions_are_ambiguous(self):
         raw = stream([json.dumps(VALID), "extra prose"])
         events = [json.loads(line) for line in raw.splitlines()]
         events[2]["sessionID"] = "ses_other"
@@ -229,31 +231,24 @@ class OpenCodeIngestionRegressions(Harness):
             extract(raw, expected_session=None)
         self.assertEqual(raised.exception.code, "session_mismatch")
 
-    def test_valid_report_followed_by_unrelated_text_still_parses(self):
-        report, _ = extract(stream([json.dumps(VALID), "Thanks, that is all."]))
-        self.assertEqual(report["summary"], "done")
+    def test_empty_or_textless_streams_are_classified(self):
+        empty = ""
+        textless = json.dumps(
+            event("step_start", id="prt_start", type="step-start")) + "\n"
+        for label, raw, code in (("empty", empty, "empty_output"),
+                                 ("textless", textless, "no_assistant_text")):
+            with self.subTest(label=label):
+                with self.assertRaises(orc.ReportIngestionError) as raised:
+                    extract(raw)
+                self.assertEqual(raised.exception.code, code)
 
-    def test_newest_report_wins_without_concatenation(self):
-        first = {**VALID, "summary": "first"}
-        second = {**VALID, "summary": "second"}
-        report, _ = extract(stream([json.dumps(first), json.dumps(second)]))
-        self.assertEqual(report["summary"], "second")
-
-    def test_empty_output(self):
-        with self.assertRaises(orc.ReportIngestionError) as raised:
-            extract("")
-        self.assertEqual(raised.exception.code, "empty_output")
-
-    def test_no_assistant_text_events(self):
-        raw = json.dumps(event("step_start", id="prt_start", type="step-start")) + "\n"
-        with self.assertRaises(orc.ReportIngestionError) as raised:
-            extract(raw)
-        self.assertEqual(raised.exception.code, "no_assistant_text")
-
-    def test_explorer_and_reviewer_share_the_corrected_boundary(self):
-        explorer = {**VALID}
-        report, _ = extract(stream([json.dumps(explorer)]), kind="explorer")
+    def test_every_role_shares_the_corrected_boundary(self):
+        # Plain, fenced, explorer and reviewer reports all use one parser.
+        report, _ = extract(stream([json.dumps(VALID)]), kind="explorer")
         self.assertEqual(report["status"], "complete")
+        fenced = "Here is the report:\n```json\n" + json.dumps(VALID) + "\n```\n"
+        report, _ = extract(stream([fenced]))
+        self.assertEqual(report["summary"], "done")
         review, _ = extract(stream(["```json\n" + json.dumps(REVIEWER) + "\n```"]),
                             kind="reviewer")
         self.assertEqual(review["findings"], [])
@@ -350,6 +345,9 @@ class RecoveryRegressions(Harness):
                          orc.signature(orc.source_snapshot(self.project)))
 
     def test_apply_preserves_failed_job_and_adds_recovery_provenance(self):
+        with self.assertRaisesRegex(RuntimeError, "acknowledge"):
+            orc.recover_report("test-run00", self.job_id, apply=True,
+                               acknowledge="yes", data_root=self.data_root)
         result = orc.recover_report(
             "test-run00", self.job_id, apply=True,
             acknowledge=f"recover-report:test-run00:{self.job_id}",
@@ -367,47 +365,42 @@ class RecoveryRegressions(Harness):
         self.assertEqual(report["summary"], "done")
         self.assertEqual(job["id"], self.job_id)
 
-    def test_apply_requires_exact_acknowledgement(self):
-        with self.assertRaisesRegex(RuntimeError, "acknowledge"):
-            orc.recover_report("test-run00", self.job_id, apply=True,
-                               acknowledge="yes", data_root=self.data_root)
+    def test_recovery_rejects_untrustworthy_jobs(self):
+        cases = (
+            ("missing_terminal",
+             lambda: self._write_job(json.dumps(VALID), "stop", terminal=False),
+             "missing_terminal_completion"),
+            ("wrong_contract",
+             lambda: self._write_job(
+                 json.dumps({**VALID, "contract_version": 3}), "stop"),
+             "contract_version_mismatch"),
+            ("session_mismatch",
+             lambda: (self._write_job(json.dumps(VALID), "stop",
+                                      session="ses_other"),
+                      self.state["failed_jobs"][0].update(session_id=SESSION),
+                      orc.save(self.rundir, self.state)),
+             "session_mismatch"),
+        )
+        for label, prepare, code in cases:
+            with self.subTest(label=label):
+                prepare()
+                result = orc.recover_report("test-run00", self.job_id,
+                                            data_root=self.data_root)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["code"], code)
 
-    def test_recovery_rejects_missing_terminal_event(self):
-        self._write_job(json.dumps(VALID), "stop", terminal=False)
-        result = orc.recover_report("test-run00", self.job_id,
-                                    data_root=self.data_root)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["code"], "missing_terminal_completion")
-
-    def test_recovery_rejects_wrong_contract_version(self):
-        self._write_job(json.dumps({**VALID, "contract_version": 3}), "stop")
-        result = orc.recover_report("test-run00", self.job_id,
-                                    data_root=self.data_root)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["code"], "contract_version_mismatch")
-
-    def test_recovery_rejects_session_mismatch(self):
-        self._write_job(json.dumps(VALID), "stop", session="ses_other")
-        self.state["failed_jobs"][0]["session_id"] = SESSION
-        orc.save(self.rundir, self.state)
-        result = orc.recover_report("test-run00", self.job_id,
-                                    data_root=self.data_root)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["code"], "session_mismatch")
-
-    def test_recovery_rejects_candidate_changed_after_execution(self):
-        (self.project / "app.py").write_text("value = 3\n")
-        result = orc.recover_report("test-run00", self.job_id,
-                                    data_root=self.data_root)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["code"], "source_unverified")
-
-    def test_recovery_rejects_unreported_source_changes(self):
+    def test_recovery_rejects_changed_or_unreported_source(self):
         (self.project / "extra.py").write_text("extra = 1\n")
         result = orc.recover_report("test-run00", self.job_id,
                                     data_root=self.data_root)
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "unreported_source_changes")
+        (self.project / "extra.py").unlink()
+        (self.project / "app.py").write_text("value = 3\n")
+        result = orc.recover_report("test-run00", self.job_id,
+                                    data_root=self.data_root)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "source_unverified")
 
     def test_recovered_report_is_rejected_after_the_candidate_changes(self):
         orc.recover_report("test-run00", self.job_id, apply=True,

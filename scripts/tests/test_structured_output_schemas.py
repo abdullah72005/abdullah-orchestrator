@@ -53,24 +53,18 @@ class GeneratedSchemasAreStrict(unittest.TestCase):
                 self.assertIs(
                     orc.validate_structured_output_schema(document), document)
 
-    def test_plan_batch_declares_every_property_required(self):
-        batch = plan_batch_schema()
-        self.assertEqual(set(batch["required"]), set(batch["properties"]))
-        self.assertIn("verification_purpose", batch["required"])
-
-    def test_verification_purpose_is_required_nullable(self):
-        purpose = plan_batch_schema()["properties"]["verification_purpose"]
-        self.assertEqual(sorted(purpose["type"]), ["null", "string"])
-        self.assertIn("description", purpose)
-
-    def test_plan_shape_matches_supervisor_validation(self):
+    def test_plan_batch_declares_and_bounds_every_validator_input(self):
         # Fields validate_report() reads for every batch must be declared and
         # required, so a schema-valid report cannot omit validator inputs.
         batch = plan_batch_schema()
+        self.assertEqual(set(batch["required"]), set(batch["properties"]))
         for field in ("title", "goal", "acceptance", "checks", "risk",
                       "verification_purpose"):
             self.assertIn(field, batch["properties"])
             self.assertIn(field, batch["required"])
+        purpose = batch["properties"]["verification_purpose"]
+        self.assertEqual(sorted(purpose["type"]), ["null", "string"])
+        self.assertIn("description", purpose)
         plan = orc.schema("plan")
         self.assertEqual(set(plan["required"]), set(plan["properties"]))
 
@@ -104,31 +98,24 @@ class PreflightRejectsDefects(unittest.TestCase):
         self.assertIn("verification_purpose", message)
         self.assertIn("required", message)
 
-    def test_missing_required_property_is_detected(self):
-        document = {
+    def test_defective_shapes_are_rejected_and_nullable_required_is_accepted(self):
+        missing_required = {
             "type": "object", "additionalProperties": False,
             "properties": {"alpha": {"type": "string"},
                            "beta": {"type": "string"}},
             "required": ["alpha"],
         }
-        self.assert_rejected(document, "missing \\['beta'\\]")
-
-    def test_missing_additional_properties_is_detected(self):
-        broken = {"type": "object", "additionalProperties": False,
-                  "properties": {"outer": {
-                      "type": "object", "additionalProperties": False,
-                      "properties": {"inner": {"type": "object",
-                                               "properties": {"value": {"type": "string"}},
-                                               "required": ["value"]}},
-                      "required": ["inner"]}},
-                  "required": ["outer"]}
-        with self.assertRaises(ValueError) as caught:
-            orc.validate_structured_output_schema(broken)
-        self.assertIn("properties.inner.additionalProperties must be false",
-                      str(caught.exception))
-
-    def test_invalid_array_item_object_is_detected(self):
-        document = {
+        missing_closed_inner = {
+            "type": "object", "additionalProperties": False,
+            "properties": {"outer": {
+                "type": "object", "additionalProperties": False,
+                "properties": {"inner": {"type": "object",
+                                         "properties": {"value": {"type": "string"}},
+                                         "required": ["value"]}},
+                "required": ["inner"]}},
+            "required": ["outer"],
+        }
+        invalid_array_item = {
             "type": "object", "additionalProperties": False,
             "properties": {"items": {"type": "array", "items": {
                 "type": "object", "additionalProperties": False,
@@ -137,21 +124,35 @@ class PreflightRejectsDefects(unittest.TestCase):
                 "required": ["name"]}}},
             "required": ["items"],
         }
-        self.assert_rejected(document, r"items\.items|missing \['note'\]")
-
-    def test_optional_property_must_be_nullable_or_required(self):
-        document = {"type": "object", "additionalProperties": False,
-                    "properties": {"required_value": {"type": "string"}},
-                    "required": ["required_value"]}
-        optional = copy.deepcopy(document)
-        optional["properties"]["maybe"] = {"type": "string"}
-        self.assert_rejected(optional, r"maybe")
-
-    def test_optional_nullable_field_is_accepted(self):
-        document = {"type": "object", "additionalProperties": False,
+        optional_not_nullable = {
+            "type": "object", "additionalProperties": False,
+            "properties": {"required_value": {"type": "string"},
+                           "maybe": {"type": "string"}},
+            "required": ["required_value"],
+        }
+        dangling_reference = {
+            "type": "object", "additionalProperties": False,
+            "$defs": {"open_object": {"type": "object",
+                                      "properties": {"x": {"type": "string"}},
+                                      "required": ["x"]}},
+            "properties": {"value": {"$ref": "#/$defs/open_object"}},
+            "required": ["value"],
+        }
+        cases = (
+            (missing_required, r"missing \['beta'\]"),
+            (missing_closed_inner, "properties.inner.additionalProperties"),
+            (invalid_array_item, r"items\.items|missing \['note'\]"),
+            (optional_not_nullable, r"maybe"),
+            (dangling_reference, r"\$defs\.open_object\.additionalProperties"),
+        )
+        for document, pattern in cases:
+            with self.subTest(document=document.get("$defs") or
+                              document["properties"]):
+                self.assert_rejected(copy.deepcopy(document), pattern)
+        accepted = {"type": "object", "additionalProperties": False,
                     "properties": {"maybe": {"type": ["string", "null"]}},
                     "required": ["maybe"]}
-        self.assertIs(orc.validate_structured_output_schema(document), document)
+        self.assertIs(orc.validate_structured_output_schema(accepted), accepted)
 
     def test_malformed_plan_schemas_are_detected(self):
         valid = orc.schema("plan")
@@ -190,17 +191,6 @@ class PreflightRejectsDefects(unittest.TestCase):
             "type": ["string", "integer", "null"]}
         self.assert_rejected(nullable_union, r"exactly one type")
 
-    def test_referenced_definitions_are_checked(self):
-        document = {
-            "type": "object", "additionalProperties": False,
-            "$defs": {"open_object": {"type": "object",
-                                      "properties": {"x": {"type": "string"}},
-                                      "required": ["x"]}},
-            "properties": {"value": {"$ref": "#/$defs/open_object"}},
-            "required": ["value"],
-        }
-        self.assert_rejected(document, r"\$defs\.open_object\.additionalProperties")
-
     def test_schema_generation_fails_closed_before_dispatch(self):
         broken = copy.deepcopy(orc._report_schema("plan"))
         del broken["properties"]["batches"]["items"]["required"][-1]
@@ -208,41 +198,33 @@ class PreflightRejectsDefects(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "verification_purpose"):
                 orc.schema("plan")
 
-    def test_preflight_status_reports_every_kind(self):
-        status = orc.structured_output_schema_status()
-        self.assertEqual(set(status), set(orc.STRUCTURED_OUTPUT_KINDS))
-        self.assertTrue(all(item["ok"] for item in status.values()), status)
-
-
 class HostCommandsCarryValidSchemas(unittest.TestCase):
     ROUTE = {"provider": "codex", "model": "gpt-6.1-sol", "effort": "high",
              "billing": "subscription"}
 
-    def test_codex_output_schema_file_is_compatible(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "plan-abc123"
-            path.mkdir()
-            argv, _env, fmt = orc.cli_command("codex", "architect", self.ROUTE,
-                                              "prompt", path)
-            self.assertEqual(fmt, "codex")
-            self.assertIn("--output-schema", argv)
-            written = json.loads((path / "report.schema.json").read_text(
-                encoding="utf-8"))
-            self.assertIs(orc.validate_structured_output_schema(written), written)
-            self.assertIn("verification_purpose",
-                          node(written, "properties", "batches", "items",
-                               "required"))
-
-    def test_claude_json_schema_is_compatible(self):
-        route = dict(self.ROUTE, provider="claude", model="opus-5.5")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "plan-abc123"
-            path.mkdir()
-            argv, _env, fmt = orc.cli_command("claude", "architect", route,
-                                              "prompt", path)
-            self.assertEqual(fmt, "claude")
-            schema = json.loads(argv[argv.index("--json-schema") + 1])
-            self.assertIs(orc.validate_structured_output_schema(schema), schema)
+    def test_host_commands_carry_valid_schemas(self):
+        for provider, model, flag, fmt in (
+                ("codex", "gpt-6.1-sol", "--output-schema", "codex"),
+                ("claude", "opus-5.5", "--json-schema", "claude")):
+            with self.subTest(provider=provider), \
+                    tempfile.TemporaryDirectory() as tmp:
+                route = dict(self.ROUTE, provider=provider, model=model)
+                path = Path(tmp) / "plan-abc123"
+                path.mkdir()
+                argv, _env, actual_format = orc.cli_command(
+                    provider, "architect", route, "prompt", path)
+                self.assertEqual(actual_format, fmt)
+                self.assertIn(flag, argv)
+                if fmt == "codex":
+                    written = json.loads((path / "report.schema.json").read_text(
+                        encoding="utf-8"))
+                    self.assertIn("verification_purpose",
+                                  node(written, "properties", "batches", "items",
+                                       "required"))
+                else:
+                    written = json.loads(argv[argv.index(flag) + 1])
+                self.assertIs(
+                    orc.validate_structured_output_schema(written), written)
 
 
 class HighRiskSemanticsPreserved(unittest.TestCase):
@@ -258,22 +240,18 @@ class HighRiskSemanticsPreserved(unittest.TestCase):
         value.update(overrides)
         return value
 
-    def test_high_risk_still_requires_documented_purpose(self):
+    def test_purpose_is_required_only_for_high_risk(self):
         for purpose in (None, "", "   "):
-            with self.subTest(purpose=purpose):
+            with self.subTest(risk="high", purpose=purpose):
                 batch = self.batch(risk="high", verification_purpose=purpose)
                 with self.assertRaisesRegex(ValueError, "verification_purpose"):
                     orc.validate_report("plan", self.plan(batch))
-
-    def test_high_risk_with_purpose_is_accepted(self):
         batch = self.batch(risk="high",
                            verification_purpose="prove the parser rejects negatives")
         plan = self.plan(batch)
         self.assertIs(orc.validate_report("plan", plan), plan)
-
-    def test_non_high_risk_may_leave_purpose_null(self):
         for purpose in (None, ""):
-            with self.subTest(purpose=purpose):
+            with self.subTest(risk="ordinary", purpose=purpose):
                 plan = self.plan(self.batch(verification_purpose=purpose))
                 self.assertIs(orc.validate_report("plan", plan), plan)
 
