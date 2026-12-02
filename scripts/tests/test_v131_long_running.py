@@ -254,10 +254,12 @@ class LongRunningActivityTests(unittest.TestCase):
         self.state["active_job"] = None
         self.state["phase"] = "verify"
         orc.save(self.rundir, self.state)
-        orc.journal_event(
+        end_event = orc.journal_event(
             self.rundir, self.state, "stage_end", stage="implement",
             role="implementer", attempt=attempt, outcome="complete",
             next_action="orchestrator_stage", elapsed_seconds=10800.0)
+        # stage_run persists this immediately after the authoritative end row.
+        orc._record_anchor_terminal(self.rundir, attempt, end_event)
 
         snapshot = orc.stage_snapshot(self.rundir, self.state)
         self.assertEqual(snapshot["attempt_id"], attempt)
@@ -285,6 +287,22 @@ class LongRunningActivityTests(unittest.TestCase):
         again = orc.stage_snapshot(self.rundir, self.state)
         self.assertFalse(again["active"])
         self.assertEqual(again["outcome"], "complete")
+
+        # Even after the terminal row itself rotates out of the bounded tail,
+        # the durable terminal beside the anchor keeps the result readable.
+        for index in range(220):
+            orc._coalesced_heartbeat(self.rundir, self.state, attempt, index * 30)
+        recent = orc.journal_tail_bounded(self.rundir, 200)
+        self.assertFalse([event for event in recent
+                          if event.get("event") == "stage_end"],
+                         "fixture did not rotate stage_end out of the tail")
+        rotated = orc.stage_snapshot(self.rundir, self.state)
+        self.assertFalse(rotated["active"])
+        self.assertEqual(rotated["attempt_id"], attempt)
+        self.assertEqual(rotated["outcome"], "complete")
+        self.assertEqual(rotated["next_action"], "orchestrator_stage")
+        self.assertFalse(orc.wait_run("test-run00", attempt_id=attempt,
+                                      timeout_seconds=0.1)["pending"])
 
         # An old terminal row leaves a genuinely newer attempt untouched.
         orc.journal_event(
@@ -322,6 +340,10 @@ class LongRunningActivityTests(unittest.TestCase):
         state = original_read(self.rundir / "state.json")
         self.assertEqual(state["status"], "blocked")
         self.assertIsNone(state["active_job"])
+        anchor = original_read(self.rundir / orc.ACTIVE_ATTEMPT_FILE)
+        self.assertEqual(anchor.get("terminal", {}).get("attempt"),
+                         starts[0]["attempt"])
+        self.assertEqual(anchor.get("terminal", {}).get("outcome"), "error")
 
     def test_stop_attribution_distinguishes_observed_sources(self):
         attempt = "attempt-stop"
