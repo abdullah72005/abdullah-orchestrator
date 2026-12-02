@@ -13365,17 +13365,37 @@ def _control_write_lock(folder, timeout=CONTROL_LOCK_WAIT_SECONDS):
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-# Attempt custody lives in its own file and lock so an attempt publish or
-# cleanup can never create, overwrite or remove the operator's run-wide
-# ``control.json`` record.
-ATTEMPT_STOP_FILE = "attempt-stop.json"
-ATTEMPT_STOP_LOCK_FILE = "attempt-stop.lock"
+# Attempt custody lives in its own attempt-keyed directory so a late publish,
+# finalization or cleanup for one attempt can never replace another attempt's
+# accepted stop (and never touches the operator's run-wide ``control.json``).
+ATTEMPT_STOP_DIR = "attempt-stops"
+ATTEMPT_STOP_LOCK_FILE = "attempt-stops.lock"
 ATTEMPT_STOP_LOCK_WAIT_SECONDS = 5.0
+ATTEMPT_STOP_RETENTION_SECONDS = 7 * 24 * 60 * 60
+ATTEMPT_STOP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
+def _attempt_stop_path(folder, attempt):
+    """The exact receipt path for one attempt, or None if unsafe/unusable."""
+    if not isinstance(attempt, str) or not ATTEMPT_STOP_NAME.fullmatch(attempt):
+        return None
+    return Path(folder) / ATTEMPT_STOP_DIR / f"{attempt}.json"
+
+
+def _attempt_stop_directory(folder):
+    """Create (or harden) the attempt-keyed receipt directory at mode 0700."""
+    path = Path(folder) / ATTEMPT_STOP_DIR
+    path.mkdir(mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
 
 
 @contextlib.contextmanager
 def _attempt_stop_write_lock(folder, timeout=ATTEMPT_STOP_LOCK_WAIT_SECONDS):
-    """Serialize the attempt-stop read-modify-write with a dedicated lock."""
+    """Serialize attempt-receipt writes and reclamation with a short lock."""
     folder = Path(folder)
     _secure_dir(folder)
     path = folder / ATTEMPT_STOP_LOCK_FILE
@@ -13394,14 +13414,45 @@ def _attempt_stop_write_lock(folder, timeout=ATTEMPT_STOP_LOCK_WAIT_SECONDS):
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def _attempt_stop_record(folder):
-    """Raw attempt-stop document; an absent or non-object record is empty."""
-    path = Path(folder) / ATTEMPT_STOP_FILE
+def _attempt_stop_record(folder, attempt):
+    """One attempt's raw receipt; an absent, unsafe or mismatched record is empty."""
+    path = _attempt_stop_path(folder, attempt)
+    if path is None:
+        return {}
     try:
         data = read_json(path)
     except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict) or data.get("attempt") != attempt:
+        return {}
+    return data
+
+
+def _reclaim_attempt_stops(folder, keep):
+    """Remove aged receipts for other attempts; never the one being written.
+
+    Receipts are attempt-keyed, so reclaiming an obsolete file cannot affect a
+    live attempt's accepted stop. The long retention keeps a genuinely
+    long-running attempt safe; an orphaned late write is eventually removed.
+    """
+    directory = Path(folder) / ATTEMPT_STOP_DIR
+    cutoff = time.time() - ATTEMPT_STOP_RETENTION_SECONDS
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if not path.name.endswith(".json"):
+            continue
+        attempt = path.name[:-5]
+        if attempt == keep or not ATTEMPT_STOP_NAME.fullmatch(attempt):
+            continue
+        try:
+            if path.stat().st_mtime > cutoff:
+                continue
+            path.unlink()
+        except OSError:
+            continue
 
 
 def _bound_stop_action(record, attempt):
@@ -13437,20 +13488,25 @@ def _atomic_control_json(folder, payload):
 
 
 def publish_attempt_cancel(folder, attempt, reason, source="mcp_cancel"):
-    """Publish an attempt-scoped stop request to the attempt-stop store.
+    """Publish an attempt-scoped stop request to this attempt's own receipt.
 
-    Attempt custody never writes ``control.json``: the write is atomic (tmp +
-    replace) and serialized only by the dedicated attempt-stop lock, so it can
-    neither block on nor clobber an operator's run-wide control.  An existing
-    run-wide control is authoritative; the request is reported accepted but no
-    attempt record is written.
+    Attempt custody never writes ``control.json``. Each attempt has an
+    independent atomic file, so a late publisher or finalizer for A cannot
+    replace an accepted stop for B. An existing run-wide control is
+    authoritative; the request is reported accepted but no attempt receipt is
+    written.
     """
     folder = Path(folder)
     result = {"ok": True, "accepted": False, "ignored": None,
               "attempt_id": attempt, "action": "pause",
-              "control": str(folder / ATTEMPT_STOP_FILE)}
+              "control": str(_attempt_stop_path(folder, attempt)
+                             or (folder / ATTEMPT_STOP_DIR))}
     if not attempt:
         result.update(ok=False, ignored="attempt_required")
+        return result
+    path = _attempt_stop_path(folder, attempt)
+    if path is None:
+        result.update(ok=False, ignored="invalid_attempt")
         return result
     record = {"action": "pause", "attempt": attempt, "reason": reason,
               "source": source,
@@ -13463,7 +13519,9 @@ def publish_attempt_cancel(folder, attempt, reason, source="mcp_cancel"):
             if _run_wide_control(_control_record(folder)):
                 result.update(accepted=True, ignored="run_wide_control")
                 return result
-            atomic_json(folder / ATTEMPT_STOP_FILE, record)
+            _attempt_stop_directory(folder)
+            atomic_json(path, record)
+            _reclaim_attempt_stops(folder, keep=attempt)
         result["accepted"] = True
         return result
     except (OSError, ValueError, RuntimeError) as exc:
@@ -13472,39 +13530,36 @@ def publish_attempt_cancel(folder, attempt, reason, source="mcp_cancel"):
 
 
 def consume_attempt_control(folder, attempt):
-    """Clear only this exact attempt's stop record; never a run-wide control."""
+    """Clear only this exact attempt's own receipt; never shared custody.
+
+    A legacy attempt-bound record inside ``control.json`` is acknowledged for
+    its exact owner but deliberately left in place: unlinking the shared file
+    could race with the operator's timeout-bypass write and lose a run-wide
+    stop. Legacy receipts are owner-scoped, so retaining one cannot affect a
+    later attempt, and the next run-wide write replaces it.
+    """
     if not attempt:
         return False
     folder = Path(folder)
     cleared = False
     try:
-        # The attempt store is authoritative; a cheap unlocked probe keeps a
-        # run without any stop record from growing a lock artifact.
-        if _attempt_stop_record(folder).get("attempt") == attempt:
+        path = _attempt_stop_path(folder, attempt)
+        if path is not None and path.exists():
             try:
                 with _attempt_stop_write_lock(folder):
-                    if _attempt_stop_record(folder).get("attempt") == attempt:
+                    if _attempt_stop_record(folder, attempt):
                         try:
-                            (folder / ATTEMPT_STOP_FILE).unlink()
+                            path.unlink()
                         except FileNotFoundError:
                             pass
                         cleared = True
             except (OSError, ValueError, RuntimeError):
                 pass
         # Backward compatibility: saved runs may still carry an attempt-bound
-        # record inside control.json.  Clear it only when it binds this exact
-        # attempt; a run-wide record is never touched by an attempt cleanup.
-        try:
-            if _bound_stop_action(_control_record(folder), attempt):
-                with _control_write_lock(folder):
-                    if _bound_stop_action(_control_record(folder), attempt):
-                        try:
-                            (folder / "control.json").unlink()
-                        except FileNotFoundError:
-                            pass
-                        cleared = True
-        except (OSError, ValueError, RuntimeError):
-            pass
+        # record inside control.json.  Acknowledge it without mutating the
+        # shared file; it cannot apply to another attempt id.
+        if _bound_stop_action(_control_record(folder), attempt):
+            cleared = True
     except (OSError, ValueError):
         return cleared
     if cleared:
@@ -13516,9 +13571,8 @@ def _run_cancel_action(run_dir, attempt_id=None):
     """Effective control action for one attempt.
 
     The operator/run-wide control is read first and takes precedence over any
-    attempt-scoped stop.  Otherwise an attempt stop in its own store (or a
-    legacy attempt-bound record inside control.json) applies only to the exact
-    attempt it names.
+    attempt-scoped stop. Otherwise this exact attempt's own receipt (or a
+    legacy attempt-bound record inside control.json) applies only to it.
     """
     record = _control_record(run_dir)
     if _run_wide_control(record):
@@ -13526,10 +13580,10 @@ def _run_cancel_action(run_dir, attempt_id=None):
     current = attempt_id if attempt_id is not None else _current_attempt()
     if not current:
         return "run"
-    legacy = _bound_stop_action(record, current)
-    if legacy:
-        return legacy
-    return _bound_stop_action(_attempt_stop_record(run_dir), current) or "run"
+    own = _bound_stop_action(_attempt_stop_record(run_dir, current), current)
+    if own:
+        return own
+    return _bound_stop_action(record, current) or "run"
 
 
 def _run_cancel_requested(run_dir, attempt_id=None):
@@ -35757,6 +35811,44 @@ def _finalize_stopped_attempt(run_id, attempt_id, reason):
         pass
 
 
+_ATTEMPT_FINALIZERS = set()
+_ATTEMPT_FINALIZERS_LOCK = threading.Lock()
+
+
+def _start_attempt_finalizer(run_id, attempt_id, reason):
+    """Start one tracked daemon finalizer so tests/shutdown can join it."""
+    def run():
+        try:
+            _finalize_stopped_attempt(run_id, attempt_id, reason)
+        finally:
+            with _ATTEMPT_FINALIZERS_LOCK:
+                _ATTEMPT_FINALIZERS.discard(threading.current_thread())
+    thread = threading.Thread(target=run, daemon=True)
+    with _ATTEMPT_FINALIZERS_LOCK:
+        _ATTEMPT_FINALIZERS.add(thread)
+    thread.start()
+    return thread
+
+
+def _join_attempt_finalizers(timeout=10.0):
+    """Join tracked finalizers; False when any is still running at the deadline.
+
+    A pending stop is durable before the thread starts, so callers that have
+    already observed accepted custody may continue; this only prevents a
+    finalizer from writing into a temporary directory that is being removed.
+    """
+    end = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _ATTEMPT_FINALIZERS_LOCK:
+            threads = list(_ATTEMPT_FINALIZERS)
+        if not threads:
+            return True
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return False
+        threads[0].join(remaining)
+
+
 def interrupt_run(run_id, reason="User requested interruption", *,
                   expected_attempt=None, _lock_wait=None,
                   _spawn_finalizer=True):
@@ -35823,9 +35915,7 @@ def interrupt_run(run_id, reason="User requested interruption", *,
     if stream is None:
         if published is not None and published.get("accepted"):
             if _spawn_finalizer:
-                threading.Thread(target=_finalize_stopped_attempt,
-                                 args=(run_id, expected_attempt, reason),
-                                 daemon=True).start()
+                _start_attempt_finalizer(run_id, expected_attempt, reason)
             return {"ok": True, "run_id": run_id, "status": state.get("status"),
                     "accepted": True, "ignored": published.get("ignored"),
                     "attempt_id": expected_attempt,
@@ -38478,10 +38568,8 @@ def _emergency_stop(run_id, expected_attempt=None):
             # that replaced the checked one must never consume this stop.
             stream = _acquire_lock_file(folder, timeout=ATTEMPT_STOP_PROBE_SECONDS)
             if stream is None:
-                threading.Thread(target=_finalize_stopped_attempt,
-                                 args=(run_id, expected_attempt,
-                                       MCP_EOF_CANCEL_REASON),
-                                 daemon=True).start()
+                _start_attempt_finalizer(run_id, expected_attempt,
+                                         MCP_EOF_CANCEL_REASON)
                 return
             try:
                 folder, state = load(run_id)

@@ -1,7 +1,7 @@
 """B04-R01: run-wide and attempt stops keep independent custody.
 
 The operator/run-wide stop stays in ``control.json``; attempt stops live in
-``attempt-stop.json`` behind their own short lock.  An attempt publish or
+an attempt-keyed directory behind their own short lock.  An attempt publish or
 cleanup must never create, overwrite or delete the run-wide record, and a
 published attempt request never proves that a process stopped.
 """
@@ -22,7 +22,10 @@ orc = baseline.orc
 
 
 class ControlCustodyTests(unittest.TestCase):
-    setUp = baseline.ControlTests.setUp
+    def setUp(self):
+        baseline.ControlTests.setUp(self)
+        self.addCleanup(orc._join_attempt_finalizers, 10)
+
     tearDown = baseline.ControlTests.tearDown
 
     def _start_attempt(self, attempt):
@@ -38,9 +41,13 @@ class ControlCustodyTests(unittest.TestCase):
         return json.loads(
             (self.rundir / "control.json").read_text(encoding="utf-8"))
 
-    def _attempt_stop(self):
-        path = self.rundir / orc.ATTEMPT_STOP_FILE
+    def _attempt_stop(self, attempt):
+        path = orc._attempt_stop_path(self.rundir, attempt)
         return json.loads(path.read_text(encoding="utf-8"))
+
+    def _attempt_stop_exists(self, attempt):
+        path = orc._attempt_stop_path(self.rundir, attempt)
+        return bool(path and path.exists())
 
     def _hold_run_lock(self, ready, release):
         def hold():
@@ -59,9 +66,9 @@ class ControlCustodyTests(unittest.TestCase):
         self.assertTrue(result["accepted"], result)
         self.assertIsNone(result.get("ignored"))
         self.assertEqual(result["control"],
-                         str(self.rundir / orc.ATTEMPT_STOP_FILE))
+                         str(orc._attempt_stop_path(self.rundir, "attempt-a")))
         self.assertEqual(self._control(), {"action": "run"})
-        self.assertEqual(self._attempt_stop()["attempt"], "attempt-a")
+        self.assertEqual(self._attempt_stop("attempt-a")["attempt"], "attempt-a")
         self.assertEqual(orc._run_cancel_action(self.rundir, "attempt-a"),
                          "pause")
         self.assertEqual(orc._run_cancel_action(self.rundir, "attempt-b"),
@@ -69,7 +76,7 @@ class ControlCustodyTests(unittest.TestCase):
 
         self.assertTrue(orc.consume_attempt_control(self.rundir, "attempt-a"))
         self.assertFalse(
-            (self.rundir / orc.ATTEMPT_STOP_FILE).exists())
+            self._attempt_stop_exists("attempt-a"))
         self.assertEqual(self._control(), {"action": "run"})
         self.assertFalse(orc._run_cancel_requested(self.rundir, "attempt-a"))
 
@@ -103,7 +110,7 @@ class ControlCustodyTests(unittest.TestCase):
         result = orc.publish_attempt_cancel(self.rundir, "attempt-a", "eof")
         self.assertTrue(result["accepted"], result)
         self.assertEqual(result["ignored"], "run_wide_control")
-        self.assertFalse((self.rundir / orc.ATTEMPT_STOP_FILE).exists())
+        self.assertFalse(self._attempt_stop_exists("attempt-a"))
         record = self._control()
         self.assertEqual(record["action"], "pause")
         self.assertNotIn("attempt", record)
@@ -140,14 +147,14 @@ class ControlCustodyTests(unittest.TestCase):
         self.assertEqual(record["action"], "pause")
         self.assertNotIn("attempt", record)
         self.assertEqual(record["interrupt"]["reason"], "operator")
-        self.assertFalse((self.rundir / orc.ATTEMPT_STOP_FILE).exists())
+        self.assertFalse(self._attempt_stop_exists("attempt-race"))
 
     def test_run_wide_write_during_attempt_publish_keeps_both_custodies(self):
         real_atomic = orc.atomic_json
         injected = {"done": False}
 
         def racing_atomic(path, value):
-            if (Path(path).name == orc.ATTEMPT_STOP_FILE
+            if (Path(path).parent.name == orc.ATTEMPT_STOP_DIR
                     and not injected["done"]):
                 injected["done"] = True
                 # The operator's run-wide write reaches disk mid-publish via
@@ -169,14 +176,14 @@ class ControlCustodyTests(unittest.TestCase):
         self.assertEqual(control["action"], "pause")
         self.assertEqual(control["interrupt"]["reason"], "operator")
         self.assertNotIn("attempt", control)
-        stop = self._attempt_stop()
+        stop = self._attempt_stop("attempt-x")
         self.assertEqual(stop["attempt"], "attempt-x")
         self.assertEqual(stop["source"], "mcp_cancel")
 
         # Cleanup of the attempt record still leaves the run-wide record.
         self.assertTrue(orc.consume_attempt_control(self.rundir, "attempt-x"))
         self.assertEqual(self._control(), control)
-        self.assertFalse((self.rundir / orc.ATTEMPT_STOP_FILE).exists())
+        self.assertFalse(self._attempt_stop_exists("attempt-x"))
 
     def test_run_wide_write_during_attempt_cleanup_keeps_the_operator_stop(self):
         self.assertTrue(orc.publish_attempt_cancel(
@@ -206,7 +213,7 @@ class ControlCustodyTests(unittest.TestCase):
         self.assertEqual(control["action"], "cancel")
         self.assertEqual(control["interrupt"]["reason"], "operator")
         self.assertNotIn("attempt", control)
-        self.assertFalse((self.rundir / orc.ATTEMPT_STOP_FILE).exists())
+        self.assertFalse(self._attempt_stop_exists("attempt-y"))
 
     def test_attempt_finalizer_never_deletes_a_run_wide_stop(self):
         self._start_attempt("attempt-a")
@@ -226,7 +233,7 @@ class ControlCustodyTests(unittest.TestCase):
         self.assertEqual(record["action"], "pause")
         self.assertEqual(record["interrupt"]["reason"], "operator")
         self.assertNotIn("attempt", record)
-        self.assertFalse((self.rundir / orc.ATTEMPT_STOP_FILE).exists())
+        self.assertFalse(self._attempt_stop_exists("attempt-a"))
 
     def test_duplicate_cancel_with_a_live_owner_never_claims_a_verified_stop(self):
         ready = threading.Event()
@@ -253,7 +260,7 @@ class ControlCustodyTests(unittest.TestCase):
             self.assertIn("verify", result["message"])
         # A pending request is durable and bound to the exact attempt, but it
         # is never mistaken for a run-wide control.
-        self.assertEqual(self._attempt_stop()["attempt"], "attempt-live")
+        self.assertEqual(self._attempt_stop("attempt-live")["attempt"], "attempt-live")
         self.assertEqual(self._control(), {"action": "run"})
         release.set()
 
@@ -270,9 +277,13 @@ class ControlCustodyTests(unittest.TestCase):
         # A non-owner cleanup leaves the legacy record for its owner.
         self.assertFalse(orc.consume_attempt_control(self.rundir, "attempt-b"))
         self.assertEqual(self._control()["attempt"], "attempt-a")
-        # The owner can still consume it.
+        # The owner's acknowledgement never mutates the shared file: unlinking
+        # it could race with the operator's timeout-bypass write. The receipt
+        # stays owner-scoped and cannot affect attempt-b.
         self.assertTrue(orc.consume_attempt_control(self.rundir, "attempt-a"))
-        self.assertFalse((self.rundir / "control.json").exists())
+        self.assertEqual(self._control()["attempt"], "attempt-a")
+        self.assertEqual(orc._run_cancel_action(self.rundir, "attempt-b"),
+                         "run")
 
 
 if __name__ == "__main__":

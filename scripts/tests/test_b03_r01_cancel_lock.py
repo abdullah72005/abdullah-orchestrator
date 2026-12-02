@@ -72,7 +72,12 @@ def wait_for(predicate, timeout=5.0):
 
 
 class HeldLockCancelDeliveryTests(unittest.TestCase):
-    setUp = baseline.ControlTests.setUp
+    def setUp(self):
+        baseline.ControlTests.setUp(self)
+        # A lock-free publish may hand custody to a background finalizer.
+        # Join it before the temporary run directory is removed.
+        self.addCleanup(orc._join_attempt_finalizers, 10)
+
     tearDown = baseline.ControlTests.tearDown
 
     def _serve(self):
@@ -196,7 +201,8 @@ class HeldLockCancelDeliveryTests(unittest.TestCase):
         self.assertEqual(state["status"], "paused")
         # The scoped request died with its attempt.
         self.assertFalse(orc._run_cancel_requested(self.rundir, "attempt-later"))
-        self.assertFalse((self.rundir / "attempt-stop.json").exists())
+        self.assertFalse(
+            orc._attempt_stop_path(self.rundir, "attempt-held").exists())
         # Attempt custody never touched the operator's run-wide control.
         record = json.loads(
             (self.rundir / "control.json").read_text(encoding="utf-8"))
@@ -386,7 +392,8 @@ class HeldLockCancelDeliveryTests(unittest.TestCase):
                         "attempt stop waited for the long-held run lock")
         self.assertTrue(result.get("accepted"), result)
         record = json.loads(
-            (self.rundir / "attempt-stop.json").read_text(encoding="utf-8"))
+            orc._attempt_stop_path(self.rundir, "attempt-blocked")
+            .read_text(encoding="utf-8"))
         self.assertEqual(record["attempt"], "attempt-blocked")
         self.assertEqual(record["source"], "mcp_cancel")
         self.assertEqual(record["action"], "pause")
