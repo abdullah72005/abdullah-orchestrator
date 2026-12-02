@@ -14377,7 +14377,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         # installed adapter cannot enforce.
         projected = read_only_worker_projection(
             role, project,
-            Path(tempfile.mkdtemp(prefix="abdr-", dir=tempfile.gettempdir())))
+            Path(tempfile.mkdtemp(prefix="abdr-", dir=tempfile.gettempdir())),
+            state=state if isinstance(state, dict) else None)
         if not projected.get("ok"):
             raise RuntimeError(
                 "Dispatch not attempted (read projection): "
@@ -25607,65 +25608,172 @@ def _projection_source_selection(root):
     return _walk_projection_paths(root)
 
 
-def _projection_evidence_files(root, excluded):
-    """Explicit supervisor-owned review evidence under .git/<review dir>."""
-    evidence_root = Path(root) / ".git" / REVIEW_PROJECTION_DIR
-    files = []
-    if evidence_root.is_symlink() or not evidence_root.is_dir():
-        return files
-    stack = [evidence_root]
-    while stack:
-        current = stack.pop()
+def _projection_evidence_namespaces(root):
+    """Supervisor-owned review evidence roots for this checkout.
+
+    A normal checkout keeps review packets under ``.git/abdullah-review``; a
+    linked worktree uses the checkout-local ``.abdullah-review`` scratch root.
+    """
+    yield Path(root) / ".git" / REVIEW_PROJECTION_DIR
+    yield Path(root) / REVIEW_SCRATCH_DIR
+
+
+def _projection_evidence_relative(name):
+    """True for a projected path inside a supervisor-owned evidence namespace."""
+    parts = Path(name).parts
+    return ((len(parts) > 2 and parts[0] == ".git"
+             and parts[1] == REVIEW_PROJECTION_DIR)
+            or (len(parts) > 1 and parts[0] == REVIEW_SCRATCH_DIR))
+
+
+def _discover_projection_evidence_packet(root, excluded):
+    """The one fully digest-verified review packet, or ``None``.
+
+    Legacy/direct callers that supply no attempt identity get no namespace
+    walk: only a single, unambiguously validated supervisor packet is used.
+    Two or more validated packets are stale/ambiguous, so neither is projected
+    (the producing dispatch always names the exact packet instead).
+    """
+    found = []
+    for namespace in _projection_evidence_namespaces(root):
         try:
-            entries = sorted(os.scandir(current), key=lambda item: item.name)
+            if namespace.is_symlink() or not namespace.is_dir():
+                continue
+            entries = sorted(namespace.iterdir(), key=lambda item: item.name)
         except OSError:
             excluded["skipped_directories"] += 1
             continue
-        for entry in entries:
-            path = Path(entry.path)
+        for packet_root in entries:
             try:
-                relative = path.relative_to(root)
-            except ValueError:
-                excluded["unsafe_links"].append(str(path))
+                if packet_root.is_symlink() or not packet_root.is_dir():
+                    continue
+                manifest_path = packet_root / "manifest.json"
+                if manifest_path.is_symlink() or not manifest_path.is_file():
+                    continue
+                manifest = _safe_read(manifest_path)
+            except OSError:
+                excluded["skipped_directories"] += 1
                 continue
-            if entry.is_symlink():
-                excluded["unsafe_links"].append(relative.as_posix())
+            if (not isinstance(manifest, dict)
+                    or manifest.get("generated_by") != "abdullah-orchestrator"):
                 continue
-            if entry.is_dir(follow_symlinks=False):
-                if _projection_path_allowed(relative):
-                    stack.append(path)
-                else:
-                    excluded["skipped_directories"] += 1
+            try:
+                packet = {
+                    "root": str(packet_root), "manifest": str(manifest_path),
+                    "manifest_sha256": _sha256_file(manifest_path),
+                    "projection_sha256": manifest.get("projection_sha256"),
+                    "files": manifest.get("files")}
+                if _validate_projection_packet(packet) is not None:
+                    continue
+            except OSError:
+                excluded["skipped_directories"] += 1
                 continue
-            if not entry.is_file(follow_symlinks=False):
-                continue
-            if (not _projection_path_allowed(relative)
-                    or any(_secret_read_name(part) for part in relative.parts)):
-                excluded["secret"] += 1
-                continue
-            files.append((path, relative))
-    return files
+            found.append(packet)
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        excluded["stale_evidence"] += len(found)
+    return None
 
 
-def _projection_scan(project):
+def _projection_evidence_packet(root, evidence_packet, excluded):
+    """Resolve and validate the one authoritative evidence packet.
+
+    ``None`` means a legacy/direct caller that named no attempt: only a single
+    fully validated packet is accepted. ``False`` means the caller explicitly
+    supplies no evidence (e.g. an Explorer role). A dict is authoritative and
+    must validate exactly; a mismatch refuses the projection.
+    """
+    if evidence_packet is False:
+        return None, None
+    if evidence_packet is None:
+        return _discover_projection_evidence_packet(root, excluded), None
+    if not isinstance(evidence_packet, dict):
+        return None, "review evidence packet metadata is malformed"
+    try:
+        problem = _validate_projection_packet(evidence_packet)
+    except OSError as exc:
+        return None, f"review evidence packet is unreadable: {exc}"
+    if problem is not None:
+        return None, f"review evidence packet failed verification: {problem}"
+    return evidence_packet, None
+
+
+def _projection_evidence_entries(root, packet, excluded):
+    """``(path, relative, digest)`` entries of one verified evidence packet.
+
+    Only the packet manifest and the files it indexes are copied; unrelated
+    content in the review namespace is never enumerated. Any indexed path that
+    escapes, links, or resolves through a link is refused rather than skipped,
+    because a rewritten packet must not be silently narrowed.
+    """
+    packet_root = Path(str(packet.get("root") or ""))
+    try:
+        if packet_root.is_symlink() or not packet_root.is_dir():
+            raise OSError("review evidence packet root is missing or a link")
+        if not packet_root.is_relative_to(root):
+            raise OSError("review evidence packet is outside the checkout")
+        relative_base = packet_root.relative_to(root)
+    except (OSError, ValueError) as exc:
+        raise OSError(f"review evidence packet is unusable: {exc}") from exc
+    if not _projection_path_allowed(relative_base):
+        raise OSError("review evidence packet is outside the permitted boundary")
+    expected = {"manifest.json": packet.get("manifest_sha256")}
+    manifest = _safe_read(Path(str(packet.get("manifest") or "")))
+    if not isinstance(manifest, dict):
+        raise OSError("review evidence packet manifest is unreadable")
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        raise OSError("review evidence packet manifest has no indexed files")
+    for relative, meta in files.items():
+        if not isinstance(meta, dict) or not meta.get("sha256"):
+            raise OSError("review evidence packet file metadata is malformed")
+        expected[str(relative)] = meta["sha256"]
+    entries = []
+    for relative, digest in expected.items():
+        problem = _packet_path_problem(packet_root, relative)
+        if problem:
+            raise OSError(problem)
+        path = packet_root / relative
+        projected_relative = relative_base / relative
+        if (not _projection_path_allowed(projected_relative)
+                or any(_secret_read_name(part)
+                       for part in projected_relative.parts)):
+            excluded["secret"] += 1
+            continue
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise OSError(f"{relative} is not a regular file")
+        except OSError as exc:
+            raise OSError(f"review evidence is unreadable: {exc}") from exc
+        entries.append((path, projected_relative, digest))
+    return entries
+
+
+def _projection_scan(project, evidence_packet=None):
     """(files, excluded, error) for a source-bound read projection.
 
     Selection is the reviewed tracked/untracked-unignored source set plus the
-    supervisor-owned review evidence. Ignored content is never selected. Files
-    are ``(absolute_source, relative)`` pairs. A safe internal symlink is
-    dereferenced to its target; an escaping, broken or secret target is
-    excluded. Secret filenames are counted but never named in the manifest.
+    one authoritative, digest-verified review evidence packet. Ignored content
+    is never selected. Files are ``(absolute_source, relative, digest)``
+    triples; ``digest`` is the authoritative packet digest for evidence and
+    ``None`` for source. A safe internal symlink is dereferenced only when its
+    real target is itself a member of the same source selection; an escaping,
+    ignored, broken or secret target is excluded. Secret filenames are counted
+    but never named in the manifest.
     """
     root = Path(project).resolve()
     files = []
     excluded = {"secret": 0, "unsafe_links": [], "skipped_directories": 0,
-                "ignored": 0, "selection": None}
+                "ignored": 0, "selection": None, "stale_evidence": 0}
     selected, error, selection = _projection_source_selection(root)
     if error:
         return None, excluded, error
     excluded["selection"] = selection
     if selected is None:
         return None, excluded, "cannot select the source for the read boundary"
+    members = set()
+    links = []
     for name in selected:
         if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
             return None, excluded, (
@@ -25681,28 +25789,108 @@ def _projection_scan(project):
             continue
         source = root / relative
         if source.is_symlink():
-            try:
-                target = source.resolve(strict=True)
-            except (OSError, RuntimeError):
-                excluded["unsafe_links"].append(relative.as_posix())
-                continue
-            if (not target.is_relative_to(root)
-                    or not target.is_file()
-                    or _secret_read_name(target.name)
-                    or not _projection_path_allowed(
-                        target.relative_to(root))):
-                excluded["unsafe_links"].append(relative.as_posix())
-                continue
-            files.append((target, relative))
+            links.append((relative, source))
             continue
         if not source.is_file():
             continue
-        files.append((source, relative))
-    files.extend(_projection_evidence_files(root, excluded))
+        files.append((Path(os.path.realpath(source)), relative, None))
+        members.add(os.path.realpath(source))
+    for relative, source in links:
+        try:
+            target = source.resolve(strict=True)
+        except (OSError, RuntimeError):
+            excluded["unsafe_links"].append(relative.as_posix())
+            continue
+        if (not target.is_relative_to(root)
+                or not target.is_file()
+                or _secret_read_name(target.name)
+                or not _projection_path_allowed(target.relative_to(root))
+                or os.path.realpath(target) not in members):
+            # The link name is selectable but its content is not: an ignored
+            # or otherwise unselected target must not enter the view through
+            # an allowed-looking name.
+            excluded["unsafe_links"].append(relative.as_posix())
+            continue
+        files.append((target, relative, None))
+    packet, problem = _projection_evidence_packet(
+        root, evidence_packet, excluded)
+    if problem:
+        return None, excluded, problem
+    if packet is not None:
+        try:
+            files.extend(_projection_evidence_entries(root, packet, excluded))
+        except OSError as exc:
+            return None, excluded, (
+                f"cannot establish the review evidence boundary: {exc}")
+        excluded["packet"] = {
+            "manifest_sha256": packet.get("manifest_sha256"),
+            "projection_sha256": packet.get("projection_sha256")}
     if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
         return None, excluded, (
             "too many files to prove the read/search boundary")
     return files, excluded, None
+
+
+def _open_anchored_fallback(root, relative):
+    """Portable fallback when the platform cannot open relative to a dir fd."""
+    probe = Path(root)
+    for part in relative.parts[:-1]:
+        probe = probe / part
+        if probe.is_symlink() or not probe.is_dir():
+            raise OSError(f"projected source parent is a link: {relative}")
+    leaf = probe / relative.parts[-1]
+    if leaf.is_symlink() or not leaf.is_file():
+        raise OSError(f"projected source is not a regular file: {relative}")
+    return os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+
+
+def _open_anchored_source(root, source):
+    """Open one selected source with every directory anchored, leaf unlinked.
+
+    Opening from a descriptor on the resolved project root with ``O_NOFOLLOW``
+    on every component means a parent directory (or the leaf) swapped to a
+    symlink after the scan cannot redirect the copy outside the selection.
+    """
+    root = Path(root)
+    try:
+        relative = Path(source).relative_to(root)
+    except ValueError as exc:
+        raise OSError(
+            f"projected source resolves outside its root: {source}") from exc
+    parts = relative.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise OSError(f"projected source escapes its root: {source}")
+    if os.open not in os.supports_dir_fd:
+        return _open_anchored_fallback(root, relative)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(root, directory)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, directory | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        leaf = os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=fd)
+    finally:
+        os.close(fd)
+    try:
+        info = os.fstat(leaf)
+        if (info.st_mode & 0o170000) != 0o100000:
+            raise OSError(f"projected source is not a regular file: {source}")
+    except OSError:
+        os.close(leaf)
+        raise
+    return leaf
+
+
+def _open_projection_source(root, source, relative):
+    """Re-prove selection membership, then open the source anchored at root."""
+    selected = os.path.realpath(Path(root) / relative)
+    if selected != str(source):
+        raise OSError(
+            "the selected source changed after the read scan: "
+            f"{Path(relative).as_posix()}")
+    return _open_anchored_source(root, Path(source))
 
 
 def _ensure_private_projection_directory(path, root):
@@ -25771,15 +25959,18 @@ def source_bound_projection_blocker(project):
     return None
 
 
-def build_source_bound_projection(project, destination, *, role=None):
+def build_source_bound_projection(project, destination, *, role=None,
+                                  evidence_packet=None):
     """Copy only permitted checkout contents into a supervisor-owned root.
 
     The projection is a real, private (0700) directory outside the checkout.
-    Selection is the tracked/untracked-unignored source set plus supervisor
-    review evidence; secret filenames, ignored runtime content, escaping links
-    and broken links are excluded before any read/search. The returned manifest
-    never contains secret contents or secret filenames and binds every file
-    (including review evidence) to a digest.
+    Selection is the tracked/untracked-unignored source set plus the one
+    authoritative review evidence packet for this attempt and role; secret
+    filenames, ignored runtime content, escaping links and broken links are
+    excluded before any read/search. Every copied byte is re-read through a
+    root-anchored, no-follow descriptor and checked against its authoritative
+    digest. The returned manifest never contains secret contents or secret
+    filenames and binds every file (including review evidence) to a digest.
     """
     if project is None:
         return {"ok": False, "blocker": (
@@ -25794,7 +25985,7 @@ def build_source_bound_projection(project, destination, *, role=None):
         return {"ok": False, "blocker": (
             "a read projection must live outside the live checkout; an "
             "in-checkout projection leaves the parent readable")}
-    files, excluded, error = _projection_scan(root)
+    files, excluded, error = _projection_scan(root, evidence_packet)
     if error:
         return {"ok": False, "blocker": error}
     if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
@@ -25834,18 +26025,18 @@ def build_source_bound_projection(project, destination, *, role=None):
     manifest_files = {}
     total_bytes = 0
     try:
-        for source, relative in sorted(files, key=lambda item: item[1].as_posix()):
+        for source, relative, expected_digest in sorted(
+                files, key=lambda item: item[1].as_posix()):
             destination_path = target_root / relative
             _ensure_private_projection_directory(destination_path.parent,
                                                  target_root)
             digest = hashlib.sha256()
             size = 0
-            # Re-assert the copy boundary: a source swapped to a symlink after
-            # selection must not be followed into unselected content.
-            source_flags = os.O_RDONLY
-            if hasattr(os, "O_NOFOLLOW"):
-                source_flags |= os.O_NOFOLLOW
-            source_fd = os.open(source, source_flags)
+            # Re-assert the copy boundary: membership is re-proved and every
+            # directory component is opened no-follow from the resolved root,
+            # so a source or parent swapped to a symlink after selection cannot
+            # redirect the copy into unselected content.
+            source_fd = _open_projection_source(root, source, relative)
             fd = os.open(destination_path,
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                          READ_ONLY_PROJECTION_CREATE_MODE)
@@ -25858,13 +26049,18 @@ def build_source_bound_projection(project, destination, *, role=None):
                             "projected source exceeds the read projection budget")
                     digest.update(chunk)
                     writer.write(chunk)
+            observed = digest.hexdigest()
+            if expected_digest is not None and observed != expected_digest:
+                raise OSError(
+                    "review evidence changed after verification: "
+                    + relative.as_posix())
             os.chmod(destination_path, READ_ONLY_PROJECTION_READ_MODE)
             total_bytes += size
             manifest_files[relative.as_posix()] = {
-                "sha256": digest.hexdigest(), "bytes": size}
+                "sha256": observed, "bytes": size}
         evidence = {
             name: record["sha256"] for name, record in manifest_files.items()
-            if name.startswith(f".git/{REVIEW_PROJECTION_DIR}/")}
+            if _projection_evidence_relative(name)}
         manifest = {
             "version": 2,
             "generated_by": "abdullah-orchestrator",
@@ -25876,10 +26072,12 @@ def build_source_bound_projection(project, destination, *, role=None):
             "bytes": total_bytes,
             "evidence": evidence,
             "evidence_count": len(evidence),
+            "evidence_packet": excluded.get("packet"),
             "excluded": {
                 "secret_file_count": excluded["secret"],
                 "unsafe_link_count": len(excluded["unsafe_links"]),
-                "skipped_directory_count": excluded["skipped_directories"]},
+                "skipped_directory_count": excluded["skipped_directories"],
+                "stale_evidence_count": excluded["stale_evidence"]},
             "policy": ("source-bound read-only projection: tracked/unignored "
                        "source, safe templates and digest-bound review evidence "
                        "only; created private (0700) and copied read-only (0400)"),
@@ -25901,12 +26099,69 @@ def build_source_bound_projection(project, destination, *, role=None):
             "evidence": len(evidence)}
 
 
-def read_only_worker_projection(role, project, destination):
-    """Projection adapter boundary for a read-only role, refusing others."""
+def _review_evidence_attempt_problem(packet, state):
+    """Why a stated review packet is not the current attempt's evidence."""
+    if not isinstance(state, dict):
+        return None
+    expected = {
+        "run_id": state.get("id"),
+        "batch_index": state.get("batch_index", 0),
+        "plan_version": state.get("plan_version"),
+        "plan_revision": state.get("plan_revision", 0),
+        "amendment_epoch": state.get("amendment_epoch", 0),
+    }
+    for key, value in expected.items():
+        if value is None:
+            continue
+        declared = packet.get(key)
+        if declared is not None and declared != value:
+            return (
+                f"review evidence packet is not the current attempt: "
+                f"{key} {declared!r} != {value!r}")
+    return None
+
+
+def read_only_worker_projection(role, project, destination, *, state=None,
+                                evidence_packet=None):
+    """Projection adapter boundary for a read-only role, refusing others.
+
+    The copied contents are authorized, not merely path-named: a dereferenced
+    link must resolve into the same source selection, and review evidence is
+    the one digest-verified packet chosen for this run, attempt and role. An
+    Explorer never receives another stage's review packet; a Reviewer receives
+    only the packet state bound to the current attempt. Direct legacy callers
+    that supply neither state nor a packet get at most one validated packet.
+    """
     if role not in READ_ONLY_PROJECTION_ROLES:
         return {"ok": False, "blocker": (
             f"{role!r} is not a read-only worker role; no projection applies")}
-    return build_source_bound_projection(project, destination, role=role)
+    packet = evidence_packet
+    if packet is None and isinstance(state, dict):
+        candidate = state.get("review_projection")
+        if role == "reviewer" and isinstance(candidate, dict):
+            problem = _review_evidence_attempt_problem(candidate, state)
+            if problem:
+                return {"ok": False, "blocker": problem}
+            try:
+                verified = _validate_projection_packet(candidate) is None
+            except OSError:
+                verified = False
+            if not verified:
+                # Bytes that no longer verify are never copied. The dispatch
+                # packet gate refuses this launch before spawn with its own
+                # canonical reason; projecting nothing here cannot smuggle
+                # corrupt evidence into the view.
+                packet = False
+            else:
+                packet = candidate
+        else:
+            # No stage may inherit another role's or attempt's evidence.
+            packet = False
+    elif packet is not None and role != "reviewer":
+        return {"ok": False, "blocker": (
+            f"review evidence does not apply to the {role} role")}
+    return build_source_bound_projection(
+        project, destination, role=role, evidence_packet=packet)
 
 
 def projection_prompt_paths(text, project, projection_root):

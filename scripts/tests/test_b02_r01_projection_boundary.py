@@ -27,6 +27,37 @@ def _git(project, *args):
                    capture_output=True)
 
 
+def write_review_packet(project, name="packet-1", *, run_id=None, batch_index=0):
+    """Write one supervisor-owned, digest-verified review evidence packet."""
+    packet_root = project / ".git" / orc.REVIEW_PROJECTION_DIR / name
+    packet_root.mkdir(parents=True, exist_ok=True)
+    contents = {"README.md": "# Review evidence\n",
+                "requirements.json": "{}\n"}
+    files = {}
+    for relative, text in contents.items():
+        target = packet_root / relative
+        target.write_text(text, encoding="utf-8")
+        files[relative] = {
+            "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+            "bytes": target.stat().st_size}
+    manifest = {
+        "version": 1, "generated_by": "abdullah-orchestrator",
+        "run_id": run_id, "batch_index": batch_index,
+        "candidate_hash": "fixture", "mode": "git_metadata",
+        "root": str(packet_root), "files": files, "limitations": []}
+    manifest["projection_sha256"] = orc.content_hash(manifest)
+    manifest_path = packet_root / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True),
+                             encoding="utf-8")
+    return {
+        "root": str(packet_root), "manifest": str(manifest_path),
+        "manifest_sha256": hashlib.sha256(
+            manifest_path.read_bytes()).hexdigest(),
+        "projection_sha256": manifest["projection_sha256"],
+        "run_id": run_id, "batch_index": batch_index,
+        "candidate_hash": "fixture", "files": files}
+
+
 def make_git_project(root):
     project = root / "git-project"
     project.mkdir()
@@ -47,10 +78,7 @@ def make_git_project(root):
         "HARMLESS-DIRECTORY=1\n", encoding="utf-8")
     _git(project, "add", ".gitignore", "src/app.py", "tracked.py")
     _git(project, "commit", "-qm", "baseline")
-    evidence = project / ".git" / orc.REVIEW_PROJECTION_DIR / "packet-1"
-    evidence.mkdir(parents=True)
-    (evidence / "manifest.json").write_text(
-        json.dumps({"packet": "verified"}), encoding="utf-8")
+    write_review_packet(project)
     return project
 
 
@@ -104,16 +132,21 @@ class GitSelectionTests(unittest.TestCase):
             "reviewer", self.project, self.root / "projection")
         self.assertTrue(result["ok"], result)
         root = Path(result["root"])
-        evidence_relative = (
-            f".git/{orc.REVIEW_PROJECTION_DIR}/packet-1/manifest.json")
-        evidence = root / evidence_relative
-        self.assertTrue(evidence.is_file())
-        expected = hashlib.sha256(evidence.read_bytes()).hexdigest()
         manifest = json.loads(
             (root / orc.READ_ONLY_PROJECTION_MANIFEST).read_text(
                 encoding="utf-8"))
-        self.assertEqual(manifest["evidence"], {evidence_relative: expected})
-        self.assertGreaterEqual(manifest["evidence_count"], 1)
+        for name in ("manifest.json", "README.md", "requirements.json"):
+            relative = f".git/{orc.REVIEW_PROJECTION_DIR}/packet-1/{name}"
+            evidence = root / relative
+            self.assertTrue(evidence.is_file(), relative)
+            expected = hashlib.sha256(evidence.read_bytes()).hexdigest()
+            self.assertEqual(manifest["evidence"][relative], expected)
+        self.assertEqual(manifest["evidence_count"], 3)
+        self.assertEqual(manifest["evidence_packet"]["projection_sha256"],
+                         json.loads(
+                             (root / ".git" / orc.REVIEW_PROJECTION_DIR
+                              / "packet-1" / "manifest.json").read_text(
+                                  encoding="utf-8"))["projection_sha256"])
 
 
 class GitUnavailableFallbackTests(unittest.TestCase):

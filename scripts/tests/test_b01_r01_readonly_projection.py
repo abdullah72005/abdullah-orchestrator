@@ -8,6 +8,7 @@ fixtures.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,36 @@ from unittest.mock import patch
 import test_orchestrator as baseline
 
 orc = baseline.orc
+
+
+def write_review_packet(project, name="packet-1", *, run_id=None, batch_index=0):
+    """Write one supervisor-owned, digest-verified review evidence packet."""
+    packet_root = project / ".git" / orc.REVIEW_PROJECTION_DIR / name
+    packet_root.mkdir(parents=True, exist_ok=True)
+    contents = {"README.md": "# Review evidence\n"}
+    files = {}
+    for relative, text in contents.items():
+        target = packet_root / relative
+        target.write_text(text, encoding="utf-8")
+        files[relative] = {
+            "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+            "bytes": target.stat().st_size}
+    manifest = {
+        "version": 1, "generated_by": "abdullah-orchestrator",
+        "run_id": run_id, "batch_index": batch_index,
+        "candidate_hash": "fixture", "mode": "git_metadata",
+        "root": str(packet_root), "files": files, "limitations": []}
+    manifest["projection_sha256"] = orc.content_hash(manifest)
+    manifest_path = packet_root / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True),
+                             encoding="utf-8")
+    return {
+        "root": str(packet_root), "manifest": str(manifest_path),
+        "manifest_sha256": hashlib.sha256(
+            manifest_path.read_bytes()).hexdigest(),
+        "projection_sha256": manifest["projection_sha256"],
+        "run_id": run_id, "batch_index": batch_index,
+        "candidate_hash": "fixture", "files": files}
 
 
 class ProjectionFixture(unittest.TestCase):
@@ -48,10 +79,7 @@ class ProjectionFixture(unittest.TestCase):
         (self.project / "safe-link.txt").symlink_to(self.outside)
         (self.project / "internal-link.py").symlink_to(
             self.project / "src" / "app.py")
-        evidence = self.project / ".git" / "abdullah-review" / "packet-1"
-        evidence.mkdir(parents=True)
-        (evidence / "manifest.json").write_text(
-            json.dumps({"packet": "verified"}), encoding="utf-8")
+        write_review_packet(self.project)
         self.destination = self.root / "projection"
 
 
@@ -260,10 +288,9 @@ class ProjectionDispatchBoundaryTests(unittest.TestCase):
             "SECRET_TOKEN=nested-secret\n", encoding="utf-8")
         self.outside = self.root / "outside-secret.txt"
         self.outside.write_text("OUTSIDE-TOKEN=do-not-leak\n", encoding="utf-8")
-        evidence = self.project / ".git" / "abdullah-review" / "packet-1"
-        evidence.mkdir(parents=True)
-        (evidence / "manifest.json").write_text(
-            json.dumps({"packet": "verified"}), encoding="utf-8")
+        self.state["review_projection"] = write_review_packet(
+            self.project, run_id=self.state["id"],
+            batch_index=self.state["batch_index"])
         self.probe = self.root / "adapter-probe.json"
         binary = self.root / "adapter-bin" / "opencode"
         binary.parent.mkdir()
@@ -294,7 +321,8 @@ class ProjectionDispatchBoundaryTests(unittest.TestCase):
                 self.assertIn("src/app.py", probe["glob"])
                 self.assertIn("src/app.py", probe["grep"])
                 self.assertTrue(probe["template"])
-                self.assertTrue(probe["review"])
+                # Only a Reviewer receives the current review evidence packet.
+                self.assertEqual(probe["review"], role == "reviewer")
                 self.assertEqual(probe["secret_hits"], [])
                 self.assertEqual(probe["secret_paths"], [])
                 self.assertFalse(probe["prompt_uses_live_project"])
