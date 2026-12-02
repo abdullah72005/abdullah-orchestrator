@@ -28859,7 +28859,7 @@ def modify(run_id, action, role=None, retry_verification=False,
         # CLI-facing confirmation only; MCP calls reconcile_run directly so the
         # JSON-RPC stdout stream stays protocol-clean.
         print("Reconciled. Check candidate source and resume when safe.")
-    if launch:
+    if launch is True:
         detach(run_id)
 
 
@@ -29226,6 +29226,19 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         journal_event(folder, state, "fallback_approved", role=role)
         return True
     if action == "resume":
+        # The authoritative retry-boundary gate runs before any status or
+        # pause-reason mutation.  An exhausted or unreconciled boundary keeps
+        # its saved terminal state until the scoped operator resolution or a
+        # material boundary change (phase/batch/plan revision/amendment epoch)
+        # moves the run to a clean boundary.
+        if state.get("status") not in FINAL_STATES:
+            blocker = retry_boundary_blocker(state)
+            if blocker:
+                journal_event(folder, state, "resume_refused_retry_boundary",
+                              reason_code=blocker.get("reason_code"),
+                              boundary_key=(blocker.get("boundary") or {}).get(
+                                  "retry_boundary"))
+                return _resume_boundary_refusal(state, blocker)
         _finish_no_exec_refusal(state, folder, folder)
         if state["status"] == "uncertain" or state.get("active_job") or state.get("active_check"):
             raise RuntimeError("Uncertain active dispatch: reconcile exact process/session/checkout first; not safe to retry")
@@ -30905,6 +30918,35 @@ def _typed_source_blocker(state):
     return None
 
 
+def retry_boundary_blocker(state, *, attempt_owner=None):
+    """Authoritative retry-boundary blocker shared by status and resume.
+
+    Returns the identical typed decision payload ``decision_view`` projects for
+    an exhausted or unreconciled boundary, or None when the current boundary is
+    clean.  Read-only: consulting it never mutates the run.
+    """
+    retry = retry_boundary_exhausted(state)
+    if not retry:
+        return None
+    if retry.get("reason_code") == "attempt_pending_recovery":
+        return _decision_payload(
+            state, action="orchestrator_reconcile",
+            reason_code="reconcile_uncertain", cls="reconcile",
+            prerequisites=["proven_stopped_execution"],
+            attempt_owner=attempt_owner)
+    run_id = state.get("id")
+    return _decision_payload(
+        state,
+        action=retry.get("operator_action")
+        or (f"operator: retry-boundary {run_id} --reason "
+            f"\"<material change or scoped recovery>\" "
+            f"--confirm retry-boundary:{run_id}"),
+        reason_code="retry_exhausted", cls="retry_exhausted",
+        prerequisites=["operator_review_of_retry_boundary"],
+        capability="interactive_operator_terminal",
+        attempt_owner=attempt_owner)
+
+
 def decision_view(state, *, attempt_owner=None):
     """One typed admission/recovery projection shared by every read path.
 
@@ -30917,25 +30959,9 @@ def decision_view(state, *, attempt_owner=None):
     if status in FINAL_STATES or action == "none":
         return _decision_payload(state, action="none", reason_code="terminal",
                                  cls="none", attempt_owner=attempt_owner)
-    retry = retry_boundary_exhausted(state)
-    if retry:
-        if retry.get("reason_code") == "attempt_pending_recovery":
-            return _decision_payload(
-                state, action="orchestrator_reconcile",
-                reason_code="reconcile_uncertain", cls="reconcile",
-                prerequisites=["proven_stopped_execution"],
-                attempt_owner=attempt_owner)
-        run_id = state.get("id")
-        return _decision_payload(
-            state,
-            action=retry.get("operator_action")
-            or (f"operator: retry-boundary {run_id} --reason "
-                f"\"<material change or scoped recovery>\" "
-                f"--confirm retry-boundary:{run_id}"),
-            reason_code="retry_exhausted", cls="retry_exhausted",
-            prerequisites=["operator_review_of_retry_boundary"],
-            capability="interactive_operator_terminal",
-            attempt_owner=attempt_owner)
+    blocker = retry_boundary_blocker(state, attempt_owner=attempt_owner)
+    if blocker:
+        return blocker
     conflict = None
     if status == "checkout_conflict":
         conflict = state.get("checkout_conflict") or {"kind": "conflict"}
@@ -34361,6 +34387,41 @@ def amend_run(run_id, amendment, architect_review=False, kind="requirement"):
         _release_lock_file(stream)
 
 
+def _resume_boundary_refusal(state, blocker):
+    """Typed, actionable resume refusal that leaves the saved state untouched."""
+    boundary_key = (blocker.get("boundary") or {}).get("retry_boundary")
+    existing = (state.get("pause_reason") or "").strip()
+    if blocker.get("reason_code") == "retry_exhausted":
+        pause_reason = (
+            f"Resume refused: retry boundary {boundary_key} is exhausted. "
+            "No work was launched and the saved status/reason are unchanged. "
+            "Use the scoped operator resolution or land a material boundary "
+            "change before resuming.")
+    else:
+        pause_reason = (
+            f"Resume refused: retry boundary {boundary_key} has an unresolved "
+            "dispatched attempt. Reconcile the exact attempt first; no work was "
+            "launched and the saved status/reason are unchanged.")
+    if existing:
+        pause_reason += " Saved reason: " + existing
+    return {
+        "ok": False,
+        "run_id": state.get("id"),
+        "status": state.get("status"),
+        "phase": state.get("phase"),
+        "reason_code": blocker.get("reason_code"),
+        "class": blocker.get("class"),
+        "next_action": blocker.get("action"),
+        "action": blocker.get("action"),
+        "pause_reason": pause_reason,
+        "prerequisites": list(blocker.get("prerequisites") or []),
+        "boundary_key": boundary_key,
+        "boundary": blocker.get("boundary"),
+        "decision": blocker,
+        "next": next_stage_preview(state),
+    }
+
+
 def resume_run(run_id, host=None):
     folder, state = load(run_id)
     if host is not None and host != state.get("host"):
@@ -34370,8 +34431,21 @@ def resume_run(run_id, host=None):
     assert_state_compatible(state)
     with exclusive(folder):
         folder, state = load(run_id)
-        modify_locked(folder, state, run_id, "resume")
+        outcome = modify_locked(folder, state, run_id, "resume")
         folder, state = load(run_id)
+    if isinstance(outcome, dict):
+        # The lock holder already built the authoritative typed refusal.
+        return outcome
+    if outcome is not True:
+        # A source/preflight gate refused and persisted its blocked reason.
+        decision = decision_view(state)
+        return {"ok": False, "run_id": run_id, "status": state.get("status"),
+                "phase": state.get("phase"),
+                "reason_code": decision.get("reason_code"),
+                "next_action": decision.get("action"),
+                "pause_reason": state.get("pause_reason"),
+                "prerequisites": decision.get("prerequisites") or [],
+                "boundary": decision.get("boundary")}
     return {"ok": True, "run_id": run_id, "status": state["status"],
             "phase": state["phase"], "host": state.get("host"),
             "permission_preflight": state.get("permission_preflight"),
@@ -37309,9 +37383,10 @@ def main(argv=None):
         elif opts.command == "resume":
             if bool(opts.run) == bool(opts.run_id):
                 raise ValueError("Provide exactly one run ID, either positional or --run")
-            print(json.dumps(resume_run(opts.run or opts.run_id,
-                                        getattr(opts, "host", None)),
-                             ensure_ascii=False, indent=2))
+            result = resume_run(opts.run or opts.run_id,
+                                getattr(opts, "host", None))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok", True) else 2
         else:
             if bool(opts.run) == bool(opts.run_id):
                 raise ValueError("Provide exactly one run ID, either positional or --run")
