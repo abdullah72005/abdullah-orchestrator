@@ -182,7 +182,8 @@ ARG_MAX_PER_STRING_PAGES = 32
 ARG_SPACE_HEADROOM = 0.85
 SENSITIVE_OPERATOR_COMMANDS = {"adopt", "retire", "checkout-recover",
                                "acknowledge-legacy-evidence", "migrate-run", "cancel",
-                               "restore-run", "adopt-config-policy", "switch-role"}
+                               "restore-run", "adopt-config-policy", "switch-role",
+                               "retry-boundary"}
 RUNTIME_INPUT_PATTERNS_CORE = (
     ".env", ".env.*", "*.env", "docker-compose*.yml", "docker-compose*.yaml",
     "compose*.yml", "compose*.yaml", "Dockerfile*", ".dockerignore",
@@ -5965,7 +5966,7 @@ def _operator_action_allowed(action):
 
 HUMAN_ONLY_ACTIONS = {"approve-plan", "approve-fallback", "authorize-route",
                       "approve-worker-fallback", "switch-role", "set-default",
-                      "authorize-check"}
+                      "authorize-check", "retry-boundary"}
 
 
 def require_human_operator(action, run_id, confirmation=None, *, expected=None):
@@ -8378,10 +8379,15 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
                 f"{argv[index]!r} does not resolve under the scrubbed check PATH")
         executable_identities.append(entry)
     raw_policy = (cfg.get("verification", {}) or {}).get("command_policy", {}) or {}
-    relaxed_unclassified = (
+    # A legacy blanket acknowledgement never admits unclassified argv under the
+    # current contract.  It is retained only as a compatibility diagnostic: the
+    # secure defaults may still be relaxed for classified rejections, but an
+    # unclassified command needs an exact, operator-attributed run-scoped
+    # exception with project/plan/executable binding.
+    legacy_acknowledged = (
         raw_policy.get("unsafe_acknowledged")
         == "I accept unclassified verification commands")
-    recipe_rejected = recipe is None and not relaxed_unclassified
+    recipe_rejected = recipe is None
     rejected = bool(
         hard_denial
         or recipe_rejected
@@ -8390,15 +8396,16 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
         or (settings.get("reject_indirect_docker") and indirect_docker)
         or (settings.get("reject_arbitrary_scripts") and arbitrary_script)
         or malformed)
-    matched_exception = None
-    if rejected and hard_denial is None:
+    # Configuration-level regex exceptions are historical.  They are not bound
+    # to a run id, plan revision or executable identity, so they cannot admit a
+    # verification command under v1.3.  Keep the match only as a diagnostic so
+    # status can explain why a legacy rule no longer applies.
+    ignored_config_exception = None
+    if rejected and hard_denial is None and exceptions:
         encoded = json.dumps(argv, ensure_ascii=False, separators=(",", ":"))
         for item in exceptions:
             scope = item["scope"]
             if scope != "*":
-                # A project-scoped exception is only meaningful when the project
-                # identity is known. Fail closed instead of applying a scoped
-                # exception globally when no project was supplied.
                 if project is None:
                     continue
                 try:
@@ -8407,11 +8414,15 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
                         continue
                 except (OSError, ValueError):
                     continue
-            if re.fullmatch(item["argv_regex"], encoded, re.S):
-                matched_exception = item
-                break
+            try:
+                if re.fullmatch(item["argv_regex"], encoded, re.S):
+                    ignored_config_exception = item
+                    break
+            except re.error:
+                continue
+    matched_exception = None
     run_exception = None
-    if rejected and hard_denial is None and matched_exception is None and state is not None:
+    if rejected and hard_denial is None and state is not None:
         run_exception = run_scoped_check_exception(state, argv, project)
         if run_exception is not None:
             matched_exception = {
@@ -8425,9 +8436,6 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
         reasons.extend(["hard_deny", hard_denial["category"]])
     if recipe is None and not hard_denial:
         reasons.append("unclassified")
-        if relaxed_unclassified:
-            reasons = [reason for reason in reasons
-                       if reason != "unclassified"]
     for name, active in (
             ("shell_wrapper", settings.get("reject_shell_wrappers") and shell_wrapper),
             ("wrapper", settings.get("reject_shell_wrappers") and env_wrapper),
@@ -8448,8 +8456,6 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
     elif (shell_wrapper or interpreter_string or indirect_docker
             or arbitrary_script or env_wrapper):
         policy_label = "explicit"
-    elif relaxed_unclassified and not rejected:
-        policy_label = "unsafe_unclassified"
     else:
         policy_label = "unclassified"
     decision = {"version": 3, "argv": argv, "direct_docker": direct_docker,
@@ -8468,6 +8474,8 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
             "rejected_reasons": list(dict.fromkeys(reasons)),
             "exception": matched_exception,
             "run_scoped_exception": run_exception,
+            "legacy_acknowledgement_ignored": bool(legacy_acknowledged),
+            "ignored_config_exception": ignored_config_exception,
             "allowed": bool(allowed),
             "policy": policy_label}
     if hard_denial:
@@ -13320,7 +13328,7 @@ def _refuse_dispatch_before_spawn(run_dir, state, jpath, preflight, job, *,
                                   reason_code, reasons, observed_binding=None,
                                   decision="candidate_changed",
                                   spent_fallback=None,
-                                  spent_worker_fallback=None):
+                                  spent_worker_fallback=None, retry_attempt=None):
     """Finish a proven no-child refusal with idempotent durable bookkeeping."""
     role = job.get("role")
     kind = job.get("kind")
@@ -13378,6 +13386,15 @@ def _refuse_dispatch_before_spawn(run_dir, state, jpath, preflight, job, *,
                       reason_code=reason_code,
                       reasons=list(reasons), path=str(rejection_path),
                       proven_no_exec=True)
+    if retry_attempt is not None and state is not None:
+        # A verified no-child refusal closes the exact reservation without
+        # consuming retry budget, so the ledger cannot strand it as pending.
+        record_stage_attempt_outcome(
+            state, retry_attempt, outcome="failed",
+            failure_class="deterministic", reason_code=reason_code,
+            job_id=job_id, stopped=True, source_intact=True, budgeted=False,
+            attempt_state="refused_prelaunch")
+        save(run_dir, state)
     return cleared
 
 
@@ -13550,6 +13567,14 @@ def _finish_no_exec_refusal(state, state_dir=None, ledger_dir=None):
     state["pause_reason"] = (
         "Dispatch not attempted: " + "; ".join(
             record.get("reasons") or ["proven no-child refusal completed after restart"]))
+    # Close the exact reservation as a verified prelaunch refusal so a lost
+    # supervisor cannot strand it as pending recovery.
+    close_retry_attempt(
+        state, job_id=job.get("id"), outcome="failed",
+        failure_class="deterministic",
+        reason_code=record.get("reason_code") or "preflight_failure",
+        budgeted=False, stopped=True, source_intact=True,
+        attempt_state="refused_prelaunch")
     save(state_dir or ledger_dir, state)
     journal_event(state_dir or ledger_dir, state, "preflight_refusal_completed",
                   job_id=job.get("id"), reason_code=record.get("reason_code"),
@@ -14425,7 +14450,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             grant_state_dir=grant_state_dir, cfg=cfg, deadline=deadline,
             reason_code="preflight_local_failure", reasons=reasons,
             decision="preflight_rejected", spent_fallback=spent_fallback,
-            spent_worker_fallback=spent_worker_fallback)
+            spent_worker_fallback=spent_worker_fallback,
+            retry_attempt=retry_attempt)
         raise RuntimeError(
             "Dispatch not attempted: " + reasons[0]
             + f" (diagnostic: {jpath / 'preflight-rejected.json'})")
@@ -14442,7 +14468,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             grant_state_dir=grant_state_dir, cfg=cfg, deadline=deadline,
             reason_code="dispatch_binding_changed", reasons=reasons,
             observed_binding=binding_observed, spent_fallback=spent_fallback,
-            spent_worker_fallback=spent_worker_fallback)
+            spent_worker_fallback=spent_worker_fallback,
+            retry_attempt=retry_attempt)
         raise RuntimeError(
             "Dispatch not attempted: " + binding_problem
             + f" (diagnostic: {jpath / 'preflight-rejected.json'})")
@@ -14673,7 +14700,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 record_stage_attempt_outcome(
                     state, retry_attempt, outcome="complete",
                     failure_class=None, reason_code="complete",
-                    job_id=job_id, budgeted=False)
+                    job_id=job_id, budgeted=False,
+                    attempt_state="completed")
             state.setdefault("completed_jobs", []).append(job)
             state["active_job"] = None
             state["retry_session"] = None
@@ -14692,16 +14720,20 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         if handled_failure:
             if retry_attempt is not None and state is not None:
                 # The attempt already persisted a containment/source failure.
-                # Close the reservation so recovery does not re-reserve it; it
-                # is not a retry-budget failure because reconciliation, not a
-                # redispatch, is the supported next step.
-                record_stage_attempt_outcome(
-                    state, retry_attempt, outcome="failed",
-                    failure_class="deterministic",
-                    reason_code="containment_or_source_failure",
-                    job_id=job_id, stopped=False, source_intact=False,
-                    budgeted=False)
-                save(run_dir, state)
+                # A proven-stopped, blocked attempt is closed as incomplete and
+                # deterministic; an uncertain ownership record stays open so
+                # reconcile can bind the exact stop evidence before closure.
+                if job.get("status") == "blocked":
+                    record_stage_attempt_outcome(
+                        state, retry_attempt, outcome="failed",
+                        failure_class="deterministic",
+                        reason_code="containment_or_source_failure",
+                        job_id=job_id, stopped=True, source_intact=False,
+                        budgeted=False, attempt_state="incomplete")
+                    save(run_dir, state)
+                else:
+                    retry_attempt["attempt_state"] = "dispatched"
+                    save(run_dir, state)
             raise
         prelaunch_transport = (isinstance(exc, OSError)
                                and getattr(exc, "errno", None) == errno.E2BIG)
@@ -14871,13 +14903,30 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                                   "failure_class": "deterministic",
                                   "reason_code": "containment_or_authority_failure",
                                   "budgeted": False}
-            record_stage_attempt_outcome(
-                state, retry_attempt, outcome=classification["outcome"],
-                failure_class=classification["failure_class"],
-                reason_code=classification["reason_code"], job_id=job_id,
-                stopped=stopped,
-                source_intact=not bool(job.get("source_mutation")),
-                budgeted=classification["budgeted"])
+            spawned_child = bool(spawn_attempted and proc is not None)
+            if not spawned_child:
+                # The exec boundary refused before any child existed: this is a
+                # verified prelaunch refusal, not a paid failed attempt.
+                attempt_state = "refused_prelaunch"
+            elif stopped is True:
+                attempt_state = "incomplete"
+            else:
+                attempt_state = "unresolved"
+            if attempt_state == "unresolved":
+                # Ownership is not proven stopped.  Keep the reservation open
+                # so reconcile binds exact stop/source evidence before closing.
+                retry_attempt["attempt_state"] = "dispatched"
+                retry_attempt["reason_code"] = classification["reason_code"]
+                save(run_dir, state)
+            else:
+                record_stage_attempt_outcome(
+                    state, retry_attempt, outcome=classification["outcome"],
+                    failure_class=classification["failure_class"],
+                    reason_code=classification["reason_code"], job_id=job_id,
+                    stopped=stopped,
+                    source_intact=not bool(job.get("source_mutation")),
+                    budgeted=classification["budgeted"],
+                    attempt_state=attempt_state)
         if state is not None:
             state.setdefault("failed_jobs", []).append(job)
             # Clear active identity only when the relevant execution is proven
@@ -14940,33 +14989,199 @@ def _compose_image_identity(value):
 
 
 def _compose_run_image_id(project, prefix, service, image, timeout=30):
-    """Resolve the actual image identity a ``compose run`` will execute.
+    """Resolve the immutable image id of the service's configured image.
 
-    ``compose images -q`` covers a running/created service; ``docker image
-    inspect`` covers an image that Compose resolved from config.  Failure to
-    prove an id stays ``None`` so acceptance rejects the evidence instead of
-    trusting the config string.
+    ``compose images -q`` lists already-created containers, not the one-off
+    container ``compose run`` will create.  It therefore cannot prove what a
+    run executes and is deliberately not consulted.  A literal service image is
+    inspected for its immutable id; a build-only service stays ``None`` until
+    :func:`finalize_docker_source` binds the actual one-off container.
     """
+    if not image:
+        return None
     try:
-        images = subprocess.run(
-            ["docker", "compose", *prefix, "images", "-q", service],
+        inspected = subprocess.run(
+            ["docker", "image", "inspect", "-f", "{{.Id}}", image],
             cwd=project, capture_output=True, text=True, timeout=timeout,
             check=False)
-        resolved = _compose_image_identity(images.stdout)
-        if resolved:
-            return resolved
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    if image:
-        try:
-            inspected = subprocess.run(
-                ["docker", "image", "inspect", "-f", "{{.Id}}", image],
-                cwd=project, capture_output=True, text=True, timeout=timeout,
-                check=False)
-            return _compose_image_identity(inspected.stdout)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        if inspected.returncode != 0:
             return None
-    return None
+        return _compose_image_identity(inspected.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _compose_container_ids(project, prefix, timeout=30):
+    """Container ids belonging to this exact Compose project, or None."""
+    try:
+        result = subprocess.run(
+            ["docker", "compose", *prefix, "ps", "-aq"],
+            cwd=project, capture_output=True, text=True, timeout=timeout,
+            check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def _docker_container_binding(container_id, timeout=30):
+    """Inspect one actual container's immutable image and execution context."""
+    if not container_id:
+        return None
+    try:
+        info = subprocess.run(
+            ["docker", "inspect", "-f", "{{json .}}", container_id],
+            capture_output=True, text=True, timeout=timeout, check=False)
+        if info.returncode != 0:
+            return None
+        data = json.loads(info.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    config = data.get("Config") or {}
+    state_value = data.get("State") or {}
+    return {
+        "container_id": data.get("Id"),
+        "container_name": str(data.get("Name") or "").lstrip("/") or None,
+        "image_id": _compose_image_identity(data.get("Image")),
+        "image": config.get("Image"),
+        "working_dir": config.get("WorkingDir"),
+        "user": config.get("User"),
+        "entrypoint": config.get("Entrypoint"),
+        "environment_keys": sorted({
+            item.split("=", 1)[0] for item in config.get("Env") or []
+            if "=" in item}),
+        "mounts": data.get("Mounts") or [],
+        "labels": config.get("Labels") or {},
+        "status": state_value.get("Status"),
+    }
+
+
+def _matching_source_mounts(mounts, project):
+    project_resolved = Path(project).resolve()
+    matching = []
+    for item in mounts or []:
+        if not isinstance(item, dict):
+            continue
+        source = item.get("Source")
+        if str(item.get("Type") or "").lower() == "bind" and source:
+            try:
+                path = Path(source).resolve()
+            except (OSError, ValueError):
+                continue
+            if path == project_resolved:
+                matching.append({"source": str(path),
+                                 "container": item.get("Destination"),
+                                 "read_only": item.get("ReadOnly", False)})
+    return matching
+
+
+def _docker_binding_failure(proof, reason):
+    result = dict(proof or {})
+    result.update({"attested": False, "binding_error": reason,
+                   "pending_container_binding": False})
+    result.pop("container_binding", None)
+    return result
+
+
+def finalize_docker_source(proof, project, timeout=30):
+    """Bind a completed ``compose run`` to the exact one-off container it made.
+
+    The actual container must still be observable after the check.  Its
+    immutable image id, resolved image reference, effective working directory
+    and checkout bind mount are recorded.  A ``--rm`` run, a missing/ambiguous
+    container, or an image identity that differs from the service the config
+    resolved is unverifiable and stays unattested so acceptance refuses it.
+    """
+    if not isinstance(proof, dict) or proof.get("kind") != "compose-run":
+        return proof
+    prefix = [str(item) for item in proof.get("probe_prefix") or []]
+    before = {str(item) for item in proof.get("containers_before") or []}
+    current = _compose_container_ids(project, prefix, timeout=timeout)
+    if current is None:
+        return _docker_binding_failure(
+            proof, "the Compose project container list could not be observed")
+    created = [item for item in current if item not in before]
+    if not created:
+        return _docker_binding_failure(
+            proof,
+            "the actual one-off container is not observable; compose run --rm "
+            "and external container changes cannot be attested")
+    bindings = [item for item in (
+        _docker_container_binding(cid, timeout=timeout) for cid in created)
+        if isinstance(item, dict)]
+    service = proof.get("service")
+    one_off = [
+        item for item in bindings
+        if (item.get("labels") or {}).get("com.docker.compose.service") == service
+        and str((item.get("labels") or {}).get(
+            "com.docker.compose.oneoff") or "").casefold() in {"true", "1"}]
+    if len(one_off) == 1:
+        binding = one_off[0]
+    elif len(bindings) == 1:
+        binding = bindings[0]
+    else:
+        return _docker_binding_failure(
+            proof,
+            "the actual one-off container is not uniquely observable "
+            f"({len(created)} new container(s)); compose run --rm and external "
+            "container changes cannot be attested")
+    if binding is None or not binding.get("image_id"):
+        return _docker_binding_failure(
+            proof, "the actual one-off container image identity could not be inspected")
+    service_image_id = proof.get("service_image_id")
+    if service_image_id and binding["image_id"] != service_image_id:
+        return _docker_binding_failure(
+            proof,
+            "the actual one-off container image identity differs from the "
+            "service image resolved from config")
+    if not service_image_id and not proof.get("build"):
+        return _docker_binding_failure(
+            proof, "the service image identity could not be resolved before execution")
+    matching = _matching_source_mounts(binding.get("mounts"), project)
+    if not matching:
+        return _docker_binding_failure(
+            proof, "the actual one-off container does not bind the checkout root")
+    working = proof.get("working_dir") or binding.get("working_dir")
+    if not working or not any(
+            working == item["container"]
+            or working.startswith(str(item["container"] or "").rstrip("/") + "/")
+            for item in matching):
+        return _docker_binding_failure(
+            proof, "the actual one-off container working directory is outside "
+                   "the checkout bind mount")
+    source_mount = matching[0]
+    result = dict(proof)
+    result.update({
+        "attested": True, "container_id": binding["container_id"],
+        "container_name": binding["container_name"],
+        "image_id": binding["image_id"],
+        "image": binding.get("image") or proof.get("image"),
+        "service_image_id": service_image_id or binding["image_id"],
+        "working_dir": working, "matching_mounts": matching,
+        "source_mount": source_mount,
+        "container_binding": {
+            "container_id": binding["container_id"],
+            "container_name": binding["container_name"],
+            "image_id": binding["image_id"], "image": binding.get("image"),
+            "working_dir": binding.get("working_dir"),
+            "status": binding.get("status"),
+            "observed_mounts": len(binding.get("mounts") or []),
+        },
+        "execution_context": {
+            "project": str(Path(project).resolve()), "service": proof.get("service"),
+            "operation": "run", "compose_project": proof.get("compose_project"),
+            "compose_files": list(proof.get("compose_files") or []),
+            "working_dir": working, "image": binding.get("image"),
+            "image_id": binding["image_id"],
+            "service_image_id": service_image_id or binding["image_id"],
+            "container_id": binding["container_id"],
+            "container_name": binding["container_name"]},
+    })
+    result.pop("pending_container_binding", None)
+    return result
 
 
 def _docker_evidence_problem(command, project):
@@ -14992,6 +15207,25 @@ def _docker_evidence_problem(command, project):
         return "Compose evidence has no bound execution context"
     if context.get("image_id") != proof.get("image_id"):
         return "Compose execution-context image identity disagrees with the proof"
+    container_id = proof.get("container_id")
+    if not container_id:
+        return ("Compose evidence does not identify the actual attempted "
+                "container")
+    if context.get("container_id") != container_id:
+        return ("Compose execution-context container identity disagrees with "
+                "the proof")
+    if context.get("operation") == "run":
+        # A compose-run proof is valid only when the actual one-off container's
+        # immutable image matches the service image resolved from config.
+        service_image_id = proof.get("service_image_id")
+        if not service_image_id:
+            return "Compose run evidence has no resolved service image identity"
+        if proof.get("image_id") != service_image_id:
+            return ("Compose run actual image identity differs from the "
+                    "service image identity")
+        if context.get("service_image_id") != service_image_id:
+            return ("Compose execution context does not bind the resolved "
+                    "service image identity")
     source = (proof.get("source_mount") or {}).get("source") or proof.get("source")
     if not source:
         return "Compose evidence does not identify the effective source mount"
@@ -15001,6 +15235,9 @@ def _docker_evidence_problem(command, project):
                 return "Compose evidence source mount is not the current checkout"
         except (OSError, ValueError):
             return "Compose evidence source mount cannot be resolved"
+    working = proof.get("working_dir")
+    if not working or context.get("working_dir") != working:
+        return ("Compose evidence does not bind the effective working directory")
     service = proof.get("service")
     if not service or context.get("service") != service:
         return "Compose evidence service/context is inconsistent"
@@ -15077,6 +15314,9 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
     working = working_override
     image = None
     image_id = None
+    service_image_id = None
+    container_id = None
+    containers_before = None
     build = None
     user = None
     entrypoint = None
@@ -15090,13 +15330,15 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
         cid = ps.stdout.strip().splitlines()
         if not cid:
             raise RuntimeError(f"No running container for {service}")
-        info = subprocess.run(["docker", "inspect", "-f", "{{json .}}", cid[0]],
+        container_id = cid[0]
+        info = subprocess.run(["docker", "inspect", "-f", "{{json .}}", container_id],
                               capture_output=True, text=True, timeout=timeout, check=True)
         inspector = json.loads(info.stdout)
         mounts = inspector.get("Mounts", [])
         working = working or inspector.get("Config", {}).get("WorkingDir")
         image = inspector.get("Config", {}).get("Image")
-        image_id = inspector.get("Image")
+        image_id = _compose_image_identity(inspector.get("Image"))
+        service_image_id = image_id
         user = inspector.get("Config", {}).get("User")
         entrypoint = inspector.get("Config", {}).get("Entrypoint")
         environment_keys = sorted({item.split("=", 1)[0] for item in
@@ -15113,8 +15355,16 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
         entrypoint = svc.get("entrypoint")
         environment_keys = sorted((svc.get("environment") or {}).keys())
         compose_project = config_data.get("name") or compose_project
-        image_id = _compose_run_image_id(project, prefix, service, image,
-                                         timeout=timeout)
+        # Snapshot the project's containers before the one-off run so the
+        # post-execution check can identify the exact container it created.
+        containers_before = _compose_container_ids(project, prefix,
+                                                   timeout=timeout)
+        if containers_before is None:
+            raise RuntimeError(
+                f"Cannot observe the Compose project containers for {service}; "
+                "refusing unattested Docker evidence")
+        service_image_id = _compose_run_image_id(project, prefix, service, image,
+                                                 timeout=timeout)
         build_value = svc.get("build")
         if isinstance(build_value, str):
             build = {"context": build_value}
@@ -15161,9 +15411,20 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
             "or pass --workdir to the verification command."
         )
     source_mount = matching[0] if matching else None
-    return {"kind": f"compose-{op}", "attested": True, "service": service,
+    # ``compose run`` has not created its one-off container yet, so only the
+    # config-side expectation is known here.  finalize_docker_source() must bind
+    # the actual container and immutable image after execution; until then the
+    # proof is not attestable.
+    attested = op == "exec"
+    return {"kind": f"compose-{op}", "attested": attested,
+            "pending_container_binding": op == "run",
+            "service": service,
             "matching_mounts": matching, "compose_project": compose_project,
-            "compose_files": compose_files, "image": image, "image_id": image_id,
+            "compose_files": compose_files, "image": image,
+            "image_id": image_id, "service_image_id": service_image_id,
+            "container_id": container_id,
+            "containers_before": containers_before,
+            "probe_prefix": prefix,
             "build": build, "user": user, "entrypoint": entrypoint,
             "entrypoint_role": ("service_config" if entrypoint else "image_default"),
             "environment_keys": environment_keys,
@@ -15176,7 +15437,9 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
                 "project": str(project_resolved), "service": service,
                 "operation": op, "compose_project": compose_project,
                 "compose_files": compose_files, "working_dir": working,
-                "image": image, "image_id": image_id}}
+                "image": image, "image_id": image_id,
+                "service_image_id": service_image_id,
+                "container_id": container_id}}
 
 
 def _check_token_processes(token):
@@ -15559,6 +15822,18 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                                   "or are otherwise hidden from /proc are not detectable here; "
                                   "this is not an OS sandbox.")}
         evidence.setdefault("containment", []).append(containment)
+        if (cfg["verification"].get("require_docker_source_proof")
+                and isinstance(mounts, dict)
+                and mounts.get("kind") == "compose-run"):
+            # Bind the actual one-off container after it has run; a removed,
+            # ambiguous or differently-imaged container is unverifiable.
+            mounts = finalize_docker_source(mounts, project)
+            if not mounts.get("attested"):
+                evidence["passed"] = False
+                evidence["error"] = (
+                    "Docker verification evidence could not be bound to the "
+                    "actual one-off container: "
+                    + str(mounts.get("binding_error") or "unattested"))
         try:
             log_bytes = logpath.stat().st_size
             log_digest = _sha256_file(logpath)
@@ -25771,6 +26046,13 @@ def recover_finished_dispatch(run_dir, state):
     state.setdefault("completed_jobs", []).append(job)
     state["active_job"] = None
     state["retry_session"] = None
+    # The lost supervisor left a dispatched reservation.  Its exact durable
+    # result is now recovered, so close the attempt as a recovered completion;
+    # this consumes no retry budget and permits no duplicate paid call.
+    close_retry_attempt(
+        state, job_id=job.get("id"), outcome="complete",
+        reason_code="recovered_result", budgeted=False,
+        stopped=True, source_intact=True, attempt_state="recovered")
     save(run_dir, state)
     return True
 
@@ -28519,31 +28801,36 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                 and (retry_verification or reconcile_target)):
             raise RuntimeError("Run is not in uncertain state")
         lane_targets = _uncertain_parallel_lane_ids(state)
+        pending_key, pending_attempt = _pending_retry_attempt(state)
         if (not state.get("active_job") and not state.get("active_check")
                 and not lane_targets):
-            # Marker-only and legacy/missing-launch interruptions have no
-            # active identity to inspect.  Reconcile only after positive proof
-            # that no marked process remains: the survivor being gone is the
-            # proof, and it never licenses signalling a reused PID.
-            survivors = _state_containment_survivors(state, state.get("id"))
-            if survivors:
-                raise RuntimeError(
-                    "No active job/check identity, but marked run process(es) remain: "
-                    + ", ".join(str(item["pid"]) for item in survivors)
-                    + "; inspect/terminate them before reconciliation")
-            state.setdefault("reconciliations", []).append({
-                "at": now(), "mode": "marker_only_absent_identity",
-                "actor": _operator_actor(),
-                "survivors_observed": [],
-                "result": "no marked process remains"})
-            state["status"] = "paused"
-            state["pause_reason"] = (
-                "Reconciled a marker-only/legacy interruption after proving no "
-                "marked process remains; resume explicitly.")
-            save(folder, state)
-            journal_event(folder, state, "reconciled_marker_only",
-                          survivors=[])
-            return True
+            if pending_attempt is None:
+                # Marker-only and legacy/missing-launch interruptions have no
+                # active identity to inspect.  Reconcile only after positive
+                # proof that no marked process remains: the survivor being gone
+                # is the proof, and it never licenses signalling a reused PID.
+                survivors = _state_containment_survivors(state, state.get("id"))
+                if survivors:
+                    raise RuntimeError(
+                        "No active job/check identity, but marked run process(es) remain: "
+                        + ", ".join(str(item["pid"]) for item in survivors)
+                        + "; inspect/terminate them before reconciliation")
+                state.setdefault("reconciliations", []).append({
+                    "at": now(), "mode": "marker_only_absent_identity",
+                    "actor": _operator_actor(),
+                    "survivors_observed": [],
+                    "result": "no marked process remains"})
+                state["status"] = "paused"
+                state["pause_reason"] = (
+                    "Reconciled a marker-only/legacy interruption after proving no "
+                    "marked process remains; resume explicitly.")
+                save(folder, state)
+                journal_event(folder, state, "reconciled_marker_only",
+                              survivors=[])
+                return True
+            # A reserved-but-dispatched attempt with no active job/check is
+            # unresolved ownership metadata; fall through so the retry ledger
+            # closes it explicitly instead of stranding every later dispatch.
         if (state["status"] == "running" and not retry_verification
                 and state.get("active_job")
                 and _finished_dispatch_recovery_ready(folder, state)):
@@ -28683,6 +28970,63 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             failures = state.setdefault("failed_jobs", [])
             if not any(job.get("id") == reconciled_job.get("id") for job in failures):
                 failures.append({**reconciled_job, "status": "reconciled_incomplete"})
+        # Close the exact retry reservation with this reconciliation.  A lost
+        # supervisor may have left a dispatched attempt pending; clearing the
+        # active job without typing its outcome would strand every later
+        # dispatch on attempt_pending_recovery.
+        reconciled_attempt = None
+        if isinstance(pending_attempt, dict):
+            if (not reconciled_job
+                    or pending_attempt.get("job_id") == reconciled_job.get("id")):
+                reconciled_attempt = pending_attempt
+        if reconciled_attempt is None and reconciled_job:
+            _key, _boundary, reconciled_attempt = _find_retry_attempt(
+                state, job_id=reconciled_job.get("id"))
+        if isinstance(reconciled_attempt, dict):
+            reconciled_job_id = (reconciled_job.get("id")
+                                 if isinstance(reconciled_job, dict) else None)
+            completed = bool(reconciled_job_id) and any(
+                isinstance(item, dict)
+                and item.get("id") == reconciled_job_id
+                for item in state.get("completed_jobs") or [])
+            if completed:
+                close_retry_attempt(
+                    state, attempt=reconciled_attempt, outcome="complete",
+                    reason_code="recovered_result", budgeted=False, stopped=True,
+                    source_intact=True, attempt_state="recovered")
+            elif reconciled_job:
+                mutated = bool(reconciled_job.get("source_mutation")
+                               or reconciled_job.get("permission_blocked"))
+                error = str(reconciled_job.get("error") or "")
+                if mutated:
+                    failure_class = "deterministic"
+                    reason_code = "containment_or_authority_failure"
+                    budgeted = False
+                else:
+                    # Reuse the single failure classifier so an unchanged
+                    # deterministic report/contract error keeps zero automatic
+                    # redispatch after reconciliation too.
+                    classification = classify_dispatch_failure(
+                        RuntimeError(error or "worker exited without a report"),
+                        spawned=True, stopped=True)
+                    failure_class = classification["failure_class"]
+                    reason_code = classification["reason_code"]
+                    budgeted = classification["budgeted"]
+                close_retry_attempt(
+                    state, attempt=reconciled_attempt, outcome="failed",
+                    failure_class=failure_class, reason_code=reason_code,
+                    budgeted=budgeted, stopped=True,
+                    source_intact=not mutated, attempt_state="incomplete")
+            else:
+                # No active job/check owns the dispatched record.  This is
+                # unresolved ownership metadata, not a paid failure: close it
+                # without consuming budget so the operator can reconcile and
+                # then resume deliberately.
+                close_retry_attempt(
+                    state, attempt=reconciled_attempt, outcome="failed",
+                    failure_class=None, reason_code="no_active_job_ownership",
+                    budgeted=False, stopped=None, source_intact=None,
+                    attempt_state="unresolved")
         state["active_job"] = None
         state["active_check"] = None
         # A retry session is only reusable when it belongs to the exact
@@ -29640,6 +29984,64 @@ RETRY_LEDGER_VERSION = 1
 # most one automatic redispatch.  Polling, resume, a new job id or changed
 # wording cannot add to it.
 RETRY_ATTEMPT_BUDGET = 2
+# One typed lifecycle for a reserved attempt.  Outcome remains the durable
+# closure marker for older readers; attempt_state distinguishes a verified
+# prelaunch refusal from a recovered result, a proved-incomplete attempt and
+# unresolved ownership.
+RETRY_ATTEMPT_STATES = frozenset({
+    "reserved", "dispatched", "completed", "refused_prelaunch", "recovered",
+    "incomplete", "unresolved"})
+
+
+def _retry_attempt_state(record):
+    if not isinstance(record, dict):
+        return None
+    attempt_state = record.get("attempt_state")
+    if attempt_state in RETRY_ATTEMPT_STATES:
+        return attempt_state
+    if record.get("outcome") is not None:
+        if record.get("outcome") == "complete":
+            return "completed"
+        if record.get("reason_code") == "prelaunch_failure":
+            return "refused_prelaunch"
+        return "incomplete"
+    return "dispatched" if record.get("dispatched") else "reserved"
+
+
+def _find_retry_attempt(state, *, attempt_id=None, job_id=None,
+                        boundary_key=None):
+    ledger = state.get("retry_ledger") if isinstance(state, dict) else None
+    if not isinstance(ledger, dict):
+        return None, None, None
+    boundaries = ledger.get("boundaries") or {}
+    keys = ([boundary_key] if boundary_key in boundaries else list(boundaries))
+    for key in keys:
+        boundary = boundaries.get(key)
+        if not isinstance(boundary, dict):
+            continue
+        for record in boundary.get("attempts") or []:
+            if not isinstance(record, dict):
+                continue
+            if attempt_id and record.get("attempt_id") == attempt_id:
+                return key, boundary, record
+            if job_id and record.get("job_id") == job_id:
+                return key, boundary, record
+    return None, None, None
+
+
+def _pending_retry_attempt(state):
+    """The current boundary's dispatched attempt without a durable outcome."""
+    if not isinstance(state, dict):
+        return None, None
+    key = retry_boundary_key(state)
+    _key, boundary = _retry_boundary(state)
+    if boundary is None or boundary.get("exhausted"):
+        return None, None
+    for record in boundary.get("attempts") or []:
+        if (isinstance(record, dict) and record.get("outcome") is None
+                and record.get("dispatched")):
+            return key, record
+    return None, None
 
 
 def retry_boundary_key(state, *, phase=None, batch_index=None, lane=None):
@@ -29691,14 +30093,19 @@ def retry_boundary_exhausted(state, *, phase=None, batch_index=None, lane=None):
         state, phase=phase, batch_index=batch_index, lane=lane)
     if boundary is None:
         return None
+    run_id = state.get("id")
+    operator_action = (
+        f"operator: retry-boundary {run_id} --reason "
+        f"\"<material change or scoped recovery>\" "
+        f"--confirm retry-boundary:{run_id}")
     if boundary.get("exhausted"):
         return {"reason_code": "retry_exhausted", "boundary_key": key,
                 "auto_redispatches": boundary.get("auto_redispatches", 0),
                 "attempts": list(boundary.get("attempts") or []),
-                "operator_action": (f"operator: review-retry-boundary "
-                                    f"{state.get('id')}")}
+                "operator_action": operator_action}
     pending = [item for item in boundary.get("attempts") or []
-               if item.get("outcome") is None and item.get("dispatched")]
+               if isinstance(item, dict)
+               and item.get("outcome") is None and item.get("dispatched")]
     if pending:
         return {"reason_code": "attempt_pending_recovery", "boundary_key": key,
                 "recover": pending[-1],
@@ -29730,7 +30137,8 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
     unfinished = [item for item in attempts if item.get("outcome") is None]
     if unfinished:
         last = unfinished[-1]
-        if not last.get("dispatched"):
+        if not last.get("dispatched") or _retry_attempt_state(last) == "reserved":
+            last["attempt_state"] = "reserved"
             last["recovered_at"] = at or now()
             last["recovered_count"] = int(last.get("recovered_count", 0)) + 1
             boundary["updated_at"] = at or now()
@@ -29775,6 +30183,7 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
         "boundary_key": key,
         "failure_class": None,
         "reason_code": "reserved",
+        "attempt_state": "reserved",
         "dispatched": False,
         "job_id": job_id,
         "outcome": None,
@@ -29791,25 +30200,44 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
             "boundary_key": key, "attempt": record, "automatic": automatic}
 
 
-def record_stage_attempt_outcome(state, attempt, *, outcome="complete",
-                                 failure_class=None, reason_code="complete",
-                                 job_id=None, stopped=None, source_intact=None,
-                                 budgeted=None, at=None):
-    """Record the typed outcome of one reserved attempt."""
-    if not isinstance(attempt, dict):
+def close_retry_attempt(state, *, outcome, reason_code="complete",
+                        attempt=None, attempt_id=None, job_id=None,
+                        failure_class=None, attempt_state=None, stopped=None,
+                        source_intact=None, budgeted=None, at=None):
+    """Atomically close exactly one reserved/dispatched attempt.
+
+    This is the single closure path used by genuine completion, verified
+    prelaunch refusal, finish/reconcile recovery and unresolved-ownership
+    disposition.  It is idempotent: a second observer never double-counts a
+    failure or overwrites a recovered result.
+    """
+    if not isinstance(state, dict):
         return None
-    key = attempt.get("boundary_key") or retry_boundary_key(state)
-    ledger = state.get("retry_ledger")
-    boundary = ((ledger.get("boundaries") or {}).get(key)
-                if isinstance(ledger, dict) else None)
-    if not isinstance(boundary, dict):
-        return None
-    record = next((item for item in boundary.get("attempts") or []
-                   if item.get("attempt_id") == attempt.get("attempt_id")), None)
+    boundary_key = None
+    if isinstance(attempt, dict):
+        attempt_id = attempt.get("attempt_id") or attempt_id
+        job_id = attempt.get("job_id") or job_id
+        boundary_key = attempt.get("boundary_key")
+    key, boundary, record = _find_retry_attempt(
+        state, attempt_id=attempt_id, job_id=job_id,
+        boundary_key=boundary_key)
     if record is None:
         return None
+    if record.get("outcome") is not None:
+        # Already closed by another durable path.  Preserve its typed state.
+        record.setdefault("attempt_state", _retry_attempt_state(record))
+        return record
+    if attempt_state not in RETRY_ATTEMPT_STATES:
+        if outcome == "complete":
+            attempt_state = "completed"
+        elif reason_code in {"prelaunch_failure", "transport_too_large",
+                             "no_exec_refusal"}:
+            attempt_state = "refused_prelaunch"
+        else:
+            attempt_state = "incomplete"
     record.update({
         "outcome": outcome,
+        "attempt_state": attempt_state,
         "failure_class": failure_class,
         "reason_code": reason_code,
         "job_id": job_id or record.get("job_id"),
@@ -29837,6 +30265,18 @@ def record_stage_attempt_outcome(state, attempt, *, outcome="complete",
     return record
 
 
+def record_stage_attempt_outcome(state, attempt, *, outcome="complete",
+                                 failure_class=None, reason_code="complete",
+                                 job_id=None, stopped=None, source_intact=None,
+                                 budgeted=None, attempt_state=None, at=None):
+    """Record the typed outcome of one reserved attempt."""
+    return close_retry_attempt(
+        state, attempt=attempt, outcome=outcome, failure_class=failure_class,
+        reason_code=reason_code, job_id=job_id, stopped=stopped,
+        source_intact=source_intact, budgeted=budgeted,
+        attempt_state=attempt_state, at=at)
+
+
 def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
                          reason, actor=None, at=None):
     """Explicit scoped operator resolution: start a fresh boundary.
@@ -29860,6 +30300,12 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
     boundary["reset_at"] = at or now()
     boundary["reset_reason"] = reason.strip()
     boundary["updated_at"] = at or now()
+    ledger = state.get("retry_ledger")
+    if isinstance(ledger, dict):
+        ledger["last_refusal"] = None
+        ledger["last_reset"] = {
+            "at": boundary["reset_at"], "reason": reason.strip(),
+            "actor": history[-1]["actor"], "boundary_key": key}
     return {"ok": True, "boundary_key": key, "boundary": boundary}
 
 
@@ -29929,6 +30375,25 @@ def _decision_payload(state, *, action, reason_code, cls, prerequisites=None,
     }
 
 
+def _typed_source_blocker(state):
+    """Current structured source blocker, or None; no pause-text inference."""
+    if not isinstance(state, dict):
+        return None
+    if isinstance(state.get("source_boundary_conflict"), dict):
+        return "source_boundary_conflict"
+    if isinstance(state.get("source_integrity_failure"), dict):
+        return "source_integrity_failure"
+    if isinstance(state.get("source_mutation"), dict):
+        return "source_mutation"
+    rejection = state.get("preflight_rejection")
+    if isinstance(rejection, dict) and (
+            rejection.get("reason_code") in {
+                "dispatch_binding_changed", "candidate_changed_before_dispatch"}
+            or rejection.get("decision") == "candidate_changed"):
+        return "preflight_rejection"
+    return None
+
+
 def decision_view(state, *, attempt_owner=None):
     """One typed admission/recovery projection shared by every read path.
 
@@ -29949,12 +30414,16 @@ def decision_view(state, *, attempt_owner=None):
                 reason_code="reconcile_uncertain", cls="reconcile",
                 prerequisites=["proven_stopped_execution"],
                 attempt_owner=attempt_owner)
+        run_id = state.get("id")
         return _decision_payload(
             state,
             action=retry.get("operator_action")
-            or f"operator: review-retry-boundary {state.get('id')}",
+            or (f"operator: retry-boundary {run_id} --reason "
+                f"\"<material change or scoped recovery>\" "
+                f"--confirm retry-boundary:{run_id}"),
             reason_code="retry_exhausted", cls="retry_exhausted",
             prerequisites=["operator_review_of_retry_boundary"],
+            capability="interactive_operator_terminal",
             attempt_owner=attempt_owner)
     conflict = None
     if status == "checkout_conflict":
@@ -30018,19 +30487,28 @@ def decision_view(state, *, attempt_owner=None):
             cls="retry_stage", prerequisites=["bounded_cooldown"],
             attempt_owner=attempt_owner)
     if status in {"paused", "blocked", "uncertain"}:
-        pause_reason = str(state.get("pause_reason") or "").casefold()
-        if ("source" in pause_reason
-                and ("changed" in pause_reason or "boundary" in pause_reason
-                     or "drift" in pause_reason)):
+        # Use typed current evidence, never historical pause prose, to decide
+        # whether the source boundary is the blocker.
+        source_blocker = _typed_source_blocker(state)
+        if source_blocker:
             return _decision_payload(
                 state, action=action, reason_code="source_changed",
                 cls="resume", prerequisites=["restore_or_approve_current_source"],
                 attempt_owner=attempt_owner)
         last = _last_retry_failure(state)
         if last and last.get("failure_class") == "deterministic":
+            # An unchanged deterministic failure must not become a runnable
+            # resume loop.  The operator records a material change or an
+            # explicitly scoped boundary reset before another dispatch.
+            run_id = state.get("id")
             return _decision_payload(
-                state, action=action, reason_code="deterministic_error",
-                cls="retry_stage", prerequisites=["material_change_or_operator_resolution"],
+                state,
+                action=(f"operator: retry-boundary {run_id} --reason "
+                        f"\"<material change or scoped recovery>\" "
+                        f"--confirm retry-boundary:{run_id}"),
+                reason_code="deterministic_error", cls="retry_exhausted",
+                prerequisites=["material_change_or_operator_resolution"],
+                capability="interactive_operator_terminal",
                 attempt_owner=attempt_owner)
         if last and last.get("failure_class") in {"transient", "rate_limit"}:
             return _decision_payload(
@@ -30108,6 +30586,11 @@ def next_action_for(state, *, attempt_owner=None):
     conflict = checkout_conflict(state)
     if conflict:
         return "orchestrator_runs"
+    retry = retry_boundary_exhausted(state)
+    if retry:
+        if retry.get("reason_code") == "attempt_pending_recovery":
+            return "orchestrator_reconcile"
+        return retry.get("operator_action") or "orchestrator_reconcile"
     if status == "awaiting_plan_approval":
         # The chat may present and discuss the proposal, but only the protected
         # interactive `approve-plan` path can accept it.  The typed decision in
@@ -33389,6 +33872,44 @@ def reconcile_run(run_id, launch_missing=False, evidence=None):
             "next_action": next_action_for(state), "next": next_stage_preview(state)}
 
 
+def reset_retry_boundary_run(run_id, reason, confirmation=None):
+    """Supported operator resolution for an exhausted/action-blocked boundary.
+
+    The exact boundary (phase, batch/lane, plan revision, amendment epoch) is
+    reset only by an interactive operator with a written reason and the exact
+    typed confirmation.  Correction counters and paid grant consumption are
+    deliberately untouched.
+    """
+    authorization = require_human_operator(
+        "retry-boundary", run_id, confirmation,
+        expected=f"retry-boundary:{run_id}")
+    folder, state = load(run_id)
+    with exclusive(folder):
+        folder, state = load(run_id)
+        if state.get("active_job") or state.get("active_check"):
+            raise RuntimeError(
+                "Reconcile the active dispatch/check before resetting a retry "
+                "boundary")
+        result = reset_retry_boundary(
+            state, reason=reason, actor=authorization.get("actor"))
+        if state.get("status") in {"blocked", "paused", "uncertain"}:
+            state["status"] = "paused"
+            state["pause_reason"] = (
+                "Retry boundary reset by operator: " + reason.strip()
+                + ". Resume when ready; correction and paid-grant accounting "
+                  "remain unchanged.")
+        save(folder, state)
+        journal_event(folder, state, "retry_boundary_reset",
+                      boundary_key=result["boundary_key"],
+                      reason=reason.strip(), actor=authorization.get("actor"))
+        folder, state = load(run_id)
+    return {"ok": True, "run_id": run_id, "status": state["status"],
+            "phase": state["phase"],
+            "boundary_key": result["boundary_key"],
+            "next_action": next_action_for(state),
+            "next": next_stage_preview(state)}
+
+
 def acknowledge_legacy_verification(run_id, reason, acknowledge):
     """Explicit user-executed acknowledgment of legacy verification evidence."""
     _operator_action_allowed("acknowledge-legacy-evidence")
@@ -34794,18 +35315,25 @@ def _check_exception_record(state, argv, project, *, reason, authorized_by,
             argv[0], path=_policy_environment_path()),
         "authorized_by": authorized_by,
         "authorization_kind": "automatic" if automatic else "operator",
+        # Automatic proposals never authorize.  Only an operator confirmation
+        # under the exact run/plan/executable binding may admit the argv.
+        "authorizing": not automatic,
+        "status": ("requires_operator_authorization" if automatic
+                   else "granted"),
         "reason": reason,
         "created_at": now(),
     }
 
 
 def ensure_routine_check_exceptions(state, cfg, project):
-    """Record narrowly scoped exceptions for routine plan checks, once.
+    """Record non-authorizing proposals for routine plan checks, once.
 
     Only checks that (a) are exactly in the current plan, (b) were rejected only
     as an arbitrary script or interpreter string, (c) use a known interpreter,
     and (d) contain no paid/destructive/deployment/credential/network argument
-    are eligible.  Records stay run-scoped and are revalidated before use.
+    are eligible.  The proposal is deliberately **not** authority: the operator
+    must still grant the exact argv with ``authorize-check`` so the run, plan
+    revision, project and executable binding are recorded.
     """
     existing = state.get("check_exceptions")
     records = ([item for item in existing if isinstance(item, dict)]
@@ -34835,9 +35363,9 @@ def ensure_routine_check_exceptions(state, cfg, project):
             continue
         record = _check_exception_record(
             state, argv, project,
-            reason=("Routine non-destructive project check authorised by the "
-                    "supervisor's bounded run-scoped check-exception policy"),
-            authorized_by="supervisor:routine-check-policy", automatic=True)
+            reason=("Routine non-destructive project check proposed for operator "
+                    "authorization; the supervisor cannot grant it automatically"),
+            authorized_by="supervisor:routine-check-proposal", automatic=True)
         records.append(record)
         added.append(record)
         known.add(key)
@@ -34867,6 +35395,10 @@ def run_scoped_check_exception(state, argv, project):
         if not isinstance(record, dict):
             continue
         if record.get("version") != CHECK_EXCEPTION_VERSION:
+            continue
+        if record.get("authorizing") is not True:
+            # A supervisor proposal is not authority.  Historical records
+            # without the explicit binding also fail closed.
             continue
         if record.get("run_id") != state.get("id"):
             continue
@@ -36003,6 +36535,14 @@ def main(argv=None):
     rt.add_argument("run_id")
     rt.add_argument("--reason", required=True)
     rt.add_argument("--acknowledge", required=True)
+    rb = subs.add_parser(
+        "retry-boundary",
+        help="Human-only scoped resolution for an exhausted retry boundary")
+    rb.add_argument("run_id")
+    rb.add_argument("--reason", required=True,
+                    help="Material change or explicit scoped recovery reason")
+    rb.add_argument("--confirm", required=True,
+                    help="Typed confirmation: retry-boundary:<run>")
     cs = subs.add_parser("checkout-status", help="Read-only checkout lease and conflict diagnostics")
     cs.add_argument("--project", required=True)
     cr = subs.add_parser("checkout-recover", help="Clear an orphaned checkout registry record with audit evidence")
@@ -36135,6 +36675,10 @@ def main(argv=None):
         elif opts.command == "retire":
             print(json.dumps(retire_run(opts.run_id, opts.reason, opts.acknowledge),
                              ensure_ascii=False, indent=2))
+        elif opts.command == "retry-boundary":
+            print(json.dumps(reset_retry_boundary_run(
+                opts.run_id, opts.reason, opts.confirm),
+                ensure_ascii=False, indent=2))
         elif opts.command == "models":
             print(json.dumps(model_configuration(opts.run or opts.run_id),
                              ensure_ascii=False, indent=2))

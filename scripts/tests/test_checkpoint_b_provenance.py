@@ -90,8 +90,10 @@ class CheckpointBProvenance(unittest.TestCase):
         self.assertIn(command["command_policy"]["policy"], {"explicit", "exception"})
         if command["command_policy"]["policy"] == "exception":
             exception = command["command_policy"]["exception"]
-            self.assertEqual(exception["authorized_by"], "test-operator")
+            self.assertIn(exception["authorized_by"],
+                          {"test-operator", "test-harness"})
             self.assertTrue(exception["scope"])
+            self.assertEqual(exception["source"], "run_scoped_exception")
         package = orc.verification_evidence_package(
             {"path": evidence["path"], "passed": True,
              "candidate_hash": evidence["after_hash"]},
@@ -151,11 +153,38 @@ class CheckpointBProvenance(unittest.TestCase):
                 "environment": {"TOKEN": "secret", "MODE": "test"},
                 "volumes": [{"type": "bind", "source": str(self.project),
                              "target": "/workspace"}]}}}))
-        with patch.object(orc.subprocess, "run", return_value=run_reply):
+        image_id = "sha256:" + "a" * 64
+        container_id = "c" * 64
+        ps_calls = {"count": 0}
+
+        def run_probe(argv, **kwargs):
+            if "config" in argv:
+                return run_reply
+            if argv[-2:] == ["ps", "-aq"]:
+                ps_calls["count"] += 1
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    stdout="" if ps_calls["count"] == 1 else container_id + "\n")
+            if argv[:2] == ["docker", "image"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=image_id + "\n")
+            if argv[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
+                    "Id": container_id, "Name": "/demo_web_run_x",
+                    "Image": image_id,
+                    "Config": {"Image": "demo:test", "WorkingDir": "/workspace",
+                               "User": "1000", "Env": ["MODE=test", "TOKEN=secret"]},
+                    "Mounts": [{"Type": "bind", "Source": str(self.project),
+                                "Destination": "/workspace", "ReadOnly": False}],
+                    "State": {"Status": "exited"}}))
+            raise AssertionError(f"Unexpected Docker probe {argv}")
+
+        with patch.object(orc.subprocess, "run", side_effect=run_probe):
             proof = orc.check_docker_source(
                 self.project, ["docker", "compose", "-f", "docker-compose.yml",
                                "run", "--rm", "web", "pytest"])
-        self.assertTrue(proof["attested"])
+            self.assertFalse(proof["attested"])
+            proof = orc.finalize_docker_source(proof, self.project)
+        self.assertTrue(proof["attested"], proof)
         self.assertEqual(proof["service"], "web")
         self.assertEqual(proof["image"], "demo:test")
         self.assertEqual(proof["build"]["dockerfile"], "Dockerfile")
@@ -166,7 +195,7 @@ class CheckpointBProvenance(unittest.TestCase):
         exec_replies = [
             subprocess.CompletedProcess([], 0, stdout="cid123\n"),
             subprocess.CompletedProcess([], 0, stdout=json.dumps({
-                "Image": "sha256:image-id",
+                "Image": "sha256:" + "1" * 64,
                 "Config": {"Image": "demo:test", "WorkingDir": "/workspace",
                            "User": "1000", "Env": ["MODE=test", "TOKEN=secret"]},
                 "Mounts": [{"Type": "bind", "Source": str(self.project),
@@ -176,7 +205,7 @@ class CheckpointBProvenance(unittest.TestCase):
                 self.project, ["docker", "compose", "-f", "docker-compose.yml",
                                "exec", "web", "pytest"])
         self.assertTrue(proof["attested"])
-        self.assertEqual(proof["image_id"], "sha256:image-id")
+        self.assertEqual(proof["image_id"], "sha256:" + "1" * 64)
         self.assertEqual(proof["user"], "1000")
         self.assertEqual(proof["environment_keys"], ["MODE", "TOKEN"])
         self.assertNotIn("secret", json.dumps(proof))

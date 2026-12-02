@@ -521,13 +521,25 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["authorization_kind"], "automatic")
         self.assertEqual(records[0]["scope"], "run")
+        # A supervisor proposal is not authority; the operator must grant the
+        # exact argv for this run/plan revision.
+        self.assertFalse(records[0]["authorizing"])
+        self.assertEqual(records[0]["status"],
+                         "requires_operator_authorization")
+        decision = orc.verification_command_policy(
+            argv, self.cfg, project=self.project, state=self.state)
+        self.assertFalse(decision["allowed"], decision)
+        granted = orc._check_exception_record(
+            self.state, argv, self.project, reason="operator grant",
+            authorized_by="operator", automatic=False)
+        self.state["check_exceptions"].append(granted)
         decision = orc.verification_command_policy(
             argv, self.cfg, project=self.project, state=self.state)
         self.assertTrue(decision["allowed"])
         self.assertEqual(decision["exception"]["source"],
                          "run_scoped_exception")
         self.assertEqual(decision["exception"]["argv_sha256"],
-                         records[0]["argv_sha256"])
+                         granted["argv_sha256"])
 
         # Another saved run cannot inherit it.
         other = {"id": "other-run", "project": str(self.project),

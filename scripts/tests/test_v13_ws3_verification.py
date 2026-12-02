@@ -231,22 +231,70 @@ class DockerEvidenceTests(unittest.TestCase):
         service.update(overrides)
         return json.dumps({"name": "demo", "services": {"web": service}})
 
-    def test_compose_run_records_actual_image_id(self):
+    def _compose_runner(self, project, image_id, executed_image_id=None,
+                        container_id="c" * 64):
+        executed_image_id = executed_image_id or image_id
+        ps_calls = {"count": 0}
+
+        def runner(argv, **kwargs):
+            if argv[:2] == ["docker", "compose"] and "config" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=self.compose_config(project))
+            if argv[:2] == ["docker", "compose"] and argv[-2:] == ["ps", "-aq"]:
+                ps_calls["count"] += 1
+                # First observation is the pre-run snapshot; the second sees
+                # exactly the one-off container the run created.
+                stdout = "" if ps_calls["count"] == 1 else container_id + "\n"
+                return subprocess.CompletedProcess(argv, 0, stdout=stdout)
+            if argv[:2] == ["docker", "image"] and "inspect" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout=image_id + "\n")
+            if argv[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
+                    "Id": container_id, "Name": "/demo_web_run_x",
+                    "Image": executed_image_id,
+                    "Config": {"Image": "demo:test", "WorkingDir": "/workspace",
+                               "Env": ["A=1"], "User": ""},
+                    "Mounts": [{"Type": "bind", "Source": str(project),
+                                "Destination": "/workspace", "ReadOnly": False}],
+                    "State": {"Status": "exited"}}))
+            raise AssertionError(f"Unexpected Docker probe {argv}")
+        return runner
+
+    def test_compose_run_binds_the_actual_one_off_container(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
             image_id = "sha256:" + "a" * 64
-            replies = [
-                subprocess.CompletedProcess([], 0, stdout=self.compose_config(project)),
-                subprocess.CompletedProcess([], 0, stdout=image_id + "\n"),
-            ]
-            with patch.object(orc.subprocess, "run", side_effect=replies):
+            with patch.object(orc.subprocess, "run",
+                              side_effect=self._compose_runner(project, image_id)):
                 proof = orc.check_docker_source(
                     project, ["docker", "compose", "run", "--rm", "web", "pytest"])
-            self.assertTrue(proof["attested"])
+                self.assertFalse(proof["attested"])
+                self.assertTrue(proof["pending_container_binding"])
+                proof = orc.finalize_docker_source(proof, project)
+            self.assertTrue(proof["attested"], proof)
             self.assertEqual(proof["image_id"], image_id)
+            self.assertEqual(proof["service_image_id"], image_id)
+            self.assertEqual(proof["container_id"], "c" * 64)
             self.assertEqual(proof["execution_context"]["image_id"], image_id)
+            self.assertEqual(proof["execution_context"]["container_id"], "c" * 64)
+            self.assertEqual(proof["working_dir"], "/workspace")
             self.assertEqual(proof["source_mount"]["source"],
                              str(project.resolve()))
+
+    def test_compose_run_refuses_a_different_executed_image_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            service_image_id = "sha256:" + "a" * 64
+            executed_image_id = "sha256:" + "b" * 64
+            with patch.object(
+                    orc.subprocess, "run",
+                    side_effect=self._compose_runner(
+                        project, service_image_id, executed_image_id)):
+                proof = orc.check_docker_source(
+                    project, ["docker", "compose", "run", "--rm", "web", "pytest"])
+                proof = orc.finalize_docker_source(proof, project)
+            self.assertFalse(proof["attested"])
+            self.assertIn("differs", proof["binding_error"])
 
     def test_attestation_breaking_docker_overrides_are_neither_recipes_nor_attestable(self):
         options = (["--entrypoint", "/bin/sh"], ["-v", "/tmp:/work"],
@@ -299,6 +347,8 @@ class DockerEvidenceTests(unittest.TestCase):
             good = {
                 "kind": "compose-run", "attested": True,
                 "image_id": "sha256:" + "b" * 64,
+                "service_image_id": "sha256:" + "b" * 64,
+                "container_id": "c" * 64, "working_dir": "/workspace",
                 "service": "web", "source": str(project.resolve()),
                 "source_mount": {"source": str(project.resolve()),
                                  "container": "/workspace", "read_only": False},
@@ -306,12 +356,18 @@ class DockerEvidenceTests(unittest.TestCase):
                                      "container": "/workspace",
                                      "read_only": False}],
                 "execution_context": {"operation": "run", "service": "web",
-                                      "image_id": "sha256:" + "b" * 64},
+                                      "image_id": "sha256:" + "b" * 64,
+                                      "service_image_id": "sha256:" + "b" * 64,
+                                      "container_id": "c" * 64,
+                                      "working_dir": "/workspace"},
                 "attestation_overrides": [],
             }
             for label, proof in (
                     ("not_attested", {**good, "attested": False}),
                     ("no_image_id", {**good, "image_id": None}),
+                    ("no_container", {**good, "container_id": None}),
+                    ("wrong_executed_image",
+                     {**good, "image_id": "sha256:" + "d" * 64}),
                     ("override", {**good, "attestation_overrides": ["--user"]})):
                 with self.subTest(label=label):
                     record, snapshot, fingerprint = self._record(project, proof)

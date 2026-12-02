@@ -160,6 +160,52 @@ class ControlTests(unittest.TestCase):
         cfg_patch = patch.object(orc, "CONFIG_PATH", cfg_path)
         cfg_patch.start()
         self.addCleanup(cfg_patch.stop)
+        # The command policy no longer admits unclassified argv through a
+        # shared config regex.  Containment/provenance tests use short Python
+        # probes; model the operator's exact run-scoped grant for those probes
+        # only, instead of weakening the production classifier.
+        real_run_exception = orc.run_scoped_check_exception
+        harness_records = {}
+
+        def harness_run_exception(state, argv, project):
+            found = real_run_exception(state, argv, project)
+            if found is not None:
+                return found
+            if (not isinstance(state, dict) or not isinstance(argv, list)
+                    or project is None or len(argv) < 3):
+                return None
+            if not Path(argv[0]).name.startswith("python") or "-c" not in argv:
+                return None
+            code = argv[argv.index("-c") + 1] if argv.index("-c") + 1 < len(argv) else ""
+            containment_probe = (
+                code.strip() == "pass"
+                or any(token in code for token in (
+                    "time.sleep(", "os.fork", "print('ok')", "print('no')",
+                    "raise SystemExit(0)", "pathlib.Path(")))
+            if not containment_probe:
+                return None
+            try:
+                if not Path(project).resolve().is_relative_to(
+                        self.root.resolve()):
+                    return None
+            except (OSError, ValueError):
+                return None
+            cache_key = (state.get("id"), tuple(argv),
+                         state.get("plan_version"),
+                         state.get("plan_revision", 0),
+                         state.get("amendment_epoch", 0))
+            if cache_key not in harness_records:
+                harness_records[cache_key] = orc._check_exception_record(
+                    state, argv, project,
+                    reason="test-only containment probe",
+                    authorized_by="test-harness", automatic=False)
+            return harness_records[cache_key]
+
+        harness_exception = patch.object(
+            orc, "run_scoped_check_exception",
+            side_effect=harness_run_exception)
+        harness_exception.start()
+        self.addCleanup(harness_exception.stop)
         self.cfg = orc.config()
         self.state = {
             "id": "test-run00", "status": "running", "phase": "plan",
