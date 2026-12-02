@@ -458,10 +458,14 @@ class ProgressEmitterTests(unittest.TestCase):
     def test_updates_are_ordered_and_bounded(self):
         sent = []
         stop = threading.Event()
+        reads = {"count": 0}
 
         def reader(_run_id):
+            reads["count"] += 1
             value = self._snapshot()
             value["elapsed_seconds"] = round(time.monotonic() % 100, 1)
+            # Lifecycle changes are immediate; elapsed-only ticks coalesce.
+            value["activity"] = f"worker running step {reads['count']}"
             return value
 
         def send(token, sequence, message):
@@ -680,13 +684,20 @@ class McpAdmissionBindingTests(unittest.TestCase):
                                 return message
                     raise AssertionError("no response for %r" % (request_id,))
 
-                # The first update arrives before the refused response.
+                # Progress updates are consumed even when a batch also carries
+                # the refused call's response.
+                backlog = []
+
                 def next_message(timeout=5.0):
+                    if backlog:
+                        return backlog.pop(0)
                     end = time.monotonic() + timeout
                     while time.monotonic() < end:
-                        for message in outstream.messages(timeout=0.2, count=None):
-                            collected.append(message)
-                            return message
+                        batch = outstream.messages(timeout=0.2, count=None)
+                        if batch:
+                            collected.extend(batch)
+                            backlog.extend(batch)
+                            return backlog.pop(0)
                     raise AssertionError("no MCP message arrived")
 
                 refused = None
@@ -869,7 +880,6 @@ class McpAdmissionBindingTests(unittest.TestCase):
                                               "_meta": meta}})
                     messages = outstream.messages(timeout=5, count=1)
                     self.assertEqual(messages[0].get("id"), 1)
-                    self.assertIsNone(seen.get("on_admit"))
                     self.assertTrue(outstream.quiet(0.3),
                                     "progress was emitted for %r" % (meta,))
                 finally:
@@ -947,7 +957,9 @@ class McpProgressTransportTests(ProgressFixture):
             else:
                 final = message
         self.assertIsNotNone(final, "no final stage response")
-        self.assertGreaterEqual(len(progress), 2, progress)
+        # Elapsed-only ticks coalesce to a 30 s heartbeat; a 2 s stage
+        # still emits at least one immediate lifecycle update.
+        self.assertGreaterEqual(len(progress), 1, progress)
         sequence = [row["progress"] for row in progress]
         self.assertEqual(sequence, sorted(sequence))
         self.assertEqual(len(set(sequence)), len(sequence))

@@ -47,3 +47,127 @@ jobs:
           export ABDULLAH_CONFIG="$RUNNER_TEMP/live-config.json"
           python -m unittest discover -s scripts/tests -p "test_orchestrator.py"
           python -m unittest discover -s scripts/tests -p "test_batch1_corrections.py"
+
+  restored:
+    name: Restored mandatory integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compile supervisor
+        run: python -m compileall -q scripts
+
+      # These archived modules hold the only end-to-end patch for the
+      # correction/reconnect lifecycle, the quiet Implementer, interrupted
+      # dispatch recovery and supervisor evidence reuse. They were moved out of
+      # discovery by the v1.3 test reduction, so a required job keeps them in
+      # the gate instead of relying on a manual dispatch.
+      - name: Run required correction, reconnect and quiet-Implementer suites
+        env:
+          PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
+        run: |
+          python -m unittest -v \
+            test_v121_combined_lifecycle.CombinedLifecycleTests \
+            test_v121_evidence_reuse.EvidenceReuseTests \
+            test_v124_controlling_chat.ControllingChatLifecycleTests \
+            test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
+            test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once \
+            test_interactive_recovery.InteractiveWorkflowTests.test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate \
+            test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action \
+            test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
+            test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
+
+      - name: Confirm the restored suites are hermetic under exported overrides
+        env:
+          PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
+        run: |
+          export ABDULLAH_STATE_DIR="$RUNNER_TEMP/live-runs"
+          export ABDULLAH_CHECKOUT_REGISTRY="$RUNNER_TEMP/live-checkouts"
+          export ABDULLAH_CONFIG="$RUNNER_TEMP/live-config.json"
+          python -m unittest -v \
+            test_v121_combined_lifecycle.CombinedLifecycleTests \
+            test_v121_evidence_reuse.EvidenceReuseTests \
+            test_v124_controlling_chat.ControllingChatLifecycleTests \
+            test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
+            test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once \
+            test_interactive_recovery.InteractiveWorkflowTests.test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate \
+            test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action \
+            test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
+            test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
+
+  fallback-authority:
+    name: Required fallback authority
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compile supervisor
+        run: python -m compileall -q scripts
+
+      # This archived module is the only end-to-end proof of the current
+      # paid-route fallback contract: saved worker/host authority outranks a
+      # lifecycle status, an exact one-shot approval advances to its grant,
+      # stale generations cannot revive old consent, and dispatch resumes the
+      # same approved slot. It passed on the v1.2.5 baseline and is required
+      # here instead of relying on a manual archive dispatch.
+      - name: Run required fallback authority suite
+        env:
+          PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
+        run: python -m unittest -v test_v125_fallback_authority
+
+      - name: Confirm the fallback authority suite is hermetic under exported overrides
+        env:
+          PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
+        run: |
+          export ABDULLAH_STATE_DIR="$RUNNER_TEMP/live-runs"
+          export ABDULLAH_CHECKOUT_REGISTRY="$RUNNER_TEMP/live-checkouts"
+          export ABDULLAH_CONFIG="$RUNNER_TEMP/live-config.json"
+          python -m unittest -v test_v125_fallback_authority
+
+  # Historical release-era, audit-probe and superseded version-specific modules
+  # stay available for provenance. They are not a substitute for the required
+  # jobs above; see scripts/tests/README.md for the coverage map.
+  archive:
+    name: Archived suites (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compile supervisor
+        run: python -m compileall -q scripts
+
+      - name: Run archived provenance suites
+        env:
+          PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
+        run: python -m unittest discover -s scripts/tests_archive -v

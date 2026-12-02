@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -32,8 +33,22 @@ def make_plan(count=1, checks=None):
 
 
 class AcceptanceIntegrityTests(unittest.TestCase):
-    setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
+
+    def setUp(self):
+        baseline.ControlTests.setUp(self)
+        self.pristine = copy.deepcopy(self.state)
+        # Advance/verification poll with fixed intervals.  The fake model and
+        # supervisor checks are already finite, so removing the sleeps only
+        # shortens the wait; every state assertion below is unchanged.
+        sleeper = patch.object(time, "sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+
+    def next_scenario(self):
+        """Fresh state for another scenario inside one shared test."""
+        self.state = copy.deepcopy(self.pristine)
+        orc.save(self.rundir, self.state)
 
     def install_check(self, name="v31check"):
         bin_dir = self.root / "check-bin"
@@ -84,6 +99,10 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         if binding:
             record = orc.make_decision_binding(self.state, self.project, references)
             orc.atomic_json(jobdir / "decision-binding.json", record)
+        else:
+            # A later scenario reuses this job id; a stale binding would
+            # silently authorise it.
+            (jobdir / "decision-binding.json").unlink(missing_ok=True)
         job = {"id": job_id, "kind": "decision", "role": "architect",
                "status": "complete", "path": str(jobdir),
                "decision_binding": record, "final_snapshot": snapshot}
@@ -96,7 +115,8 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         return {"contract_version": 2, "verdict": value, "reason": "inspected",
                 "inspected": ["app.py"], "correction": "", "dismissed_findings": []}
 
-    def test_single_fast_path_late_check_executable_drift_blocks_completion(self):
+    def test_late_drift_during_strong_decision_blocks_completion(self):
+        # Single-batch fast path: the check executable changes mid-decision.
         check = self.install_check()
         plan = make_plan(1, [[str(check)]])
         self.prepare(plan)
@@ -120,16 +140,17 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         self.assertTrue((self.rundir / "jobs").is_dir())
         self.assertIn("replaced during strong decision", check.read_text())
 
-    def test_multibatch_late_tracked_source_edit_blocks_next_acceptance(self):
+        # Multibatch: a tracked source edit lands mid-decision.
+        self.next_scenario()
         plan = make_plan(2)
         self.prepare(plan)
         original = (self.project / "app.py").read_text()
 
-        def approve(*_args, **_kwargs):
+        def edit(*_args, **_kwargs):
             (self.project / "app.py").write_text(original + "# late architect edit\n")
             return self.verdict()
 
-        with patch.object(orc, "strong_call", side_effect=approve):
+        with patch.object(orc, "strong_call", side_effect=edit):
             orc.advance(self.rundir, self.state, self.cfg)
         self.assertFalse(self.state["accepted_batches"])
         self.assertEqual(self.state["phase"], "verify")
@@ -170,12 +191,15 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         self.assertNotEqual(self.state["verification"]["path"],
                             first_path.get("path"))
 
-    def test_cached_decision_evidence_byte_replacement_is_rejected(self):
+    def test_cached_approval_requires_current_bound_evidence_and_plan(self):
         plan = make_plan(2)
         evidence = self.prepare(plan)
+        prepared = copy.deepcopy(self.state)
+
+        # A cached approval over bytes that were replaced is rejected.
+        original_bytes = Path(evidence["path"]).read_bytes()
         self.add_decision_job(self.verdict(), [self.state["verification"]])
-        path = Path(evidence["path"])
-        path.write_text("\n" + path.read_text())
+        Path(evidence["path"]).write_bytes(b"\n" + original_bytes)
         with patch.object(orc, "strong_call") as strong:
             orc.advance(self.rundir, self.state, self.cfg)
         strong.assert_not_called()
@@ -183,12 +207,38 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         self.assertIsNone(self.state["verification"])
         self.assertEqual(self.state["invalidated_decisions"][-1]["kind"],
                          "acceptance-evidence")
+        Path(evidence["path"]).write_bytes(original_bytes)
 
-    def test_new_verification_record_requires_a_new_decision(self):
-        plan = make_plan(2)
-        self.prepare(plan)
+        # An approval with no decision binding cannot authorize.
+        self.state = copy.deepcopy(prepared)
+        orc.save(self.rundir, self.state)
+        self.add_decision_job(self.verdict(), [self.state["verification"]],
+                              binding=False)
+        with patch.object(orc, "strong_call") as strong:
+            orc.advance(self.rundir, self.state, self.cfg)
+        strong.assert_not_called()
+        self.assertEqual(self.state["phase"], "verify")
+        self.assertIn("binding", self.state["invalidated_decisions"][-1]["reason"])
+
+        # A changed plan invalidates the stored approval.
+        self.state = copy.deepcopy(prepared)
+        orc.save(self.rundir, self.state)
         self.add_decision_job(self.verdict(), [self.state["verification"]])
-        # Same source, but a genuinely new supervisor record.
+        changed = copy.deepcopy(self.state["plan"])
+        changed["invariants"] = ["A different invariant"]
+        self.state["plan"] = changed
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "strong_call") as strong:
+            orc.advance(self.rundir, self.state, self.cfg)
+        strong.assert_not_called()
+        self.assertEqual(self.state["phase"], "verify")
+        self.assertIn("plan content changed",
+                      self.state["invalidated_decisions"][-1]["reason"])
+
+        # Same source, but a genuinely new supervisor record needs a new decision.
+        self.state = copy.deepcopy(prepared)
+        orc.save(self.rundir, self.state)
+        self.add_decision_job(self.verdict(), [self.state["verification"]])
         self.state["check_progress"] = None
         new_evidence = orc.run_checks(self.rundir, self.state, self.cfg,
                                       self.project, plan["batches"][0])
@@ -228,33 +278,8 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         self.assertEqual(self.state["final_verdict"]["verdict"], "approved")
         self.assertTrue(self.state["accepted_batches"][0]["decision_binding"])
 
-    def test_missing_decision_binding_cannot_authorize(self):
-        plan = make_plan(2)
-        self.prepare(plan)
-        self.add_decision_job(self.verdict(), [self.state["verification"]],
-                              binding=False)
-        with patch.object(orc, "strong_call") as strong:
-            orc.advance(self.rundir, self.state, self.cfg)
-        strong.assert_not_called()
-        self.assertEqual(self.state["phase"], "verify")
-        self.assertIn("binding", self.state["invalidated_decisions"][-1]["reason"])
-
-    def test_changed_plan_invalidates_stored_approval(self):
-        plan = make_plan(2)
-        self.prepare(plan)
-        self.add_decision_job(self.verdict(), [self.state["verification"]])
-        changed = copy.deepcopy(self.state["plan"])
-        changed["invariants"] = ["A different invariant"]
-        self.state["plan"] = changed
-        orc.save(self.rundir, self.state)
-        with patch.object(orc, "strong_call") as strong:
-            orc.advance(self.rundir, self.state, self.cfg)
-        strong.assert_not_called()
-        self.assertEqual(self.state["phase"], "verify")
-        self.assertIn("plan content changed",
-                      self.state["invalidated_decisions"][-1]["reason"])
-
-    def test_environment_drift_routes_to_verification_and_checks_run_again(self):
+    def test_drifted_environment_declaration_or_policy_reroutes_to_verification(self):
+        # Environment drift: the record is stale and checks run again.
         plan = make_plan(2)
         evidence = self.prepare(plan)
         with patch.dict(os.environ, {"PYTHONPATH": "/v31/drifted"}):
@@ -271,9 +296,10 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         self.assertNotEqual(state["verification"]["path"], evidence["path"])
         self.assertTrue(Path(state["verification"]["path"]).is_file())
 
-    def test_runtime_declaration_drift_routes_to_verification(self):
+        # Declared runtime input drifted after the decision was recorded.
+        self.next_scenario()
         declaration = self.project / ".abdullah"
-        declaration.mkdir()
+        declaration.mkdir(exist_ok=True)
         declared = self.project / "runtime.conf"
         declared.write_text("MODE=one\n")
         (declaration / "runtime-inputs.json").write_text(json.dumps(
@@ -287,7 +313,8 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         self.assertEqual(self.state["phase"], "verify")
         self.assertIn("stale", self.state["invalidated_decisions"][-1]["reason"].lower())
 
-    def test_configuration_policy_drift_routes_to_verification(self):
+        # Configuration policy drift has the same conservative outcome.
+        self.next_scenario()
         plan = make_plan(2)
         self.prepare(plan)
         config_path = Path(orc.CONFIG_PATH)

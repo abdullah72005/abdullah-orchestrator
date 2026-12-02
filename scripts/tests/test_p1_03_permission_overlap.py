@@ -40,50 +40,37 @@ class OverlapRejectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not restrictive enough"):
             orc.validate_v2_effective_permissions(role, rules)
 
-    def test_later_broad_allow_overriding_earlier_deny_is_rejected(self):
+    def test_appended_allow_or_ask_that_defeats_a_deny_is_rejected(self):
+        cases = (
+            ("*", "*", "allow"),
+            ("read", "*.env", "ask"),
+            ("read", "*.env.*", "ask"),
+            ("read", ".env.production", "ask"),
+        )
         for role in ROLES:
-            with self.subTest(role=role):
-                self.assert_rejected(
-                    role, appended(role, "*", "*", "allow"))
+            for action, resource, effect in cases:
+                with self.subTest(role=role, action=action,
+                                  resource=resource, effect=effect):
+                    self.assert_rejected(
+                        role, appended(role, action, resource, effect))
 
-    def test_read_src_star_overlaps_nested_secret_file(self):
+    def test_read_patterns_overlapping_secrets_are_rejected(self):
+        cases = (
+            ("src/*", "src/.env.secret"),
+            ("src/secret/*", "src/secret/.env"),
+            ("private/*", "private/.env"),
+            ("deep/unenumerated/tree/*", "deep/unenumerated/tree/.env.production"),
+        )
         for role in ROLES:
-            with self.subTest(role=role):
-                rules = appended(role, "read", "src/*")
-                self.assertEqual(
-                    orc.v2_effective_permission(rules, "read", "src/.env.secret"),
-                    "allow")
-                self.assert_rejected(role, rules)
+            for resource, probe in cases:
+                with self.subTest(role=role, resource=resource):
+                    rules = appended(role, "read", resource)
+                    self.assertEqual(
+                        orc.v2_effective_permission(rules, "read", probe), "allow")
+                    self.assertNotIn(probe, orc.V2_SECRET_RESOURCES)
+                    self.assert_rejected(role, rules)
 
-    def test_read_secret_directory_star_overlaps_env(self):
-        for role in ROLES:
-            with self.subTest(role=role):
-                rules = appended(role, "read", "src/secret/*")
-                self.assertEqual(
-                    orc.v2_effective_permission(rules, "read", "src/secret/.env"),
-                    "allow")
-                self.assert_rejected(role, rules)
-
-    def test_read_private_star_overlaps_env(self):
-        for role in ROLES:
-            with self.subTest(role=role):
-                rules = appended(role, "read", "private/*")
-                self.assertEqual(
-                    orc.v2_effective_permission(rules, "read", "private/.env"),
-                    "allow")
-                self.assert_rejected(role, rules)
-
-    def test_nested_secret_at_previously_unenumerated_path_is_rejected(self):
-        path = "deep/unenumerated/tree/.env.production"
-        for role in ROLES:
-            with self.subTest(role=role):
-                rules = appended(role, "read", "deep/unenumerated/tree/*")
-                self.assertEqual(
-                    orc.v2_effective_permission(rules, "read", path), "allow")
-                self.assertNotIn(path, orc.V2_SECRET_RESOURCES)
-                self.assert_rejected(role, rules)
-
-    def test_wildcard_overlap_edge_cases_are_fail_closed(self):
+    def test_wildcard_edge_cases_and_oversized_patterns_fail_closed(self):
         resources = (
             "*env*", "?.env", "**/*.env", "src/**/.env*", "*.env.example.bak",
             "[a-z]*.env", "src/.*",
@@ -92,8 +79,11 @@ class OverlapRejectionTests(unittest.TestCase):
             for role in ROLES:
                 with self.subTest(role=role, resource=resource):
                     self.assert_rejected(role, appended(role, "read", resource))
+        oversized = "a" * 900 + "*"
+        self.assertTrue(orc._v2_glob_overlap(oversized, "*"))
+        self.assert_rejected("explorer", appended("explorer", "read", oversized))
 
-    def test_overlap_prover_only_declares_provable_disjointness(self):
+    def test_glob_overlap_prover_semantics(self):
         self.assertTrue(orc._v2_glob_overlap("*.env", "src/*"))
         self.assertTrue(orc._v2_glob_overlap("?.env", "*.env"))
         self.assertTrue(orc._v2_glob_overlap("a*", "*b"))
@@ -102,29 +92,24 @@ class OverlapRejectionTests(unittest.TestCase):
         self.assertFalse(orc._v2_glob_overlap("src/*.py", "tests/*.py"))
         self.assertFalse(orc._v2_glob_overlap("a*", "b*"))
         self.assertFalse(orc._v2_glob_overlap("?.env", ".env"))
-
-    def test_overlap_prover_models_opencode_optional_trailing_space(self):
         # OpenCode rewrites "git push *" to also match "git push".
         self.assertTrue(orc._v2_glob_overlap("git push *", "git push"))
         self.assertTrue(orc._v2_glob_overlap("git clean *", "git clean"))
         self.assertFalse(orc._v2_glob_overlap("git push *", "git clean"))
 
-    def test_later_ask_overriding_mandatory_deny_is_rejected(self):
-        for role in ROLES:
-            for resource in ("*.env", "*.env.*", ".env.production"):
-                with self.subTest(role=role, resource=resource):
-                    self.assert_rejected(
-                        role, appended(role, "read", resource, "ask"))
-
-    def test_unrecognized_action_names_are_rejected(self):
+    def test_unrecognized_or_malformed_permission_rules_are_rejected(self):
         for role in ROLES:
             for action in ("write", "patch", "task", "list", "future_tool"):
-                with self.subTest(role=role, action=action):
-                    self.assert_rejected(
-                        role, appended(role, action, "*", "allow"))
-                with self.subTest(role=role, action=action, effect="deny"):
-                    self.assert_rejected(
-                        role, appended(role, action, "*", "deny"))
+                for effect in ("allow", "deny"):
+                    with self.subTest(role=role, action=action, effect=effect):
+                        self.assert_rejected(
+                            role, appended(role, action, "*", effect))
+            for rules in (None, [], [{"action": "read"}],
+                          [{"action": "read", "resource": "*",
+                            "effect": "maybe"}]):
+                with self.subTest(role=role, rules=rules):
+                    with self.assertRaises(ValueError):
+                        orc.validate_v2_effective_permissions(role, rules)
 
     def test_dangerous_shell_overlap_is_rejected_without_sample_commands(self):
         cases = (("git push --force*", "git push --force origin main"),
@@ -150,37 +135,17 @@ class OverlapRejectionTests(unittest.TestCase):
         rules[0] = {"action": "*", "resource": "*", "effect": "deny"}
         self.assert_rejected("implementer", rules)
 
-    def test_repo_controlled_oversized_pattern_fails_closed(self):
-        resource = "a" * 900 + "*"
-        self.assertTrue(orc._v2_glob_overlap(resource, "*"))
-        self.assert_rejected("explorer", appended("explorer", "read", resource))
-
-    def test_malformed_or_missing_permissions_are_rejected(self):
-        for role in ROLES:
-            for rules in (None, [], [{"action": "read"}],
-                          [{"action": "read", "resource": "*",
-                            "effect": "maybe"}]):
-                with self.subTest(role=role, rules=rules):
-                    with self.assertRaises(ValueError):
-                        orc.validate_v2_effective_permissions(role, rules)
-
 
 class CompatibilityTests(unittest.TestCase):
-    def test_known_opencode_v227_profiles_are_accepted(self):
+    def test_known_generated_and_hardened_profiles_are_accepted(self):
         for role in ROLES:
-            with self.subTest(role=role):
+            with self.subTest(role=role, case="v2.2.7"):
                 self.assertTrue(orc.validate_v2_effective_permissions(
                     role, genuine_v227(role)))
-
-    def test_generated_profiles_are_accepted(self):
-        for role in ROLES:
-            with self.subTest(role=role):
+            with self.subTest(role=role, case="generated"):
                 self.assertTrue(orc.validate_v2_effective_permissions(
                     role, profile(role)))
-
-    def test_deny_only_hardening_is_accepted(self):
-        for role in ROLES:
-            with self.subTest(role=role):
+            with self.subTest(role=role, case="deny-only-hardening"):
                 rules = profile(role)
                 rules.append({"action": "read", "resource": "*.pem",
                               "effect": "deny"})
@@ -201,47 +166,58 @@ class DoctorProbeTests(unittest.TestCase):
             return orc.probe_opencode_config(Path("/tmp"), role, "v2")
 
     def test_doctor_accepts_only_safe_normalized_output(self):
+        unsafe_rules = (
+            {"action": "read", "resource": "src/*", "effect": "allow"},
+            {"action": "read", "resource": "*.env", "effect": "ask"},
+            {"action": "*", "resource": "*", "effect": "allow"},
+        )
         for role in ROLES:
-            with self.subTest(role=role):
+            with self.subTest(role=role, case="v2.2.7"):
                 self.assertIs(self.probe(role, genuine_v227(role)), True)
+            with self.subTest(role=role, case="generated"):
                 self.assertIs(self.probe(role, profile(role)), True)
-                unsafe = copy.deepcopy(genuine_v227(role))
-                unsafe.append({"action": "read", "resource": "src/*",
-                               "effect": "allow"})
-                self.assertIs(self.probe(role, unsafe), False)
+            for rule in unsafe_rules:
+                with self.subTest(role=role, rule=rule):
+                    unsafe = copy.deepcopy(genuine_v227(role))
+                    unsafe.append(rule)
+                    self.assertIs(self.probe(role, unsafe), False)
 
-    def test_doctor_rejects_malformed_or_missing_normalized_permissions(self):
+    def test_doctor_rejects_malformed_permissions(self):
         for role in ROLES:
-            with self.subTest(role=role, case="missing"):
-                self.assertIs(self.probe(role, None), False)
-            with self.subTest(role=role, case="empty"):
-                self.assertIs(self.probe(role, []), False)
-            with self.subTest(role=role, case="bad-effect"):
-                self.assertIs(self.probe(
-                    role, [{"action": "read", "resource": "*",
-                            "effect": "maybe"}]), False)
-            with self.subTest(role=role, case="unknown-action"):
-                bad = genuine_v227(role)
-                bad.append({"action": "future_tool", "resource": "*",
-                            "effect": "allow"})
-                self.assertIs(self.probe(role, bad), False)
+            cases = (
+                ("missing", None),
+                ("empty", []),
+                ("bad-effect", [{"action": "read", "resource": "*",
+                                 "effect": "maybe"}]),
+                ("unknown-action", genuine_v227(role) + [
+                    {"action": "future_tool", "resource": "*",
+                     "effect": "allow"}]),
+                ("oversized", genuine_v227(role) + [
+                    {"action": "read", "resource": "a" * 900 + "*",
+                     "effect": "allow"}]),
+            )
+            for label, rules in cases:
+                with self.subTest(role=role, case=label):
+                    self.assertIs(self.probe(role, rules), False)
 
-    def test_doctor_rejects_ambiguous_or_malformed_payloads(self):
+    def test_doctor_rejects_ambiguous_payloads_and_wrong_identity(self):
         role = "explorer"
         good = genuine_v227(role)
+        duplicate = {
+            "id": f"abdullah-{role}", "mode": "primary",
+            "system": orc.role_text(role),
+            "description": f"Abdullah {role}, tracked external worker",
+            "permissions": good + [{"action": "read", "resource": "src/*",
+                                    "effect": "allow"}],
+        }
         malformed = (
             json.dumps({"agents": []}),
             json.dumps(["not-an-agent"]),
-            json.dumps([{"id": f"abdullah-{role}", "mode": "primary",
-                         "system": orc.role_text(role),
-                         "description": f"Abdullah {role}, tracked external worker",
-                         "permissions": good},
-                        {"id": f"abdullah-{role}", "mode": "primary",
-                         "system": orc.role_text(role),
-                         "description": f"Abdullah {role}, tracked external worker",
-                         "permissions": good + [{"action": "read",
-                                                 "resource": "src/*",
-                                                 "effect": "allow"}]}]),
+            json.dumps([{
+                "id": f"abdullah-{role}", "mode": "primary",
+                "system": orc.role_text(role),
+                "description": f"Abdullah {role}, tracked external worker",
+                "permissions": good}, duplicate]),
         )
         for payload in malformed:
             with self.subTest(payload=payload[:40]):
@@ -251,32 +227,9 @@ class DoctorProbeTests(unittest.TestCase):
                             [], 0, stdout=payload)):
                     self.assertIs(
                         orc.probe_opencode_config(Path("/tmp"), role, "v2"), False)
-
-    def test_doctor_rejects_wrong_policy_identity(self):
-        role = "explorer"
-        self.assertIs(self.probe(role, genuine_v227(role),
-                                 system="permissive policy"), False)
-        self.assertIs(self.probe(role, genuine_v227(role),
-                                 description="permissive role"), False)
-        self.assertIs(self.probe(role, genuine_v227(role),
-                                 agent_id="abdullah-someone-else"), False)
-
-    def test_doctor_rejects_oversized_pattern_without_crashing(self):
-        role = "explorer"
-        unsafe = genuine_v227(role)
-        unsafe.append({"action": "read", "resource": "a" * 900 + "*",
-                       "effect": "allow"})
-        self.assertIs(self.probe(role, unsafe), False)
-
-    def test_doctor_rejects_later_ask_and_broad_allow(self):
-        for role in ROLES:
-            for rule in ({"action": "read", "resource": "*.env",
-                          "effect": "ask"},
-                         {"action": "*", "resource": "*", "effect": "allow"}):
-                with self.subTest(role=role, rule=rule):
-                    unsafe = copy.deepcopy(genuine_v227(role))
-                    unsafe.append(rule)
-                    self.assertIs(self.probe(role, unsafe), False)
+        self.assertIs(self.probe(role, good, system="permissive policy"), False)
+        self.assertIs(self.probe(role, good, description="permissive role"), False)
+        self.assertIs(self.probe(role, good, agent_id="abdullah-someone-else"), False)
 
 
 if __name__ == "__main__":

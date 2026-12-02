@@ -10,9 +10,7 @@ import copy
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -71,8 +69,8 @@ class AntigravityHostTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
-    # -- routing ---------------------------------------------------------
-    def test_host_validation_is_explicit_and_antigravity_is_opt_in(self):
+    # -- routing and authorization ---------------------------------------
+    def test_host_selection_requires_configured_antigravity_authority(self):
         self.assertIn("antigravity", orc.CONTROLLING_HOSTS)
         with self.assertRaisesRegex(ValueError, "architect.antigravity"):
             orc.model_route(orc.config(), "antigravity", "architect")
@@ -86,8 +84,33 @@ class AntigravityHostTests(unittest.TestCase):
         route = orc.model_route(orc.config(), "codex", "architect")
         self.assertEqual(route["provider"], "codex")
 
+        # Usage billing needs an explicit grant; subscription does not.
+        api_route = {"provider": "antigravity", "model": "m", "effort": "high",
+                     "billing": "api"}
+        verdict = orc.route_preflight("architect", api_route, self.cfg,
+                                      self.project, state=None)
+        self.assertFalse(verdict["ok"])
+        self.assertIn("authorize-route", " ".join(verdict["reasons"]))
+        subscription = dict(api_route, billing="subscription")
+        allowed = orc.route_preflight("architect", subscription, self.cfg,
+                                      self.project, state=None)
+        self.assertTrue(allowed["ok"])
+        self.assertEqual(allowed["classification"], "subscription")
+
+        # A configured Antigravity architect is pinned to High effort.
+        cfg = copy.deepcopy(self.cfg)
+        cfg.setdefault("architect", {})["antigravity"] = {
+            "model": "antigravity-test-model", "effort": "medium",
+            "auth": "subscription"}
+        with patch.object(orc, "config", return_value=cfg):
+            with self.assertRaisesRegex(ValueError, "requires High"):
+                orc.resolve_run_routes(
+                    cfg, "antigravity", self.project,
+                    overrides={"architect": {"effort": "medium"}},
+                    allow_unverified=True)
+
     # -- default changes --------------------------------------------------
-    def test_default_change_is_previewed_atomically_and_backed_up(self):
+    def test_default_change_is_previewed_committed_and_stale_guarded(self):
         original_state = (self.rundir / "state.json").read_bytes()
         original_cfg = orc.CONFIG_PATH.read_bytes()
         preview = orc.preview_default_change(
@@ -123,7 +146,7 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertEqual((self.rundir / "state.json").read_bytes(),
                          original_state)
 
-    def test_default_change_rejects_stale_preview_and_paid_billing(self):
+        # A preview taken before a config edit cannot be applied afterwards.
         preview = orc.preview_default_change(
             "reviewer", {"model": "opencode-go/other-model"})
         cfg = json.loads(orc.CONFIG_PATH.read_text())
@@ -136,6 +159,7 @@ class AntigravityHostTests(unittest.TestCase):
                     "reviewer", {"model": "opencode-go/other-model"},
                     preview["expected_confirmation"])
 
+        # Paid billing is never a silent default change.
         preview = orc.preview_default_change(
             "reviewer", {"model": "opencode-go/other-model", "billing": "api"})
         self.assertTrue(preview["billing_changed"])
@@ -147,7 +171,7 @@ class AntigravityHostTests(unittest.TestCase):
                     {"model": "opencode-go/other-model", "billing": "api"},
                     preview["expected_confirmation"])
 
-    def test_every_agent_marker_blocks_a_model_owned_default_change(self):
+    def test_default_change_rejects_agent_context_non_tty_and_bad_values(self):
         # The boundary must hold for each marker independently; clearing only
         # one leaves the other four as an accidental escape hatch.
         original = orc.CONFIG_PATH.read_bytes()
@@ -170,7 +194,6 @@ class AntigravityHostTests(unittest.TestCase):
                     preview["expected_confirmation"])
         self.assertEqual(orc.CONFIG_PATH.read_bytes(), original)
 
-    def test_default_change_refuses_unsupported_values(self):
         with self.assertRaisesRegex(ValueError, "High"):
             orc.preview_default_change(
                 "architect", {"host": "antigravity", "model": "m",
@@ -190,34 +213,6 @@ class AntigravityHostTests(unittest.TestCase):
             orc.preview_default_change(
                 "implementer", {"model": "opencode-go/other-model",
                                 "provider": "wrong-prefix"})
-
-    def test_antigravity_usage_billing_needs_an_explicit_grant(self):
-        route = {"provider": "antigravity", "model": "m", "effort": "high",
-                 "billing": "api"}
-        verdict = orc.route_preflight("architect", route, self.cfg,
-                                      self.project, state=None)
-        self.assertFalse(verdict["ok"])
-        self.assertIn("authorize-route",
-                      " ".join(verdict["reasons"]))
-        # Subscription classification is configuration-only, never a silent
-        # fallback to a paid API route.
-        subscription = dict(route, billing="subscription")
-        allowed = orc.route_preflight("architect", subscription, self.cfg,
-                                      self.project, state=None)
-        self.assertTrue(allowed["ok"])
-        self.assertEqual(allowed["classification"], "subscription")
-
-    def test_configured_antigravity_architect_must_use_high(self):
-        cfg = copy.deepcopy(self.cfg)
-        cfg.setdefault("architect", {})["antigravity"] = {
-            "model": "antigravity-test-model", "effort": "medium",
-            "auth": "subscription"}
-        with patch.object(orc, "config", return_value=cfg):
-            with self.assertRaisesRegex(ValueError, "requires High"):
-                orc.resolve_run_routes(
-                    cfg, "antigravity", self.project,
-                    overrides={"architect": {"effort": "medium"}},
-                    allow_unverified=True)
 
     def test_antigravity_doctor_never_probes_claude(self):
         fixture = self.root / "agy-bin"
@@ -251,7 +246,7 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertTrue(result["cli_compatible"]["antigravity"])
 
     # -- adapter ---------------------------------------------------------
-    def test_capability_gate_refuses_unverified_arguments(self):
+    def test_cli_command_capability_stdin_and_missing_cli_blockers(self):
         partial = orc.antigravity_capabilities(help_text="--print --model")
         self.assertFalse(partial["available"])
         self.assertIn("--output-format", partial["missing"])
@@ -274,23 +269,10 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertIn("--effort", argv)
         self.assertIn("high", argv)
 
-    def test_missing_cli_is_an_actionable_blocker(self):
-        with patch.object(orc.shutil, "which", return_value=None):
-            caps = orc.antigravity_capabilities()
-            self.assertFalse(caps["available"])
-            self.assertIn("agy", caps["reason"])
-            with self.assertRaisesRegex(RuntimeError, "blocked"):
-                orc.cli_command(
-                    "antigravity", "architect",
-                    {"provider": "antigravity", "model": "m", "effort": "high",
-                     "billing": "subscription"},
-                    "prompt", self.rundir / "plan-probe")
-
-    def test_large_arabic_prompt_travels_on_stdin_only(self):
-        caps = orc.antigravity_capabilities(help_text=ANTIGRAVITY_HELP)
+        # A large Arabic prompt travels on stdin, never on argv.
         prompt = ("اعمل على تنفيذ المهمة بالكامل. " * 400).strip()
         self.assertGreater(len(prompt.encode("utf-8")), 8000)
-        with patch.object(orc, "antigravity_capabilities", return_value=caps):
+        with patch.object(orc, "antigravity_capabilities", return_value=complete):
             command, env, output_format = orc.cli_command(
                 "antigravity", "architect",
                 {"provider": "antigravity", "model": "m", "effort": "high",
@@ -301,6 +283,17 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertFalse(any(prompt in token for token in command))
         self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
         self.assertIsNone(orc.transport_space_error(command, env, prompt=prompt))
+
+        with patch.object(orc.shutil, "which", return_value=None):
+            caps = orc.antigravity_capabilities()
+            self.assertFalse(caps["available"])
+            self.assertIn("agy", caps["reason"])
+            with self.assertRaisesRegex(RuntimeError, "blocked"):
+                orc.cli_command(
+                    "antigravity", "architect",
+                    {"provider": "antigravity", "model": "m", "effort": "high",
+                     "billing": "subscription"},
+                    "prompt", self.rundir / "plan-probe")
 
     def test_antigravity_report_contract(self):
         good = {"type": "result", "session_id": "s1",
@@ -341,7 +334,18 @@ class AntigravityHostTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, code, raw)
 
     # -- model configuration --------------------------------------------
-    def test_configure_models_view_distinguishes_conversation_and_architect(self):
+    def test_model_configuration_view_and_default_hosts(self):
+        cfg = orc.read_json(orc.HERE / "config.example.json")
+        self.assertNotIn("antigravity", cfg.get("architect", {}))
+        orc._validated_config(cfg)
+        with patch.object(orc, "validate_route_metadata",
+                          return_value={"state": "unavailable"}):
+            default_view = orc.model_configuration()
+        self.assertTrue(default_view["roles"]["explorer"]["model"])
+        self.assertFalse(
+            default_view["architect_hosts"]["antigravity"]["configured"])
+        self.assertTrue(default_view["architect_hosts"]["codex"]["configured"])
+
         routes = {
             "architect": {"provider": "codex", "model": "gpt-test",
                           "effort": "high", "billing": "subscription"},
@@ -417,17 +421,39 @@ class AntigravityHostTests(unittest.TestCase):
             "plan_authority": {"plan_version": orc.content_hash(plan),
                                "plan_revision": 2, "amendment_epoch": 0,
                                "approved": False, "source": "architect_plan"}})
+        self.state["consultation_request"] = orc._new_consultation_request(
+            self.state)
         orc.save(self.rundir, self.state)
         return plan
 
-    def test_consultation_accept_needs_no_terminal_command(self):
+    def test_consultation_accept_requires_protected_terminal(self):
         self._awaiting_consultation()
         status = orc.status_run("test-run00")
         self.assertEqual(status["next_action"], "orchestrator_consult")
         self.assertEqual(status["consultation"]["status"], "awaiting_user")
-        with patch.object(orc, "permission_preflight",
-                          return_value={"ok": True, "missing": []}):
-            result = orc.answer_consultation("test-run00", "approve")
+        # A coordinator/model reply over the tool interface carries no consent.
+        with patch.object(orc, "require_human_operator",
+                          side_effect=RuntimeError("no TTY")):
+            refused = orc.answer_consultation("test-run00", "approve")
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["refusal"]["code"],
+                         "human_confirmation_required")
+        folder, state = orc.load("test-run00")
+        self.assertEqual(state["status"], "awaiting_plan_approval")
+        self.assertFalse(state["plan_authority"]["approved"])
+        self.assertEqual(len(state["consultation_discussion"]), 1)
+        # The protected operator path accepts exactly once and stays fresh
+        # until the plan revision actually changes.
+        authorization = {"actor": "operator", "method": "interactive-tty-confirmation"}
+        with patch.object(orc, "require_human_operator",
+                          return_value=authorization), \
+                patch.object(orc, "permission_preflight",
+                             return_value={"ok": True, "missing": []}):
+            result = orc.answer_consultation(
+                "test-run00", "approve",
+                confirmation=orc.plan_approval_challenge(
+                    orc.load("test-run00")[1]))
+        self.assertTrue(result["ok"])
         self.assertEqual(result["decision"], "accept")
         folder, state = orc.load("test-run00")
         self.assertEqual(state["status"], "running")
@@ -435,6 +461,12 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertEqual(state["plan_authority"]["source"],
                          "user_consultation_accept")
         self.assertTrue(state["plan_authority"]["approved"])
+        self.assertFalse(orc.consultation_view(state)["stale"])
+        state["plan_version"] = "a-different-plan"
+        self.assertTrue(orc.consultation_view(state)["stale"])
+        self.assertEqual(orc.consultation_view(state)["status"], "stale")
+        with self.assertRaisesRegex(RuntimeError, "not awaiting"):
+            orc.answer_consultation("test-run00", "approve")
 
     def test_consultation_material_reply_versions_the_plan(self):
         plan = self._awaiting_consultation()
@@ -463,17 +495,6 @@ class AntigravityHostTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not request"):
             orc.answer_consultation("test-run00", "approve")
 
-    def test_answered_consultation_is_stale_after_a_new_plan_revision(self):
-        self._awaiting_consultation()
-        with patch.object(orc, "permission_preflight",
-                          return_value={"ok": True, "missing": []}):
-            orc.answer_consultation("test-run00", "approve")
-        folder, state = orc.load("test-run00")
-        self.assertFalse(orc.consultation_view(state)["stale"])
-        state["plan_version"] = "a-different-plan"
-        self.assertTrue(orc.consultation_view(state)["stale"])
-        self.assertEqual(orc.consultation_view(state)["status"], "stale")
-
     # -- run-scoped check authority --------------------------------------
     def _plan_with_script_check(self):
         script = self.project / "scripts" / "tests" / "local_check.py"
@@ -500,13 +521,25 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["authorization_kind"], "automatic")
         self.assertEqual(records[0]["scope"], "run")
+        # A supervisor proposal is not authority; the operator must grant the
+        # exact argv for this run/plan revision.
+        self.assertFalse(records[0]["authorizing"])
+        self.assertEqual(records[0]["status"],
+                         "requires_operator_authorization")
+        decision = orc.verification_command_policy(
+            argv, self.cfg, project=self.project, state=self.state)
+        self.assertFalse(decision["allowed"], decision)
+        granted = orc._check_exception_record(
+            self.state, argv, self.project, reason="operator grant",
+            authorized_by="operator", automatic=False)
+        self.state["check_exceptions"].append(granted)
         decision = orc.verification_command_policy(
             argv, self.cfg, project=self.project, state=self.state)
         self.assertTrue(decision["allowed"])
         self.assertEqual(decision["exception"]["source"],
                          "run_scoped_exception")
         self.assertEqual(decision["exception"]["argv_sha256"],
-                         records[0]["argv_sha256"])
+                         granted["argv_sha256"])
 
         # Another saved run cannot inherit it.
         other = {"id": "other-run", "project": str(self.project),
@@ -524,7 +557,7 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertIsNone(orc.run_scoped_check_exception(
             self.state, argv, self.root / "elsewhere"))
 
-    def test_manual_check_exception_needs_a_human_terminal(self):
+    def test_explicit_check_exception_honors_operator_and_refuses_danger(self):
         argv, _plan = self._plan_with_script_check()
         token = "check-exception:test-run00:" + orc.content_hash(list(argv))[:12]
         # A model-owned worker context is refused before any state write.
@@ -553,26 +586,24 @@ class AntigravityHostTests(unittest.TestCase):
         _folder, state = orc.load("test-run00")
         self.assertEqual(len(state["check_exceptions"]), 1)
 
-    def test_check_exception_refuses_dangerous_argv(self):
-        for argv in (["git", "push"], ["curl", "https://example.com"],
-                     ["python3", "-c", "print('TOKEN=1')"],
-                     ["npm", "publish"], ["rm", "-rf", "build"]):
-            self.assertIsNotNone(orc._check_exception_refusal(argv), argv)
+        # Dangerous argv can never be excepted, including shell wrappers.
+        for risky in (["git", "push"], ["curl", "https://example.com"],
+                      ["python3", "-c", "print('TOKEN=1')"],
+                      ["npm", "publish"], ["rm", "-rf", "build"]):
+            self.assertIsNotNone(orc._check_exception_refusal(risky), risky)
         self.assertIsNone(orc._check_exception_refusal(
             [sys.executable, "-m", "unittest", "discover"]))
 
-    def test_shell_wrapper_checks_are_never_auto_excepted(self):
-        argv = ["bash", "-c", "python3 -m unittest"]
-        plan = plan_report([argv])
-        self.state.update({"plan": plan,
-                           "plan_version": orc.content_hash(plan),
+        wrapper = ["bash", "-c", "python3 -m unittest"]
+        wrapper_plan = plan_report([wrapper])
+        self.state.update({"plan": wrapper_plan,
+                           "plan_version": orc.content_hash(wrapper_plan),
                            "plan_revision": 1})
-        records = orc.ensure_routine_check_exceptions(
-            self.state, self.cfg, self.project)
-        self.assertEqual(records, [])
+        self.assertEqual(orc.ensure_routine_check_exceptions(
+            self.state, self.cfg, self.project), [])
 
     # -- execution visibility -------------------------------------------
-    def test_environment_line_uses_real_observations(self):
+    def test_status_environment_and_legacy_run_projection(self):
         info = orc.execution_environment(self.project)
         self.assertTrue(info["label"].startswith("Running in "))
         self.assertIn(os.path.realpath(str(self.project)), info["label"])
@@ -585,8 +616,6 @@ class AntigravityHostTests(unittest.TestCase):
         status = orc.status_run("test-run00")
         self.assertEqual(status["execution_environment"]["project"],
                          os.path.realpath(str(self.project)))
-        # Doctor is exercised by its own host-specific test; here only the
-        # environment projection must be status-visible.
         self.assertIn("execution_environment", status)
         # The read-only terminal viewer carries the same line, so a coordinator
         # cannot mislabel a WSL supervisor from a Windows desktop chat.
@@ -597,8 +626,22 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertTrue(lines[0].startswith("run test-run00"))
         self.assertLessEqual(len(lines), 11)
 
-    # -- bounded recovery -------------------------------------------------
-    def test_bounded_recovery_classification_and_stopping_conditions(self):
+        # A pre-upgrade state has none of the new progression/consultation or
+        # exception keys; loading it must still yield a safe next action.
+        legacy = copy.deepcopy(self.state)
+        for key in ("progression", "consultation", "check_exceptions",
+                    "recovery"):
+            legacy.pop(key, None)
+        orc.save(self.rundir, legacy)
+        _folder, loaded = orc.load("test-run00")
+        self.assertNotIn("progression", loaded)
+        legacy_status = orc.status_run("test-run00")
+        self.assertIn("progression", legacy_status)
+        self.assertTrue(legacy_status["progression"]["automatic"])
+        self.assertEqual(legacy_status["execution_environment"]["project"],
+                         os.path.realpath(str(self.project)))
+
+        # Bounded recovery keeps every stopping condition distinct.
         # A live stage is monitored, never re-dispatched.
         self.state.update({"status": "running", "phase": "implement",
                            "active_job": {"status": "running"}})
@@ -634,22 +677,6 @@ class AntigravityHostTests(unittest.TestCase):
             self.assertEqual(orc.recovery_classification(self.state)["class"],
                              "none")
 
-    def test_saved_legacy_run_loads_and_reports_new_surfaces(self):
-        # A pre-upgrade state has none of the new progression/consultation or
-        # exception keys; loading it must still yield a safe next action.
-        legacy = copy.deepcopy(self.state)
-        for key in ("progression", "consultation", "check_exceptions",
-                    "recovery"):
-            legacy.pop(key, None)
-        orc.save(self.rundir, legacy)
-        _folder, loaded = orc.load("test-run00")
-        self.assertNotIn("progression", loaded)
-        status = orc.status_run("test-run00")
-        self.assertIn("progression", status)
-        self.assertTrue(status["progression"]["automatic"])
-        self.assertEqual(status["execution_environment"]["project"],
-                         os.path.realpath(str(self.project)))
-
     def test_dispatched_worker_cannot_start_a_recursive_run(self):
         # The recursion guard fires before config, state, lease or billing.
         with patch.dict(os.environ, {"ABDULLAH_AGENT_CONTEXT": "architect"}), \
@@ -664,17 +691,6 @@ class AntigravityHostTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Recursive supervisor"):
                 orc.create_run(project=self.project, goal="nested", host="codex",
                                skip_doctor=True)
-
-    def test_existing_hosts_remain_usable_without_antigravity(self):
-        cfg = orc.read_json(orc.HERE / "config.example.json")
-        self.assertNotIn("antigravity", cfg.get("architect", {}))
-        orc._validated_config(cfg)
-        with patch.object(orc, "validate_route_metadata",
-                          return_value={"state": "unavailable"}):
-            view = orc.model_configuration()
-        self.assertTrue(view["roles"]["explorer"]["model"])
-        self.assertFalse(view["architect_hosts"]["antigravity"]["configured"])
-        self.assertTrue(view["architect_hosts"]["codex"]["configured"])
 
 
 if __name__ == "__main__":

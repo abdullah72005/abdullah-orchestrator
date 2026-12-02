@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -67,6 +66,10 @@ sys.exit(3)
 '''
 
 
+UNRELATED = {"scope": "user", "type": "stdio", "command": "/usr/bin/other",
+             "args": ["serve"]}
+
+
 class ClaudeSetupTests(unittest.TestCase):
     def setUp(self):
         self.tmp = __import__("tempfile").TemporaryDirectory()
@@ -78,98 +81,84 @@ class ClaudeSetupTests(unittest.TestCase):
         self.fake.write_text(FAKE_CLAUDE)
         self.fake.chmod(0o755)
         self.state = self.root / "claude-state.json"
-        self.state.write_text(json.dumps({"servers": {
-            "unrelated-server": {"scope": "user", "type": "stdio",
-                                 "command": "/usr/bin/other", "args": ["serve"]}},
-            "removed": []}))
+        self.store = self.root / "claude-store.json"
+        self.settings_file = self.root / "claude-settings.json"
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps(
+            {"limits": {"max_stage_seconds": 17_000}}), encoding="utf-8")
+        self.reset_state()
         self.env = {**os.environ, "FAKE_CLAUDE_STATE": str(self.state),
                     "FAKE_CLAUDE_MODE": "normal"}
         self.skill = self.root / "skill"
         (self.skill / "scripts").mkdir(parents=True)
         (self.skill / "scripts/orchestrator.py").write_text("# supervisor\n")
 
+    def reset_state(self):
+        self.state.write_text(json.dumps({"servers": {
+            "unrelated-server": dict(UNRELATED)}, "removed": []}))
+
     def register(self, **kwargs):
         return install_wsl.register_claude(
             cli=str(self.fake), python="/usr/bin/python3",
-            skill=self.skill, env=self.env, **kwargs)
+            skill=self.skill, env=self.env, config_path=self.config,
+            store_path=self.store, settings_path=self.settings_file, **kwargs)
 
     def servers(self):
         return json.loads(self.state.read_text())["servers"]
 
-    def test_fresh_registration_is_user_scoped_stdio_and_preserves_unrelated(self):
+    def register_once(self):
         result = self.register()
         self.assertTrue(result["changed"])
         server = self.servers()["abdullah-orchestrator"]
         self.assertEqual(server["scope"], "user")
         self.assertEqual(server["type"], "stdio")
-        self.assertEqual(server["command"], "/usr/bin/python3")
+        self.assertEqual(server["command"],
+                         str(Path("/usr/bin/python3").resolve()))
         self.assertEqual(server["args"],
                          [str(self.skill / "scripts/orchestrator.py"), "mcp"])
         self.assertIn("unrelated-server", self.servers())
-
-    def test_repeat_registration_is_a_noop(self):
-        self.register()
         before = self.state.read_bytes()
-        result = self.register()
-        self.assertFalse(result["changed"])
-        self.assertEqual(result["state"], "already_registered")
+        again = self.register()
+        self.assertFalse(again["changed"])
+        self.assertEqual(again["state"], "already_registered")
         self.assertEqual(self.state.read_bytes(), before)
+        return result
 
-    def test_conflicting_registration_is_never_overwritten(self):
+    def test_fresh_registration_preserves_unrelated_and_repeat_is_a_noop(self):
+        self.register_once()
+
+    def test_conflicting_scope_is_never_overwritten(self):
+        expected_args = [str(self.skill / "scripts/orchestrator.py"), "mcp"]
+        entry = {"scope": "project", "type": "stdio",
+                 "command": "/usr/bin/python3", "args": expected_args}
         state = json.loads(self.state.read_text())
-        state["servers"]["abdullah-orchestrator"] = {
-            "scope": "user", "type": "stdio", "command": "/usr/bin/python3",
-            "args": ["/some/other/orchestrator.py", "mcp"]}
+        state["servers"]["abdullah-orchestrator"] = entry
         self.state.write_text(json.dumps(state))
         before = self.state.read_bytes()
         with self.assertRaisesRegex(RuntimeError, "conflicting"):
             self.register()
         self.assertEqual(self.state.read_bytes(), before)
-
-    def test_wrong_scope_is_a_conflict(self):
-        state = json.loads(self.state.read_text())
-        state["servers"]["abdullah-orchestrator"] = {
-            "scope": "project", "type": "stdio", "command": "/usr/bin/python3",
-            "args": [str(self.skill / "scripts/orchestrator.py"), "mcp"]}
-        self.state.write_text(json.dumps(state))
-        with self.assertRaisesRegex(RuntimeError, "conflicting"):
-            self.register()
 
     def test_unparsable_and_failed_inspection_are_not_treated_as_missing(self):
-        for mode, pattern in (("malformed", "unparsable"), ("get_error", "without guessing")):
+        for mode, pattern in (("malformed", "unparsable"),
+                              ("get_error", "without guessing")):
             with self.subTest(mode=mode):
+                self.reset_state()
                 self.env["FAKE_CLAUDE_MODE"] = mode
                 before = self.state.read_bytes()
                 with self.assertRaisesRegex(RuntimeError, pattern):
                     self.register()
                 self.assertEqual(self.state.read_bytes(), before)
 
-    def test_missing_cli_reports_actionable_manual_command(self):
+    def test_missing_cli_and_manual_snippets_are_actionable(self):
         with patch.object(install_wsl.shutil, "which", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "Manual command|install it"):
                 install_wsl.register_claude(cli=None, python="/usr/bin/python3",
                                             skill=self.skill, env=self.env)
-
-    def test_add_failure_creates_no_registration(self):
-        self.env["FAKE_CLAUDE_MODE"] = "add_fail"
-        with self.assertRaisesRegex(RuntimeError, "registration failed"):
-            self.register()
-        self.assertNotIn("abdullah-orchestrator", self.servers())
-
-    def test_unverified_add_rolls_back_only_this_invocation(self):
-        self.env["FAKE_CLAUDE_MODE"] = "add_unverified"
-        with self.assertRaisesRegex(RuntimeError, "rollback"):
-            self.register()
-        stored = json.loads(self.state.read_text())
-        self.assertNotIn("abdullah-orchestrator", stored["servers"])
-        self.assertIn("abdullah-orchestrator", stored["removed"])
-        self.assertIn("unrelated-server", stored["servers"])
-
-    def test_manual_snippets_use_separate_real_destinations_and_timeout_path(self):
         alt = self.root / "claude-config"
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(alt)}):
-            snippets = install_wsl.manual_claude_snippets("/usr/bin/python3",
-                                                          self.skill)
+            snippets = install_wsl.manual_claude_snippets(
+                "/usr/bin/python3", self.skill, config_path=self.config)
         self.assertEqual(snippets["settings"]["destination"],
                          str(alt / "settings.json"))
         self.assertEqual(snippets["mcp_server"]["destination"],
@@ -179,7 +168,8 @@ class ClaudeSetupTests(unittest.TestCase):
             ["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"], "0")
         server = snippets["mcp_server"]["content"]["abdullah-orchestrator"]
         self.assertEqual(server["timeout"], 18_000_000)
-        self.assertEqual(server["command"], "/usr/bin/python3")
+        self.assertEqual(server["command"],
+                         str(Path("/usr/bin/python3").resolve()))
         self.assertEqual(server["args"],
                          [str(self.skill / "scripts/orchestrator.py"), "mcp"])
         self.assertIn("mcp add-json", snippets["timeout_command"])
@@ -188,7 +178,21 @@ class ClaudeSetupTests(unittest.TestCase):
                             for step in snippets["merge_steps"]))
         self.assertIn("/mcp", " ".join(snippets["verify"]))
 
-    def test_disposable_settings_and_user_mcp_stores_are_kept_separate(self):
+    def test_failed_and_unverified_add_roll_back_without_touching_other_servers(self):
+        cases = (("add_fail", "registration failed"), ("add_unverified", "rollback"))
+        for mode, pattern in cases:
+            with self.subTest(mode=mode):
+                self.reset_state()
+                self.env["FAKE_CLAUDE_MODE"] = mode
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    self.register()
+                stored = json.loads(self.state.read_text())
+                self.assertNotIn("abdullah-orchestrator", stored["servers"])
+                self.assertIn("unrelated-server", stored["servers"])
+                if mode == "add_unverified":
+                    self.assertIn("abdullah-orchestrator", stored["removed"])
+
+    def test_disposable_settings_and_user_mcp_store_stay_separate(self):
         root = self.root / "disposable-claude"
         settings = root / "settings.json"
         mcp_store = root / ".claude.json"
@@ -198,14 +202,16 @@ class ClaudeSetupTests(unittest.TestCase):
             "unrelated-server": {"type": "stdio", "command": "/usr/bin/other",
                                  "args": ["serve"]}}}))
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(root)}):
-            snippets = install_wsl.manual_claude_snippets("/usr/bin/python3",
-                                                          self.skill)
+            snippets = install_wsl.manual_claude_snippets(
+                "/usr/bin/python3", self.skill, config_path=self.config)
             host = json.loads(settings.read_text())
             host.setdefault("env", {}).update(
                 snippets["settings"]["content"]["env"])
             store = json.loads(mcp_store.read_text())
-            store.setdefault("mcpServers", {}).update(
-                snippets["mcp_server"]["content"])
+            # Merging the same snippet twice is idempotent.
+            for _ in range(2):
+                store.setdefault("mcpServers", {}).update(
+                    snippets["mcp_server"]["content"])
         self.assertEqual(host["theme"], "dark")
         self.assertEqual(host["env"]["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"], "0")
         self.assertNotIn("mcpServers", host)
@@ -215,20 +221,6 @@ class ClaudeSetupTests(unittest.TestCase):
         # The helper never writes the developer's files.
         self.assertIn("unrelated-server", mcp_store.read_text())
         self.assertNotIn("abdullah-orchestrator", settings.read_text())
-
-    def test_repeated_registration_and_manual_merge_are_idempotent(self):
-        self.register()
-        before = self.state.read_bytes()
-        result = self.register()
-        self.assertFalse(result["changed"])
-        self.assertEqual(self.state.read_bytes(), before)
-        snippets = install_wsl.manual_claude_snippets("/usr/bin/python3",
-                                                      self.skill)
-        store = {"mcpServers": {}}
-        store["mcpServers"].update(snippets["mcp_server"]["content"])
-        first = json.dumps(store, sort_keys=True)
-        store["mcpServers"].update(snippets["mcp_server"]["content"])
-        self.assertEqual(json.dumps(store, sort_keys=True), first)
 
 
 if __name__ == "__main__":

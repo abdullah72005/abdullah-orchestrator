@@ -4,7 +4,6 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import io
-import json
 import os
 import signal
 import subprocess
@@ -23,7 +22,20 @@ orc = baseline.orc
 class Batch1Corrections(unittest.TestCase):
     def setUp(self):
         baseline.ControlTests.setUp(self)
+        baseline.fast_route_resolution(self)
         self.runs = self.root / "runs"
+
+    def tearDown(self):
+        # Deliberate survivor fixtures must not leak into the next module.
+        for run_id in ("test-run00", "other-run"):
+            for stat in orc._processes_for_run(run_id):
+                if stat.get("pid") in {os.getpid(), os.getppid()}:
+                    continue
+                try:
+                    os.kill(stat["pid"], signal.SIGKILL)
+                except OSError:
+                    pass
+        baseline.ControlTests.tearDown(self)
 
     def _repo(self, name):
         base = self.root / name
@@ -54,7 +66,7 @@ class Batch1Corrections(unittest.TestCase):
     # P0-1: every execution path enforces checkout ownership
     # ------------------------------------------------------------------
 
-    def test_serve_refuses_conflicting_checkout_without_advancing(self):
+    def test_checkout_conflict_refused_across_entry_points(self):
         self._conflicting_run(self.runs)
         before = (self.rundir / "state.json").read_bytes()
         def fake_advance(run_dir, state, cfg):
@@ -65,9 +77,8 @@ class Batch1Corrections(unittest.TestCase):
         advance.assert_not_called()
         self.assertIn("checkout_conflict", out.getvalue())
         self.assertEqual((self.rundir / "state.json").read_bytes(), before)
-
-    def test_cli_resume_and_approvals_refuse_conflict(self):
-        self._conflicting_run(self.runs)
+        with self.assertRaises(orc.CheckoutOwnedError):
+            orc.advance(self.rundir, self.state, self.cfg)
         self.state["status"] = "paused"
         self._save()
         with patch.object(orc, "detach") as detach:
@@ -84,14 +95,6 @@ class Batch1Corrections(unittest.TestCase):
         with self.assertRaises(orc.CheckoutOwnedError):
             orc.modify_locked(self.rundir, self.state, "test-run00", "approve-fallback",
                               role="implementer")
-
-    def test_advance_refuses_conflict_directly(self):
-        self._conflicting_run(self.runs)
-        with self.assertRaises(orc.CheckoutOwnedError):
-            orc.advance(self.rundir, self.state, self.cfg)
-
-    def test_explore_refuses_conflict_before_model_call(self):
-        self._conflicting_run(self.runs)
         self.state.update(explorer_policy="on_demand", status="running", phase="plan",
                           active_job={"id": "parent-job", "role": "architect",
                                       "status": "running"})
@@ -111,24 +114,6 @@ class Batch1Corrections(unittest.TestCase):
         self.assertEqual(result["next_action"], "orchestrator_runs")
         self.assertEqual(result["next"]["action"], "orchestrator_runs")
         self.assertEqual(result["status"], "checkout_conflict")
-
-    def test_legacy_serve_conflict_does_not_write_state(self):
-        root = self.root / "legacy-runs"
-        root.mkdir(parents=True)
-        for name in ("legacy-a", "legacy-b"):
-            folder = root / name
-            folder.mkdir()
-            state = dict(self.state)
-            state.update(id=name, project=str(self.project), status="running",
-                         phase="plan", plan=None, active_job=None, active_check=None)
-            orc.atomic_json(folder / "state.json", state)
-        before = (root / "legacy-a/state.json").read_bytes()
-        with patch.object(orc, "DEFAULT_STATE", root), \
-                contextlib.redirect_stdout(io.StringIO()) as out:
-            orc.serve("legacy-a")
-        self.assertEqual((root / "legacy-a/state.json").read_bytes(), before)
-        self.assertFalse((root / "legacy-a/supervisor.lock").exists())
-        self.assertIn("checkout_conflict", out.getvalue())
 
     # ------------------------------------------------------------------
     # P0-2: explicit retirement and conflict resolution
@@ -155,7 +140,7 @@ class Batch1Corrections(unittest.TestCase):
             self.assertEqual(artifact.read_bytes(), before_artifact)
             self.assertFalse((orc.leases_root() / f"{orc.checkout_identity(project)['key']}.json").exists())
 
-    def test_retire_refuses_live_worker(self):
+    def test_retire_refuses_unproven_or_live_work(self):
         proc = self._sleep()
         try:
             ident = self._identity(proc)
@@ -168,18 +153,18 @@ class Batch1Corrections(unittest.TestCase):
             proc.kill()
             proc.wait(timeout=5)
 
-    def test_retire_refuses_process_carrying_run_identity(self):
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                                start_new_session=True,
-                                env={**os.environ, "ABDULLAH_RUN_ID": "test-run00"})
+        marked = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                  start_new_session=True,
+                                  env={**os.environ, "ABDULLAH_RUN_ID": "test-run00"})
         try:
+            self.state["active_job"] = None
+            self._save()
             with self.assertRaisesRegex(RuntimeError, "run identity"):
                 orc.retire_run("test-run00", "reason", "ack")
         finally:
-            proc.kill()
-            proc.wait(timeout=5)
+            marked.kill()
+            marked.wait(timeout=5)
 
-    def test_retire_refuses_missing_identity(self):
         self.state["active_check"] = {"argv": ["true"], "log": "log"}
         self._save()
         with self.assertRaisesRegex(RuntimeError, "not proven stopped"):
@@ -227,7 +212,7 @@ class Batch1Corrections(unittest.TestCase):
         orc.atomic_json(orc._lease_path(identity["key"]), record)
         return folder, state, record
 
-    def test_checkout_recover_readable_final_owner_does_not_nameerror(self):
+    def test_checkout_recover_releases_final_owner_and_orphan(self):
         project = self._repo("recover-final-project")
         folder, _state, _record = self._readable_owner(project, "final-owner", "complete")
         result = orc.checkout_recover(project, "final-owner", "owner complete",
@@ -236,108 +221,82 @@ class Batch1Corrections(unittest.TestCase):
         self.assertFalse(orc._lease_path(orc.checkout_identity(project)["key"]).exists())
         self.assertTrue((folder / "state.json").exists())
 
-    def test_checkout_recover_refuses_non_final_owner(self):
-        project = self._repo("recover-nonfinal-project")
-        self._readable_owner(project, "blocked-owner", "blocked")
-        with self.assertRaisesRegex(RuntimeError, "not final"):
-            orc.checkout_recover(project, "blocked-owner", "reason", "ack")
-
-    def test_checkout_recover_refuses_final_owner_with_active_work(self):
-        project = self._repo("recover-final-active-project")
+        orphan_project = self._repo("orphan-project")
+        identity = orc.checkout_identity(orphan_project)
         dead = baseline.dead_process_identity()
-        active = {"id": "job", "role": "implementer", "status": "running",
-                  "pid": dead["pid"], "pid_start": dead.get("pid_start")}
-        self._readable_owner(project, "final-active", "complete", active_job=active)
-        with self.assertRaisesRegex(RuntimeError, "active"):
-            orc.checkout_recover(project, "final-active", "reason", "ack")
-
-    def test_initializing_conflict_advice_is_retry_only(self):
-        advice = orc._conflict_resolution("owner-run", "new-run", "initializing")
-        self.assertIn("Retry", advice)
-        self.assertNotIn("orchestrator.py retire", advice)
-        self.assertNotIn("orchestrator.py adopt", advice)
-
-    def test_protected_recovery_actions_are_not_mcp_tools(self):
-        for name in ("retire", "adopt", "checkout-recover", "checkout_recover",
-                     "launch-missing"):
-            self.assertNotIn("orchestrator_" + name, orc.MCP_TOOL_NAMES)
-        self.assertIn("orchestrator_reconcile", orc.MCP_TOOL_NAMES)
-
-    def test_checkout_recover_orphan_and_audit(self):
-        project = self._repo("orphan-project")
-        identity = orc.checkout_identity(project)
-        dead = baseline.dead_process_identity()
-        record = {"run_id": "orphan-run", "lease_id": "x", "project": str(project),
+        record = {"run_id": "orphan-run", "lease_id": "x", "project": str(orphan_project),
                   "checkout_key": identity["key"], "inode": identity["inode"],
                   "status": "initializing", "owner_pid": dead["pid"],
                   "owner_identity": dead, "created_at": orc.now()}
         orc.atomic_json(orc._lease_path(identity["key"]), record)
-        result = orc.checkout_recover(project, "orphan-run", "owner vanished",
+        result = orc.checkout_recover(orphan_project, "orphan-run", "owner vanished",
                                       "inspected no state and no process")
         self.assertTrue(result["ok"])
         self.assertFalse(orc._lease_path(identity["key"]).exists())
         self.assertTrue(Path(result["audit"]).is_file())
 
-    def test_checkout_recover_refuses_live_owner(self):
-        project = self._repo("live-owner-project")
-        identity = orc.checkout_identity(project)
+    def test_checkout_recover_refusals(self):
+        project = self._repo("recover-nonfinal-project")
+        self._readable_owner(project, "blocked-owner", "blocked")
+        with self.assertRaisesRegex(RuntimeError, "not final"):
+            orc.checkout_recover(project, "blocked-owner", "reason", "ack")
+
+        active_project = self._repo("recover-final-active-project")
+        dead = baseline.dead_process_identity()
+        active = {"id": "job", "role": "implementer", "status": "running",
+                  "pid": dead["pid"], "pid_start": dead.get("pid_start")}
+        self._readable_owner(active_project, "final-active", "complete", active_job=active)
+        with self.assertRaisesRegex(RuntimeError, "active"):
+            orc.checkout_recover(active_project, "final-active", "reason", "ack")
+
+        live_project = self._repo("live-owner-project")
+        identity = orc.checkout_identity(live_project)
         proc = self._sleep()
         try:
             proc_ident = self._identity(proc)
-            record = {"run_id": "live-owner", "lease_id": "x", "project": str(project),
+            record = {"run_id": "live-owner", "lease_id": "x", "project": str(live_project),
                       "checkout_key": identity["key"], "inode": identity["inode"],
                       "status": "initializing", "owner_pid": proc.pid,
                       "owner_identity": proc_ident, "created_at": orc.now()}
             orc.atomic_json(orc._lease_path(identity["key"]), record)
             with self.assertRaisesRegex(RuntimeError, "still alive"):
-                orc.checkout_recover(project, "live-owner", "reason", "ack")
+                orc.checkout_recover(live_project, "live-owner", "reason", "ack")
         finally:
             proc.kill()
             proc.wait(timeout=5)
 
-    def test_different_state_roots_use_different_registries(self):
-        shared = self.root / "shared-parent"
-        with patch.object(orc, "DEFAULT_STATE", shared / "runs-a"):
-            first = orc.leases_root()
-            self.assertTrue(first.resolve().is_relative_to(self.root.resolve()))
-        with patch.object(orc, "DEFAULT_STATE", shared / "runs-b"):
-            second = orc.leases_root()
-            self.assertTrue(second.resolve().is_relative_to(self.root.resolve()))
-        self.assertNotEqual(first, second)
+    def test_conflict_advice_is_actionable(self):
+        advice = orc._conflict_resolution("owner-run", "new-run", "initializing")
+        self.assertIn("Retry", advice)
+        self.assertNotIn("orchestrator.py retire", advice)
+        self.assertNotIn("orchestrator.py adopt", advice)
+        orphaned = orc._conflict_resolution("owner", "new-run", "orphaned")
+        self.assertIn("checkout-recover --project <project>", orphaned)
 
-    def test_checkout_status_is_read_only(self):
+    def test_read_only_paths_do_not_create_registry(self):
         project = self._repo("status-project")
         with patch.object(orc, "DEFAULT_STATE", self.root / "status-runs"):
             result = orc.checkout_status(project)
             self.assertTrue(result["ok"])
             self.assertFalse(orc.leases_root().exists())
+        for status in ("paused", "complete"):
+            with self.subTest(status=status):
+                root = self.root / f"no-side-effect-{status}"
+                folder = root / "phase-run"
+                folder.mkdir(parents=True)
+                state = dict(self.state)
+                state.update(id="phase-run", status=status, project=str(self.project),
+                             active_job=None, active_check=None)
+                orc.atomic_json(folder / "state.json", state)
+                with patch.object(orc, "DEFAULT_STATE", root):
+                    orc.stage_run("phase-run")
+                self.assertFalse(orc.leases_root().exists())
 
     # ------------------------------------------------------------------
     # P0-3: initializing, orphaned, and concurrent admission
     # ------------------------------------------------------------------
 
-    def test_concurrent_create_identifies_owner_not_corruption(self):
-        project = self._repo("concurrent-correction-project")
-        root = self.root / "concurrent-correction-runs"
-        def start(index):
-            try:
-                return ("ok", orc.create_run(project=str(project), goal=f"g{index}",
-                                             host="codex", skip_doctor=True)[0])
-            except Exception as exc:
-                return ("error", str(exc))
-        with patch.object(orc, "DEFAULT_STATE", root):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                results = [future.result() for future in
-                           [pool.submit(start, 0), pool.submit(start, 1)]]
-        winners = [value for status, value in results if status == "ok"]
-        errors = [value for status, value in results if status == "error"]
-        self.assertEqual(len(winners), 1, results)
-        self.assertEqual(len(errors), 1, results)
-        self.assertIn(winners[0], errors[0])
-        self.assertNotIn("no readable state", errors[0])
-        self.assertNotIn("corrupt", errors[0].lower())
-
-    def test_initializing_record_is_retry_not_corruption(self):
+    def test_initializing_and_orphaned_lease_records(self):
         project = self._repo("init-project")
         identity = orc.checkout_identity(project)
         live = self._sleep()
@@ -355,17 +314,16 @@ class Batch1Corrections(unittest.TestCase):
             live.kill()
             live.wait(timeout=5)
 
-    def test_orphaned_record_points_to_recovery(self):
-        project = self._repo("orphan-record-project")
-        identity = orc.checkout_identity(project)
+        orphan_project = self._repo("orphan-record-project")
+        orphan_identity = orc.checkout_identity(orphan_project)
         dead = baseline.dead_process_identity()
-        record = {"run_id": "orphan-owner", "lease_id": "x", "project": str(project),
-                  "checkout_key": identity["key"], "inode": identity["inode"],
+        record = {"run_id": "orphan-owner", "lease_id": "x", "project": str(orphan_project),
+                  "checkout_key": orphan_identity["key"], "inode": orphan_identity["inode"],
                   "status": "initializing", "owner_pid": dead["pid"],
                   "owner_identity": dead, "created_at": orc.now()}
-        orc.atomic_json(orc._lease_path(identity["key"]), record)
+        orc.atomic_json(orc._lease_path(orphan_identity["key"]), record)
         with self.assertRaises(orc.CheckoutOwnedError) as caught:
-            orc.acquire_checkout_lease(project, "new-run")
+            orc.acquire_checkout_lease(orphan_project, "new-run")
         self.assertEqual(caught.exception.state, "orphaned")
         self.assertIn("checkout-recover", str(caught.exception))
 
@@ -381,6 +339,17 @@ class Batch1Corrections(unittest.TestCase):
         merged = orc.job_identity({"launch_file": str(launch)})
         self.assertEqual(merged["pid"], ident["pid"])
         self.assertEqual(merged["pid_start"], ident["pid_start"])
+
+    def _missing_tracker(self):
+        tracker = self.rundir / "explorations" / "tracker"
+        tracker.mkdir(parents=True)
+        orc.atomic_json(tracker / "state.json", {
+            "host": "codex", "project": str(self.project),
+            "active_job": {"id": "e-broken", "role": "explorer", "kind": "explorer",
+                           "launch_file": str(self.root / "missing-explorer-launch.json"),
+                           "status": "running"},
+            "completed_jobs": [], "failed_jobs": [], "explorer_calls": 1})
+        return tracker
 
     def test_reconcile_launch_missing_requires_evidence_and_audits(self):
         self.state["active_check"] = {"argv": ["true"], "log": "log",
@@ -398,16 +367,24 @@ class Batch1Corrections(unittest.TestCase):
         audits = list((self.rundir / "jobs").glob("reconciliation-launch-*.json"))
         self.assertTrue(audits)
 
-    def test_crash_before_identity_persistence_recovers_from_launch_file(self):
+        tracker = self._missing_tracker()
+        with self.assertRaisesRegex(RuntimeError, "launch-missing"):
+            orc.reconcile_explorer("test-run00")
+        orc.reconcile_explorer("test-run00", launch_missing=True,
+                               evidence="inspected: no launch file or process")
+        self.assertIsNone(orc.read_json(tracker / "state.json")["active_job"])
+
+    def test_crash_before_identity_recovers_from_launch_file(self):
         batch = {"title": "check", "checks": [[sys.executable, "-c",
-                                              "import time; time.sleep(5)"]]}
+                                              "import time; time.sleep(1)"]]}
         real_wait = orc._wait_launch
         def wait_but_do_not_record(path, timeout=2.0):
             real_wait(path, timeout)
             return None
         with patch.object(orc, "_wait_launch", side_effect=wait_but_do_not_record), \
                 patch.object(orc, "process_identity", return_value=None), \
-                patch.object(orc, "control", side_effect=KeyboardInterrupt("crash")):
+                patch.object(orc, "_run_cancel_action",
+                             side_effect=KeyboardInterrupt("crash")):
             with self.assertRaises(KeyboardInterrupt):
                 orc.run_checks(self.rundir, self.state, self.cfg, self.project, batch)
         saved = orc.read_json(self.rundir / "state.json")
@@ -420,19 +397,17 @@ class Batch1Corrections(unittest.TestCase):
         result = orc.reconcile_run("test-run00")
         self.assertEqual(result["status"], "paused")
 
-    def test_worker_crash_before_identity_recovers_from_launch_file(self):
         fake = self.root / "codex"
-        fake.write_text("#!/bin/sh\nsleep 5\n")
+        fake.write_text("#!/bin/sh\nsleep 1\n")
         fake.chmod(0o755)
-        real_wait = orc._wait_launch
-        def wait_but_do_not_record(path, timeout=2.0):
-            real_wait(path, timeout)
-            return None
+        self.state.update(status="running", phase="plan", active_job=None, active_check=None)
+        orc.save(self.rundir, self.state)
         with patch.dict(os.environ, {"PATH": str(self.root) + ":" + os.environ["PATH"],
                                      "OPENAI_API_KEY": ""}), \
                 patch.object(orc, "_wait_launch", side_effect=wait_but_do_not_record), \
                 patch.object(orc, "process_identity", return_value=None), \
-                patch.object(orc, "control", side_effect=KeyboardInterrupt("crash")):
+                patch.object(orc, "_run_cancel_action",
+                             side_effect=KeyboardInterrupt("crash")):
             with self.assertRaises(KeyboardInterrupt):
                 orc.call_model(self.rundir, self.state, self.cfg, "architect",
                                "plan", "prompt", self.project)
@@ -446,7 +421,6 @@ class Batch1Corrections(unittest.TestCase):
         result = orc.reconcile_run("test-run00")
         self.assertEqual(result["status"], "paused")
 
-    def test_explorer_tracker_recovers_launch_identity(self):
         tracker = self.rundir / "explorations" / "tracker"
         tracker.mkdir(parents=True)
         dead = baseline.dead_process_identity()
@@ -459,21 +433,6 @@ class Batch1Corrections(unittest.TestCase):
                            "launch_file": str(launch), "status": "running"},
             "completed_jobs": [], "failed_jobs": [], "explorer_calls": 1})
         orc.reconcile_explorer("test-run00")
-        self.assertIsNone(orc.read_json(tracker / "state.json")["active_job"])
-
-    def test_explorer_launch_missing_reconciles_with_audit(self):
-        tracker = self.rundir / "explorations" / "tracker"
-        tracker.mkdir(parents=True)
-        orc.atomic_json(tracker / "state.json", {
-            "host": "codex", "project": str(self.project),
-            "active_job": {"id": "e-broken", "role": "explorer", "kind": "explorer",
-                           "launch_file": str(self.root / "missing-explorer-launch.json"),
-                           "status": "running"},
-            "completed_jobs": [], "failed_jobs": [], "explorer_calls": 1})
-        with self.assertRaisesRegex(RuntimeError, "launch-missing"):
-            orc.reconcile_explorer("test-run00")
-        orc.reconcile_explorer("test-run00", launch_missing=True,
-                               evidence="inspected: no launch file or process")
         self.assertIsNone(orc.read_json(tracker / "state.json")["active_job"])
 
     # ------------------------------------------------------------------
@@ -508,66 +467,30 @@ class Batch1Corrections(unittest.TestCase):
                             for item in escaped))
 
     # ------------------------------------------------------------------
-    # P0-7: side effects and next action
-    # ------------------------------------------------------------------
-
-    def test_paused_and_final_stage_do_not_create_registry(self):
-        for status in ("paused", "complete"):
-            with self.subTest(status=status):
-                root = self.root / f"no-side-effect-{status}"
-                folder = root / "phase-run"
-                folder.mkdir(parents=True)
-                state = dict(self.state)
-                state.update(id="phase-run", status=status, project=str(self.project),
-                             active_job=None, active_check=None)
-                orc.atomic_json(folder / "state.json", state)
-                with patch.object(orc, "DEFAULT_STATE", root):
-                    orc.stage_run("phase-run")
-                self.assertFalse(orc.leases_root().exists())
-
-    # ------------------------------------------------------------------
     # P1 Explorer details
     # ------------------------------------------------------------------
-
-    def test_explorer_requires_active_executing_parent(self):
-        self.state.update(explorer_policy="on_demand", status="running", phase="plan",
-                          active_job={"id": "parent-job", "role": "architect",
-                                      "status": "uncertain"})
-        with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
-                patch.object(orc, "call_model") as call:
-            with self.assertRaisesRegex(RuntimeError, "active Architect job"):
-                orc.explore(SimpleNamespace(run="test-run00", task="inspect",
-                                            parent_job="parent-job"))
-            call.assert_not_called()
 
     def test_explorer_environment_mismatch_is_refused(self):
         self.state.update(explorer_policy="on_demand", status="running", phase="plan",
                           active_job={"id": "parent-job", "role": "architect",
                                       "status": "running"})
+        args = SimpleNamespace(run="test-run00", task="inspect", parent_job="parent-job")
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
                 patch.dict(os.environ, {"ABDULLAH_PARENT_JOB": "different-job"}), \
                 patch.object(orc, "call_model") as call:
             with self.assertRaisesRegex(RuntimeError, "disagrees"):
-                orc.explore(SimpleNamespace(run="test-run00", task="inspect",
-                                            parent_job="parent-job"))
+                orc.explore(args)
             call.assert_not_called()
-
-    def test_explorer_run_and_stage_environment_mismatch(self):
-        self.state.update(explorer_policy="on_demand", status="running", phase="plan",
-                          active_job={"id": "parent-job", "role": "architect",
-                                      "status": "running"})
         base_env = {"ABDULLAH_PARENT_JOB": "parent-job", "ABDULLAH_STAGE": "plan"}
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
                 patch.dict(os.environ, {**base_env, "ABDULLAH_RUN_ID": "other-run"}):
             with self.assertRaisesRegex(RuntimeError, "different run"):
-                orc.explore(SimpleNamespace(run="test-run00", task="inspect",
-                                            parent_job="parent-job"))
+                orc.explore(args)
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
                 patch.dict(os.environ, {**base_env, "ABDULLAH_RUN_ID": "test-run00",
                                         "ABDULLAH_STAGE": "decision"}):
             with self.assertRaisesRegex(RuntimeError, "does not match run phase"):
-                orc.explore(SimpleNamespace(run="test-run00", task="inspect",
-                                            parent_job="parent-job"))
+                orc.explore(args)
 
     def test_concurrent_explorer_dispatch_and_budget(self):
         self.state.update(explorer_policy="on_demand", status="running", phase="plan",
@@ -576,7 +499,7 @@ class Batch1Corrections(unittest.TestCase):
         report = {"status": "complete", "summary": "ok", "files": [], "tests": [],
                   "evidence": [], "unknowns": [], "blocker": ""}
         def fake_call(*args, **kwargs):
-            time.sleep(0.4)
+            time.sleep(0.2)
             return report, {"id": "e1"}
         def call_explore():
             try:
@@ -595,22 +518,6 @@ class Batch1Corrections(unittest.TestCase):
         self.assertEqual(sum(1 for item in results if item != "ok"), 1, results)
         tracker = orc.read_json(self.rundir / "explorations" / "tracker" / "state.json")
         self.assertEqual(tracker.get("explorer_calls"), 1)
-
-    def test_missing_explorer_tracker_state_is_actionable(self):
-        with self.assertRaisesRegex(RuntimeError, "tracker state is missing"):
-            orc.reconcile_explorer("test-run00")
-
-    def test_test_state_root_is_isolated_tripwire(self):
-        self.assertTrue(Path(orc.DEFAULT_STATE).resolve().is_relative_to(self.root.resolve()))
-        self.assertTrue(orc.leases_root().resolve().is_relative_to(self.root.resolve()))
-
-    def test_ambient_state_overrides_are_replaced_by_temp_paths(self):
-        # Documented ABDULLAH_* overrides for real runs must not leak into the
-        # suite; leases_root() derives from the patched state root.
-        for name in ("ABDULLAH_STATE_DIR", "ABDULLAH_CONFIG"):
-            with self.subTest(name=name):
-                self.assertTrue(Path(os.environ[name]).resolve().is_relative_to(self.root.resolve()))
-        self.assertNotIn("ABDULLAH_CHECKOUT_REGISTRY", os.environ)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ class OpenCodeCheckoutBindingTests(unittest.TestCase):
         stale.mkdir()
         return stale
 
-    def test_prepared_context_binds_pwd_to_resolved_checkout(self):
+    def test_project_scoped_contexts_bind_pwd_without_mutating_the_caller(self):
         stale = self.stale_parent()
         caller_env = {"PATH": os.environ.get("PATH", ""),
                       "HOME": str(self.root / "home"),
@@ -39,31 +39,29 @@ class OpenCodeCheckoutBindingTests(unittest.TestCase):
         # The caller's mapping is a caller asset; it must not be rewritten.
         self.assertEqual(caller_env["PWD"], str(stale))
 
-    def test_launch_context_rebinds_pwd_from_a_prepared_context(self):
-        stale = self.stale_parent()
-        context = {
+        # Launch rebinds a stale PWD supplied by a prepared context.
+        prepared = {
             "dialect": "v2", "project": str(self.project.resolve()),
             "child_env": {"HOME": str(self.root / "home"), "PWD": str(stale)},
             "inline_bytes": "{}",
         }
         with patch.object(orc, "_opencode_prepared_context",
-                          return_value=context):
+                          return_value=prepared):
             launch = orc._opencode_launch_context(
                 "reviewer", "v2", self.project, allow_free=True)
         self.assertEqual(launch["env"]["PWD"], str(self.project.resolve()))
 
-    def test_launch_context_rebinds_pwd_to_the_context_project(self):
         # The prepared project is authoritative even if the caller's path
         # argument later differs, so launch cannot drift from observation.
         other = self.root / "other-checkout"
         other.mkdir()
-        context = {
+        other_context = {
             "dialect": "v2", "project": str(other.resolve()),
             "child_env": {"HOME": str(self.root / "home")},
             "inline_bytes": "{}",
         }
         with patch.object(orc, "_opencode_prepared_context",
-                          return_value=context):
+                          return_value=other_context):
             launch = orc._opencode_launch_context(
                 "reviewer", "v2", self.project, allow_free=True)
         self.assertEqual(launch["env"]["PWD"], str(other.resolve()))

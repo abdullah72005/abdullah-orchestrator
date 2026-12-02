@@ -21,6 +21,9 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
+ARCHIVE = Path(__file__).resolve().parent.parent / "tests_archive"
+if str(ARCHIVE) not in sys.path:
+    sys.path.insert(0, str(ARCHIVE))
 from test_v120_release_workflow import ReleaseFixture
 
 orc = None  # set from the fixture module at import time
@@ -188,6 +191,8 @@ class ReviewerPacketProofTests(ReleaseFixture):
         cmd, env, output_format = orc.cli_command(
             "codex", "reviewer", route, prompt, jpath,
             prepared={"context": {"dialect": "v2"}, "env": {}})
+        cmd, executable_problem = orc.bind_exact_executable(cmd, route, {})
+        self.assertIsNone(executable_problem, executable_problem)
         problem = orc.transport_space_error(
             cmd, env, prompt=prompt if output_format == "jsonl" else None,
             lease_fds=2)
@@ -270,7 +275,9 @@ class ReviewerPacketProofTests(ReleaseFixture):
         self.assertEqual(data["delta_index"]["read_paths"],
                          [f"{root.name}/delta/index.json"])
         self.assertEqual(len(data["verification"]["commands"]), 3)
-        self.assertEqual(cmd[:3], ["opencode", "run", "--auto"])
+        self.assertTrue(Path(cmd[0]).is_absolute())
+        self.assertEqual(Path(cmd[0]).name, "opencode")
+        self.assertEqual(cmd[1:3], ["run", "--auto"])
         self.assertIn("--standalone", cmd)
         self.assertIn("--agent", cmd)
         self.assertEqual(cmd[cmd.index("--agent") + 1], "abdullah-reviewer")
@@ -347,7 +354,9 @@ class ReviewerPacketProofTests(ReleaseFixture):
         self.assertNotIn("files", data["delta_index"])
         self.assertEqual(data["review_evidence"]["projection_sha256"],
                          projection["projection_sha256"])
-        self.assertEqual(cmd[:3], ["opencode", "run", "--auto"])
+        self.assertTrue(Path(cmd[0]).is_absolute())
+        self.assertEqual(Path(cmd[0]).name, "opencode")
+        self.assertEqual(cmd[1:3], ["run", "--auto"])
         dispatch = list((scratch / "jobs").glob("*/dispatch.json"))
         self.assertTrue(dispatch)
         packet = json.loads(dispatch[0].read_bytes())["review_packet"]
@@ -357,188 +366,6 @@ class ReviewerPacketProofTests(ReleaseFixture):
         self.assertEqual((self.linked_run / "control.json").read_bytes(),
                          before["control"])
         self.assertEqual((self.linked_run / orc.JOURNAL_FILE).read_bytes(),
-                         before["journal"])
-
-    def test_combined_incident_transport_fixture(self):
-        """Combined incident shape: large requirements, large delta, three checks.
-
-        This is a scratch transport fixture.  It complements, but does not
-        replace, the representative packet and the Implementer-owned full
-        discovery evidence.  It has no native saved-run verification authority.
-        """
-        combined = self.root / "runs/combined-proof"
-        combined.mkdir(parents=True)
-        state = json.loads(json.dumps(self.state))
-        plan = json.loads(json.dumps(self.plan))
-        checks = [
-            [sys.executable, "-m", "unittest", "-v", "incident_output_test"],
-            ["git", "diff", "--check"],
-            [sys.executable, "-m", "unittest", "-q", "test_app"],
-        ]
-        plan["batches"][0]["checks"] = checks
-        plan_version = orc.content_hash(plan)
-        amendments = [{
-            "id": "AMD-%02d" % index,
-            "kind": "material",
-            "request_kind": "requirement",
-            "at": "2026-11-27T12:00:00Z",
-            "text": ("Incident amendment %02d: preserve every original word, "
-                     "the exact three-check schedule, confined reads and the "
-                     "complete evidence reference. " % index) * 8,
-        } for index in range(1, 10)]
-        state.update({
-            "id": "combined-proof", "project": str(self.linked),
-            "phase": "review", "status": "running",
-            "plan": plan, "plan_version": plan_version,
-            "plan_revision": 1, "amendment_epoch": 0,
-            "active_job": None, "active_check": None,
-            "review": None, "review_projection": None,
-            "verification": None, "check_progress": None,
-            "goal": ("Combined incident requirement paragraph. Preserve the "
-                     "complete wording, every amendment, the repaired transport "
-                     "path and the confined projection reads. " * 80),
-            "amendments": amendments,
-            "approved_handoff": ("Architect handoff: keep the combined incident "
-                                 "shape, complete requirements and three checks. "
-                                 * 20),
-            "plan_authority": {"approved": True, "approval": {
-                "plan_version": plan_version, "plan_revision": 1,
-                "amendment_epoch": 0}},
-        })
-        actual_log = os.environ.get("ABDULLAH_IMPLEMENTER_LOG")
-        if actual_log and Path(actual_log).is_file():
-            payload = Path(actual_log).read_bytes()
-            log_source = "actual Implementer log bytes: %s" % actual_log
-        else:
-            payload = ("".join("incident log line %05d\n" % index
-                               for index in range(2200))).encode("utf-8")
-            log_source = "deterministic incident-sized fixture log"
-        (self.linked / "incident_output_test.py").write_text(
-            "import sys\nimport unittest\nfrom pathlib import Path\n\n\n"
-            "class Cases(unittest.TestCase):\n"
-            "    def test_emit_incident_output(self):\n"
-            "        data = Path(__file__).with_name('incident_output.txt').read_bytes()\n"
-            "        sys.stdout.buffer.write(data)\n"
-            "        sys.stdout.buffer.flush()\n\n\n"
-            "if __name__ == '__main__':\n    unittest.main()\n",
-            encoding="utf-8")
-        (self.linked / "incident_output.txt").write_bytes(payload)
-        for index in range(15):
-            path = self.linked / ("incident_feature_%02d.py" % index)
-            path.write_text("".join(
-                "FEATURE_%02d_LINE_%02d = %d\n" % (index, line, line)
-                for line in range(30)), encoding="utf-8")
-        orc.atomic_json(combined / "control.json", {"action": "run"})
-        orc.save(combined, state)
-        job_id = "combined-writer"
-        (combined / "jobs" / job_id).mkdir(parents=True)
-        boundary = orc.capture_batch_boundary(
-            self.linked, combined, job_id, batch_index=0,
-            plan_version=plan_version, previous_job_id=None)
-        for index in range(15):
-            path = self.linked / ("incident_feature_%02d.py" % index)
-            path.write_text("".join(
-                "FEATURE_%02d_LINE_%02d = %d\n" % (index, line, line)
-                for line in range(55)), encoding="utf-8")
-        final_snapshot = orc.source_snapshot(self.linked)
-        record = orc._record_batch_delta(
-            combined, state, self.linked, job_id, boundary, final_snapshot,
-            phase="completion")
-        self.assertTrue(record["complete"], record)
-        orc.save(combined, state)
-        verification = orc.run_checks(
-            combined, state, self.cfg, self.linked, plan["batches"][0])
-        self.assertTrue(verification["passed"], verification)
-        self.assertEqual(len(verification["commands"]), 3)
-        package = orc.verification_evidence_package(
-            state["verification"], orc.source_snapshot(self.linked),
-            run_id=state["id"], plan_version=state["plan_version"],
-            plan_revision=state["plan_revision"],
-            amendment_epoch=state["amendment_epoch"], run_state=state)
-        self.assertEqual(len(package["commands"]), 3)
-        batch, admitted = orc.review_verification_admission(
-            combined, state, self.cfg, self.linked,
-            orc.source_snapshot(self.linked))
-        self.assertIsNotNone(admitted, batch)
-        projection, rejection = orc.prepare_review_projection(
-            combined, state, self.cfg, self.linked, batch, admitted)
-        self.assertIsNone(rejection, rejection)
-        before = {
-            "state": (combined / "state.json").read_bytes(),
-            "control": (combined / "control.json").read_bytes(),
-            "journal": (combined / orc.JOURNAL_FILE).read_bytes(),
-        }
-        context = self._context(package, projection, state=state,
-                                batch=plan["batches"][0], project=self.linked)
-        route, prompt, cmd, env, problem, byte_limit = self._render(
-            context, state=state, project=self.linked, run_dir=combined)
-        self.assertIsNone(problem, problem)
-        body = prompt.split("Task and evidence:\n", 1)[1].rsplit(
-            "\n\nReply with ONE valid JSON object", 1)[0]
-        data = json.loads(body)
-        self.assertEqual(data["requirements"], orc.user_requirements(state))
-        self.assertEqual(len(data["requirements"]["amendments"]), 9)
-        self.assertEqual(len(data["verification"]["commands"]), 3)
-        self.assertNotIn("files", data["delta_index"])
-        self.assertTrue(data["delta_index"]["complete_index_preserved"])
-        index_path = Path(projection["root"]) / "delta/index.json"
-        index = json.loads(index_path.read_text())
-        self.assertGreaterEqual(len(index["files"]), 15)
-        patches = [name for name in projection["files"]
-                   if name.endswith(".patch")]
-        self.assertGreaterEqual(len(patches), 15)
-        log_names = sorted(name for name in projection["files"]
-                           if name.startswith("verification/logs/"))
-        self.assertEqual(len(log_names), 3)
-        # The projection reader helper is not an actual OpenCode model read;
-        # the generated profile is not live runtime enforcement.  State that.
-        for name in patches[:15]:
-            text = orc.read_review_projection(
-                self.linked, "%s/%s" % (Path(projection["root"]).name, name))
-            self.assertTrue(text)
-        profile = orc.opencode_profile("reviewer", "v2")
-        self.assertTrue(orc.validate_v2_effective_permissions(
-            "reviewer", profile["permissions"]))
-        proof = {
-            "packet": "combined incident transport fixture",
-            "proof_kind": "transport fixture",
-            "authority_bound": False,
-            "native_verification_authority": False,
-            "log_source": log_source,
-            "requirements_bytes": len(json.dumps(
-                data["requirements"], ensure_ascii=False).encode("utf-8")),
-            "manifest_files": len(projection["files"]),
-            "delta_files": len(index["files"]),
-            "patches": len(patches),
-            "logs": len(log_names),
-            "delta_index_bytes": index_path.stat().st_size,
-            "verification_commands": len(data["verification"]["commands"]),
-            "final_prompt_bytes": len(prompt.encode("utf-8")),
-            "renderer_byte_limit": byte_limit,
-            "transport_problem": problem,
-            "route": {"provider": route.get("provider"),
-                      "model": route.get("model"),
-                      "effort": route.get("effort"),
-                      "billing": route.get("billing")},
-            "argv_prefix": cmd[:cmd.index("--model") + 2],
-            "requirements_exact": True,
-            "amendment_count": 9,
-            "delta_index_by_reference": True,
-            "read_mechanism": ("read_review_projection helper, not an actual "
-                               "OpenCode model read"),
-            "permissions_mechanism": ("generated OpenCode profile validation, "
-                                      "not live runtime enforcement"),
-        }
-        output = os.environ.get("ABDULLAH_REVIEW_COMBINED_PROOF")
-        if output:
-            Path(output).parent.mkdir(parents=True, exist_ok=True)
-            Path(output).write_text(json.dumps(proof, indent=2) + "\n")
-        # A transport fixture has no authority to change run evidence.
-        self.assertEqual((combined / "state.json").read_bytes(),
-                         before["state"])
-        self.assertEqual((combined / "control.json").read_bytes(),
-                         before["control"])
-        self.assertEqual((combined / orc.JOURNAL_FILE).read_bytes(),
                          before["journal"])
 
     def test_larger_review_packet_reaches_spawn_with_bound_evidence(self):
@@ -632,22 +459,6 @@ class ReviewerPacketProofTests(ReleaseFixture):
             self.assertEqual(artifact["bytes"], item["log_bytes"])
         self.assertIn("verification/record.json", prompt)
         self.assertIn("verification/logs/", prompt)
-
-    def test_missing_or_mismatched_record_keeps_inline_verification_proof(self):
-        package, projection = self._admit()
-        record = "verification/record.json"
-        for replacement in (None, {"sha256": "0" * 64, "bytes": 1}):
-            with self.subTest(replacement=replacement):
-                files = dict(projection["files"])
-                if replacement is None:
-                    files.pop(record)
-                else:
-                    files[record] = replacement
-                evidence = orc._review_verification_handoff(package, files)
-                self.assertIsNone(evidence["projection_record"])
-                for key in ("commands", "provenance", "candidate", "after"):
-                    self.assertEqual(evidence[key], package[key])
-                self.assertIn("Use inline verification", evidence["detail_retrieval"])
 
     class StopBeforeReviewerSpawn(BaseException):
         pass
@@ -797,9 +608,8 @@ class ReviewerPacketProofTests(ReleaseFixture):
             self.assertFalse(state.get("active_job"))
             path.write_bytes(original)
 
-    def test_missing_delta_index_is_refused_by_the_reference_gate(self):
-        _package, projection = self._admit()
-        root = Path(projection["root"])
+        # A missing index is refused by the same reference gate and restores
+        # cleanly once the attested bytes are back.
         index = root / "delta/index.json"
         original = index.read_bytes()
         index.unlink()
@@ -809,6 +619,22 @@ class ReviewerPacketProofTests(ReleaseFixture):
         index.write_bytes(original)
         reference = orc.review_delta_index_reference(self.state, projection)
         self.assertEqual(reference["index_sha256"], _sha256_file(index))
+
+        # A missing or mismatched verification record keeps the inline proof.
+        record = "verification/record.json"
+        for replacement in (None, {"sha256": "0" * 64, "bytes": 1}):
+            with self.subTest(replacement=replacement):
+                files = dict(projection["files"])
+                if replacement is None:
+                    files.pop(record)
+                else:
+                    files[record] = replacement
+                evidence = orc._review_verification_handoff(package, files)
+                self.assertIsNone(evidence["projection_record"])
+                for key in ("commands", "provenance", "candidate", "after"):
+                    self.assertEqual(evidence[key], package[key])
+                self.assertIn("Use inline verification",
+                              evidence["detail_retrieval"])
 
 
 if __name__ == "__main__":

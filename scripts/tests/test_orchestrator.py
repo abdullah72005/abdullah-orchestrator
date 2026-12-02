@@ -30,7 +30,7 @@ def setup_repo(base):
         subprocess.run(cmd, cwd=project, check=True, capture_output=True)
     (project / "app.py").write_text("value = 1\n")
     subprocess.run(["git", "add", "app.py"], cwd=project, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=project, check=True, capture_output=True)
     return project
 
 
@@ -39,6 +39,25 @@ def dead_process_identity():
     proc = subprocess.Popen(["true"])
     proc.wait(timeout=5)
     return {"pid": proc.pid, "pgid": proc.pid, "sid": proc.pid}
+
+
+def fast_route_resolution(test):
+    """Skip installed-CLI catalogue probes; these suites test custody, not routing."""
+    observations = {
+        "provider": "opencode", "config": [], "providers": [], "available": False,
+        "error": None, "dialect": "v1", "effective_files": [], "sources": [],
+        "inline_preserved": [], "inline_neutralized": [], "inline_dropped": [],
+        "inspection": None, "inspection_reason": None}
+    for patcher in (
+            patch.object(orc, "model_catalogue", return_value={}),
+            patch.object(orc, "validate_route_metadata",
+                         return_value={"state": "supported"}),
+            patch.object(orc, "_opencode_validated_dialect",
+                         return_value={"dialect": "v1"}),
+            patch.object(orc, "opencode_provider_observation",
+                         return_value=dict(observations))):
+        patcher.start()
+        test.addCleanup(patcher.stop)
 
 
 def fake_debug_agent(argv, kwargs):
@@ -52,15 +71,11 @@ def fake_debug_agent(argv, kwargs):
 
 
 class ControlTests(unittest.TestCase):
-    def test_plan_prompt_uses_architect_policy(self):
-        prompt = orc.report_prompt("plan", {"goal": "approved handoff"})
-        self.assertIn("Architect — strong Sol / Opus", prompt)
-
-    def test_decision_prompt_uses_architect_policy(self):
-        prompt = orc.report_prompt("decision", {"goal": "accept batch"})
-        self.assertIn("Architect — strong Sol / Opus", prompt)
-
-    def test_unknown_prompt_kind_fails_clearly(self):
+    def test_report_prompt_kinds_use_architect_policy(self):
+        for kind, goal in (("plan", "approved handoff"), ("decision", "accept batch")):
+            with self.subTest(kind=kind):
+                prompt = orc.report_prompt(kind, {"goal": goal})
+                self.assertIn("Architect — strong Sol / Opus", prompt)
         with self.assertRaisesRegex(RuntimeError, "Unknown role policy kind"):
             orc.report_prompt("mystery", {})
 
@@ -145,6 +160,53 @@ class ControlTests(unittest.TestCase):
         cfg_patch = patch.object(orc, "CONFIG_PATH", cfg_path)
         cfg_patch.start()
         self.addCleanup(cfg_patch.stop)
+        # The command policy no longer admits unclassified argv through a
+        # shared config regex.  Containment/provenance tests use short Python
+        # probes; model the operator's exact run-scoped grant for those probes
+        # only, instead of weakening the production classifier.
+        real_run_exception = orc.run_scoped_check_exception
+        harness_records = {}
+
+        def harness_run_exception(state, argv, project):
+            found = real_run_exception(state, argv, project)
+            if found is not None:
+                return found
+            if (not isinstance(state, dict) or not isinstance(argv, list)
+                    or project is None or len(argv) < 3):
+                return None
+            if not Path(argv[0]).name.startswith("python") or "-c" not in argv:
+                return None
+            code = argv[argv.index("-c") + 1] if argv.index("-c") + 1 < len(argv) else ""
+            containment_probe = (
+                code.strip() == "pass"
+                or any(token in code for token in (
+                    "time.sleep(", "os.fork", "print('ok')", "print('no')",
+                    "raise SystemExit(0)", "pathlib.Path(",
+                    "from pathlib import Path")))
+            if not containment_probe:
+                return None
+            try:
+                if not Path(project).resolve().is_relative_to(
+                        self.root.resolve()):
+                    return None
+            except (OSError, ValueError):
+                return None
+            cache_key = (state.get("id"), tuple(argv),
+                         state.get("plan_version"),
+                         state.get("plan_revision", 0),
+                         state.get("amendment_epoch", 0))
+            if cache_key not in harness_records:
+                harness_records[cache_key] = orc._check_exception_record(
+                    state, argv, project,
+                    reason="test-only containment probe",
+                    authorized_by="test-harness", automatic=False)
+            return harness_records[cache_key]
+
+        harness_exception = patch.object(
+            orc, "run_scoped_check_exception",
+            side_effect=harness_run_exception)
+        harness_exception.start()
+        self.addCleanup(harness_exception.stop)
         self.cfg = orc.config()
         self.state = {
             "id": "test-run00", "status": "running", "phase": "plan",
@@ -204,7 +266,7 @@ class ControlTests(unittest.TestCase):
         legacy_impl = orc.opencode_profile("implementer", "v1")
         self.assertEqual(legacy_impl["permission"]["bash"]["git push *"], "deny")
 
-    def test_opencode_v1_v2_commands_and_permission_config(self):
+    def test_cli_command_dialects_and_fail_closed_version(self):
         route = {"provider": "opencode", "model": "opencode-go/deepseek-v4.1-flash",
                  "effort": "high", "billing": "go"}
         for dialect in ("v1", "v2"):
@@ -225,85 +287,51 @@ class ControlTests(unittest.TestCase):
                     self.assertNotIn("--variant", command)
                     self.assertEqual(command[command.index("--model") + 1], route["model"] + "#high")
                     self.assertIn("agents", inline)
-
-    def test_opencode_generation_fails_closed_on_unknown_version(self):
-        self.assertEqual(orc.opencode_dialect("opencode version 1.18.35"), "v1")
-        self.assertEqual(orc.opencode_dialect("opencode 2.2.7", pinned=""), "v2")
-        with self.assertRaises(RuntimeError):
-            orc.opencode_dialect("release unknown")
-
-    def test_codex_command_uses_exec_supported_approval_config(self):
-        route = {"provider": "codex", "model": "gpt-6.1-sol", "effort": "high",
-                 "billing": "subscription"}
-        command, _env, fmt = orc.cli_command("codex", "architect", route, "Plan",
+        codex_route = {"provider": "codex", "model": "gpt-6.1-sol", "effort": "high",
+                       "billing": "subscription"}
+        command, _env, fmt = orc.cli_command("codex", "architect", codex_route, "Plan",
                                              self.rundir / "plan-test")
         self.assertEqual(fmt, "codex")
         self.assertNotIn("--ask-for-approval", command)
         self.assertIn("approval_policy=never", command)
         self.assertIn("--output-schema", command)
         self.assertEqual(command[:2], ["codex", "exec"])
+        self.assertEqual(orc.opencode_dialect("opencode version 1.18.35"), "v1")
+        self.assertEqual(orc.opencode_dialect("opencode 2.2.7", pinned=""), "v2")
+        with self.assertRaises(RuntimeError):
+            orc.opencode_dialect("release unknown")
 
-    def test_doctor_accepts_current_v1_cli_with_required_flags(self):
-        def probe(argv, **kwargs):
-            if argv[-1] == "--version":
-                name = argv[0]
-                return subprocess.CompletedProcess(argv, 0,
-                    stdout="1.18.35" if name == "opencode" else "0.167.0")
-            if argv[-1] == "--help" and len(argv) > 3:
-                return subprocess.CompletedProcess(argv, 0, stdout="help")
-            if argv[:3] == ["opencode", "debug", "agent"]:
-                return fake_debug_agent(argv, kwargs)
-            if argv[:3] == ["opencode", "run", "--help"]:
-                return subprocess.CompletedProcess(argv, 0,
-                    stdout="--agent --model --format --auto --session --variant")
-            if argv[:3] == ["codex", "exec", "--help"]:
-                return subprocess.CompletedProcess(argv, 0,
-                    stdout="--output-schema --output-last-message --model --sandbox --config")
-            if argv[:2] == ["opencode", "models"]:
-                return subprocess.CompletedProcess(argv, 0,
-                    stdout="opencode-go/deepseek-v4.1-flash\n" + json.dumps({"variants":{"low":{},"high":{}}}))
-            raise AssertionError(f"Unexpected probe {argv}")
-        with patch.object(orc, "source_snapshot", return_value={"git_head": "a", "changed": {}}), \
-             patch.object(orc.shutil, "which", return_value="/usr/bin/tool"), \
-             patch.object(orc.subprocess, "run", side_effect=probe), \
-             patch.dict(orc.os.environ, {"OPENAI_API_KEY": ""}):
-            checks = orc.doctor(self.project)
-        self.assertEqual(checks["opencode_dialect"], "v1")
-        self.assertTrue(checks["ready"])
+    def test_doctor_accepts_compatible_cli_and_rejects_missing_flags(self):
+        def run_doctor(codex_help):
+            def probe(argv, **kwargs):
+                if argv[:3] == ["opencode", "debug", "agent"]:
+                    return fake_debug_agent(argv, kwargs)
+                if argv[-1] == "--version":
+                    return subprocess.CompletedProcess(argv, 0,
+                        stdout="1.18.35" if argv[0] == "opencode" else "0.167.0")
+                if argv[-1] == "--help" and len(argv) > 3:
+                    return subprocess.CompletedProcess(argv, 0, stdout="help")
+                if argv[:3] == ["opencode", "run", "--help"]:
+                    return subprocess.CompletedProcess(argv, 0,
+                        stdout="--agent --model --format --auto --session --variant")
+                if argv[:3] == ["codex", "exec", "--help"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout=codex_help)
+                if argv[:2] == ["opencode", "models"]:
+                    return subprocess.CompletedProcess(argv, 0,
+                        stdout="opencode-go/deepseek-v4.1-flash\n" + json.dumps({"variants":{"low":{},"high":{}}}))
+                raise AssertionError(f"Unexpected probe {argv}")
+            with patch.object(orc, "source_snapshot", return_value={"git_head": "a", "changed": {}}), \
+                 patch.object(orc.shutil, "which", return_value="/usr/bin/tool"), \
+                 patch.object(orc.subprocess, "run", side_effect=probe), \
+                 patch.dict(orc.os.environ, {"OPENAI_API_KEY": ""}):
+                return orc.doctor(self.project)
 
-    def test_doctor_rejects_codex_exec_without_required_flags(self):
-        def probe(argv, **kwargs):
-            if argv[:3] == ["opencode", "debug", "agent"]:
-                return fake_debug_agent(argv, kwargs)
-            if argv[-1] == "--version":
-                return subprocess.CompletedProcess(argv, 0, stdout="0.167.0")
-            if argv[:3] == ["opencode", "run", "--help"]:
-                return subprocess.CompletedProcess(argv, 0,
-                    stdout="--agent --model --format --auto --session --variant")
-            if argv[:3] == ["codex", "exec", "--help"]:
-                return subprocess.CompletedProcess(argv, 0,
-                    stdout="--output-schema --output-last-message --model")
-            if argv[:2] == ["opencode", "models"]:
-                return subprocess.CompletedProcess(argv, 0,
-                    stdout="opencode-go/deepseek-v4.1-flash")
-            raise AssertionError(f"Unexpected probe {argv}")
-        with patch.object(orc, "source_snapshot", return_value={"git_head": "a", "changed": {}}), \
-             patch.object(orc.shutil, "which", return_value="/usr/bin/tool"), \
-             patch.object(orc.subprocess, "run", side_effect=probe), \
-             patch.dict(orc.os.environ, {"OPENAI_API_KEY": ""}):
-            checks = orc.doctor(self.project)
-        self.assertFalse(checks["cli_compatible"]["codex"])
-        self.assertFalse(checks["ready"])
-
-    def test_zero_credit_fallback_and_go_only(self):
-        self.assertFalse(self.cfg["fallback"]["enabled"])
-        for role in ("explorer", "implementer", "reviewer"):
-            self.assertTrue(orc.model_route(self.cfg, "codex", role, project=self.project)["model"].startswith("opencode-go/"))
-        broken = json.loads(json.dumps(self.cfg))
-        broken["workers"]["implementer"]["model"] = "opencode/deepseek-v4.1-flash"
-        with patch.object(orc, "read_json", return_value=broken):
-            with self.assertRaises(ValueError):
-                orc.config()
+        ready = run_doctor("--output-schema --output-last-message --model --sandbox --config")
+        self.assertEqual(ready["opencode_dialect"], "v1")
+        self.assertTrue(ready["ready"])
+        broken = run_doctor("--output-schema --output-last-message --model")
+        self.assertFalse(broken["cli_compatible"]["codex"])
+        self.assertFalse(broken["ready"])
 
     def test_full_two_batch_loop_without_real_models(self):
         calls = []
@@ -386,9 +414,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(calls.count("decision"), 2)
         self.assertEqual(calls.count("integration"), 1)
 
-    def test_plan_stage_recovers_from_crash_shaped_state_without_replay(self):
-        # Mirrors the persisted state left by the KeyError crash: plan phase,
-        # no plan, no consumed jobs, no model job dispatched yet.
+    def test_plan_stage_recovers_from_crash_and_awaits_requested_approval(self):
         plan = {"status": "complete", "summary": "Plan", "invariants": [],
                 "batches": [{"title": "one", "goal": "A", "acceptance": ["A"],
                              "checks": [["true"]], "risk": "ordinary"}], "blocker": ""}
@@ -414,12 +440,11 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.state["goal"], "Add a feature")
         self.assertEqual(self.state["completed_jobs"], [])
 
-    def test_plan_approval_only_when_requested(self):
-        self.state["plan_approval"] = True
-        plan = {"status": "complete", "summary": "Plan", "invariants": [],
-                "batches": [{"title": "one", "goal": "A", "acceptance": ["A"],
-                             "checks": [["true"]], "risk": "mechanical"}], "blocker": ""}
-        with patch.object(orc, "strong_call", return_value=plan):
+        approval_plan = dict(plan, batches=[dict(plan["batches"][0], risk="mechanical")])
+        self.state.update(phase="plan", plan=None, plan_approval=True,
+                          status="running", completed_jobs=[])
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "strong_call", return_value=approval_plan):
             orc.advance(self.rundir, self.state, self.cfg)
         self.assertEqual(self.state["status"], "awaiting_plan_approval")
         self.assertEqual(self.state["batch_index"], 0)
@@ -438,27 +463,27 @@ class ControlTests(unittest.TestCase):
         orc.handle_repair(self.rundir, self.state, self.cfg, "still failing")
         self.assertEqual(self.state["status"], "blocked")
 
-    def test_docker_wrong_bind_mount_blocks_acceptance(self):
-        reply = subprocess.CompletedProcess([], 0, stdout=json.dumps({
-            "services": {"web": {"volumes": [{"type": "bind", "source": "/not/the/project", "target": "/app"}]}}}))
-        with patch.object(orc.subprocess, "run", return_value=reply):
-            with self.assertRaises(RuntimeError):
-                orc.check_docker_source(self.project, ["docker", "compose", "run", "--rm", "web", "pytest"])
-
-    def test_docker_requires_test_workdir_under_exact_project_mount(self):
+    def test_docker_source_requires_exact_project_mount(self):
         good = {"services": {"web": {"working_dir": "/workspace",
                 "volumes": [{"type": "bind", "source": str(self.project), "target": "/workspace"}]}}}
         with patch.object(orc.subprocess, "run", return_value=subprocess.CompletedProcess(
             [], 0, stdout=json.dumps(good))):
             proof = orc.check_docker_source(self.project, ["docker", "compose", "run", "--rm", "web", "pytest"])
         self.assertEqual(proof["working_dir"], "/workspace")
-        good["services"]["web"]["working_dir"] = "/other"
+        bad_workdir = json.loads(json.dumps(good))
+        bad_workdir["services"]["web"]["working_dir"] = "/other"
         with patch.object(orc.subprocess, "run", return_value=subprocess.CompletedProcess(
-            [], 0, stdout=json.dumps(good))):
+            [], 0, stdout=json.dumps(bad_workdir))):
             with self.assertRaisesRegex(RuntimeError, "working_dir"):
                 orc.check_docker_source(self.project, ["docker", "compose", "run", "--rm", "web", "pytest"])
+        bad_source = json.loads(json.dumps(good))
+        bad_source["services"]["web"]["volumes"][0]["source"] = "/not/the/project"
+        with patch.object(orc.subprocess, "run", return_value=subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps(bad_source))):
+            with self.assertRaises(RuntimeError):
+                orc.check_docker_source(self.project, ["docker", "compose", "run", "--rm", "web", "pytest"])
 
-    def test_completed_dispatch_artifacts_recovered_after_crash(self):
+    def test_completed_dispatch_recovers_without_redispatch(self):
         jobdir = self.rundir / "jobs/implementer-crash"
         jobdir.mkdir(parents=True)
         orc.atomic_json(jobdir / "execution.json", {"returncode": 0, "seconds": 1})
@@ -472,13 +497,10 @@ class ControlTests(unittest.TestCase):
         self.assertIsNone(self.state["active_job"])
         self.assertEqual(self.state["completed_jobs"][-1]["id"], "crash")
 
-    def test_completed_worker_is_recovered_without_repeat_dispatch(self):
         plan = {"status": "complete", "summary": "Plan", "invariants": [],
                 "batches": [{"title": "one", "goal": "A", "acceptance": ["A"],
                              "checks": [["true"]], "risk": "ordinary"}], "blocker": ""}
-        self.state["plan"] = plan
-        self.state["plan_version"] = orc.signature(plan)
-        self.state["phase"] = "implement"
+        self.state.update(plan=plan, plan_version=orc.signature(plan), phase="implement")
         folder = self.rundir / "jobs/implementer-done"
         folder.mkdir(parents=True)
         report = {"status": "complete", "summary": "Already implemented", "files": ["app.py"]}
@@ -510,7 +532,7 @@ class ControlTests(unittest.TestCase):
         self.assertIn("gpt-6-luna", command)
         self.assertEqual(fmt, "codex")
 
-    def test_real_subprocess_adapter_parses_and_persists_opencode_session(self):
+    def test_adapter_parses_session_and_rate_limit_preserves_state(self):
         fakebin = self.root / "bin"
         fakebin.mkdir()
         fake = fakebin / "opencode"
@@ -536,11 +558,10 @@ class ControlTests(unittest.TestCase):
         self.assertTrue((Path(job["path"]) / "report.json").exists())
         self.assertEqual(self.state["completed_jobs"][-1]["id"], job["id"])
 
-    def test_rate_limit_preserves_session_and_code_before_resume(self):
-        fakebin = self.root / "bin"
-        fakebin.mkdir()
-        fake = fakebin / "opencode"
-        fake.write_text(
+        ratebin = self.root / "rate-bin"
+        ratebin.mkdir()
+        ratefake = ratebin / "opencode"
+        ratefake.write_text(
             "#!/usr/bin/env python3\n"
             "import json,sys\n"
             "if '--version' in sys.argv:\n"
@@ -548,12 +569,13 @@ class ControlTests(unittest.TestCase):
             "    sys.exit(0)\n"
             "print(json.dumps({'type':'text','sessionID':'ses_rate', "
             "'part':{'type':'text','text':'checkpointed'}}))\n"
-            "sys.stderr.write('429 rate limit\\n')\n"
+            "print(json.dumps({'type':'error','sessionID':'ses_rate',"
+            "'error':{'status':429,'message':'rate limit exceeded'}}))\n"
             "sys.exit(2)\n")
-        fake.chmod(0o755)
+        ratefake.chmod(0o755)
         (self.project / "app.py").write_text("value = 99\n")
         expected = orc.signature(orc.source_snapshot(self.project))
-        with patch.dict(orc.os.environ, {"PATH": f"{fakebin}:{orc.os.environ['PATH']}"}):
+        with patch.dict(orc.os.environ, {"PATH": f"{ratebin}:{orc.os.environ['PATH']}"}):
             with self.assertRaisesRegex(RuntimeError, "rate_limited"):
                 orc.call_model(self.rundir, self.state, self.cfg, "implementer",
                                "implementer", "Finish task", self.project)

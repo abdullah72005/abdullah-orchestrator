@@ -4,6 +4,118 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] — 2026-12-01
+
+**Published as the `v1.3` tag and GitHub Release, and on `main`.** The changelog
+section tracks `PRODUCT_VERSION` `1.3.0`; the public release label is `v1.3`.
+Internal identifiers
+are unchanged except source identity provenance, which advances to `4` because
+file mode, index flags, submodules and checkout-local excludes now participate
+in the signature: supervisor protocol `3.1.0`, state/config schema `3`, worker
+report contract `2`, verification evidence `2`.
+
+Release evidence is recorded in
+[docs/release-evidence/v1.3.0/README.md](docs/release-evidence/v1.3.0/README.md).
+
+### Consent and continuation
+
+- Plan consent and imported handoffs now require the protected interactive
+  operator confirmation bound to the displayed proposal
+  (`approve-plan:<run>:<digest>`); `orchestrator_consult` records discussion only
+  and cannot manufacture consent. Approvals bind the run, checkout, lease,
+  approval kind, proposal digest, revision and amendment epoch, and are rechecked
+  at every admission path; stale, replayed, bare run-id and legacy/unbound
+  confirmations are refused. Existing unconfirmed handoffs stay gated.
+- One typed admission decision (`decision_view`) drives stage, status, recap,
+  preview and recovery with stable reason codes and prerequisites, recomputed
+  under the run lock before dispatch.
+- A versioned retry ledger reserves each attempt atomically, allows at most one
+  automatic redispatch for a proven-stopped transient failure, gives
+  deterministic failures none, and cannot be reset by polling, resume, a new job
+  ID or changed wording. Exhaustion blocks before acceptance.
+
+### Custody and durable state
+
+- Process identity records the boot ID; signalling fails closed for legacy,
+  reused, stale-session or marker-only identities, and containment-uncertain
+  survivors are reported instead of killed.
+- Checkout lease and run locks use bounded typed contention with same-thread
+  nested acquisition detection; adoption and recovery reload under the run lock,
+  and conflict lookup reuses persisted identity instead of unbounded Git scans.
+- State saves keep a validated previous generation, expose corrupt runs in
+  listings, serialize journal writes across processes, fail early on filesystems
+  without the required semantics, and use owner-only modes from first write.
+- Worktree cleanup is scoped to run-owned, stopped, accounted-for lanes and
+  never prunes unrelated registrations.
+
+### Verification and private data
+
+- Verification uses positive, argument-aware local recipes; push, deploy,
+  publish, installation, network writes and broad destructive actions are
+  hard-denied independently of exceptions, and executable identity is checked at
+  admission and spawn.
+- Source identity covers file mode, index-flagged files, submodules and
+  checkout-local excludes; explicit narrow disposable outputs stay stable, and a
+  disabled heuristic reports incomplete declared-only provenance.
+- Docker evidence binds the actual image identity and rejects
+  attestation-breaking overrides; acceptance refuses unproven or fabricated
+  mappings.
+- Read-only OpenCode profiles deny secret reads, greps and globs in both
+  dialects, and dispatch refuses a profile that cannot enforce the boundary.
+- Credential-bearing URL query fields and proxy credentials are scrubbed from
+  diagnostics, routing material and installer output.
+
+### Transport, routes and reporting
+
+- Transport failures distinguish the byte/argv ceiling from the character limit
+  and never recommend raising a smaller ceiling.
+- Report free text is bounded; unresolved findings reach the correction context
+  with stable `finding-N` IDs and checkout-relative paths; all model/report/
+  repository text is delimited as untrusted data; ambiguous duplicate report
+  objects are refused.
+- Structured adapter auth/permission errors are classified distinctly, stderr is
+  diagnostic-only, the validated absolute executable is launched, auto-update
+  and implicit fetching are disabled, and an unexpected session never replays
+  uncertain work.
+- Route binding ignores cosmetic config changes and unrelated providers while
+  still blocking real drift, with a redacted diff and an explicit refresh
+  prerequisite; stale fallback display is retired.
+- Completed recaps drop resolved items, and MCP progress coalesces elapsed-only
+  updates into a bounded heartbeat.
+
+### MCP, installer and release evidence
+
+- MCP stdio is UTF-8 independent of locale, negotiates only tested revisions,
+  rejects malformed frames and batches with the correct JSON-RPC error, never
+  replies to notifications, prevents request-ID collisions and cancels only the
+  matching attempt; cleanup runs from a `finally` path and stops only admitted
+  work.
+- `serverInfo.version` reports the supervisor version and `productVersion`
+  separately.
+- The installer honors `ABDULLAH_CONFIG`, verifies the Codex entry twice, reports
+  the supported seconds-based timeout remediation and keeps Antigravity's manual
+  fallback when its target is ambiguous.
+
+### Verification limits
+
+- The end-to-end acceptance fixture is offline and uses synthetic providers; it
+  does not certify live unattended production, paid routes, deployment, real
+  Docker image pulls or host-mediated MCP elicitation (unsupported).
+- Windows desktop, live Codex/Claude/Antigravity binaries and DrvFs journal
+  semantics are documented release-evidence limits, not claims from this batch.
+- The default deterministic suite is **600 tests (~18m serial)** after the
+  mandatory-coverage corrections. Release-era, audit-probe and superseded TDD
+  modules still live in `scripts/tests_archive/`, but the full pre-reduction
+  `test_v121_parallel_writers.py` (25 tests), the parallel runner (34) and the
+  structured-output schema suite (21) are back in default discovery. Required CI
+  keeps the correction/reconnect lifecycle and quiet Implementer in a `restored`
+  job and the v1.2.5 paid-route fallback contract in a `fallback-authority` job.
+  See `scripts/tests/README.md` for the coverage map.
+- A bounded-parallel request on the maintainer WSL host fell back to serial
+  (`workers: 1`) because Windows host-memory headroom was unavailable. CI runs
+  the required suites serially; a true two-worker run is still an open local
+  limit, not a claimed result.
+
 ## [1.2.5] — 2026-12-01
 
 **Published on `main`; not yet tagged or published as a GitHub Release.** The
@@ -937,8 +1049,9 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
-[1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3...main
+[1.3.0]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3
+[1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...v1.3
 [1.2.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4
 [1.2.3]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.3
 [1.2.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.2

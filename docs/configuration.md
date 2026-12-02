@@ -575,10 +575,12 @@ python3 scripts/orchestrator.py consult <RUN_ID> --response "Looks good."       
 ```
 
 MCP equivalent: `orchestrator_consult`. A material reply creates a versioned
-amended plan; accepting the unchanged proposal needs no `approve-plan` command.
-A reply bound to a superseded plan revision or amendment epoch is rejected.
-Consultation never grants paid-route, destructive, deployment, credential or
-external-access authority.
+amended plan; accepting the unchanged proposal requires the user to run the
+bound `approve-plan <run> --confirm <challenge>` terminal command from
+status/consult. A reply or command bound to a superseded proposal digest,
+checkout/lease, plan revision or amendment epoch is rejected. Consultation never
+grants paid-route, destructive, deployment, credential or external-access
+authority.
 
 `status`, `stage` and `resume` expose the same bounded `progression` view:
 `automatic`, `consultation_required`, recovery classification and the recorded
@@ -751,9 +753,15 @@ Unknown risk classes fail closed.
   hash are recorded (never raw values).
 - `verification.runtime_inputs` controls the bounded manifest: `patterns`,
   `declared`, `required`, `exclude`, `max_files`, `max_total_bytes`.
-- `verification.command_policy` rejects shell wrappers, interpreter strings,
-  indirect Docker, and arbitrary scripts by default. Add a scoped exception only
-  when necessary; see [`security-model.md`](security-model.md).
+  `disposable` is a narrow list of exact relative files or directory globs
+  (for example `build/` or `coverage.xml`) whose untracked outputs are excluded
+  from source identity; tracked files are never exempted, and broad patterns
+  such as `*` or `**` are rejected. `heuristic: false` reports declared-only
+  coverage and an incomplete provenance proof.
+- `verification.command_policy` uses positive local-development recipes and
+  hard-denies push/deploy/publish/install/network/destructive/production argv
+  independent of acknowledgement. Add a scoped exception only for other
+  unusual local checks; see [`security-model.md`](security-model.md).
 
 ## Runtime and OpenCode versions
 

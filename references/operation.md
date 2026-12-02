@@ -31,11 +31,15 @@ python3 scripts/install_wsl.py --register-claude
 ```
 
 The installer uses `claude mcp add --scope user --transport stdio
-abdullah-orchestrator -- <python> <SKILL>/scripts/orchestrator.py mcp`. It
-treats an identical registration as a no-op, refuses to overwrite a conflicting
-server, distinguishes inspection/CLI failure from "server absent", and rolls
-back only an artifact created by that invocation. It does not edit real host
-settings. Merge these **separate** snippets manually and verify with `/mcp`:
+abdullah-orchestrator -- <python> <SKILL>/scripts/orchestrator.py mcp`, then
+writes the documented millisecond `"timeout"` and `ABDULLAH_CONFIG` environment
+into the user MCP store and `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` into the user
+settings, each with a private `0600` backup. It treats an identical registration
+as a no-op, repairs a stale user-scoped orchestrator entry, refuses a server in
+another scope, distinguishes inspection/CLI failure from "server absent", and
+rolls back only an artifact created by that invocation. The effective record is
+reloaded twice; a missing CLI or unverifiable write exits non-zero and prints
+the exact manual setup. The equivalent manual split (only for fallback) is:
 
 1. Foreground environment in the interactive Claude host settings
    (`~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json` when that
@@ -50,7 +54,8 @@ settings. Merge these **separate** snippets manually and verify with `/mcp`:
       "type": "stdio",
       "command": "<PYTHON>",
       "args": ["<SKILL>/scripts/orchestrator.py", "mcp"],
-      "timeout": 18000000
+      "timeout": 18000000,
+      "env": {"ABDULLAH_CONFIG": "<CONFIG_JSON>"}
     }
   }
 }
@@ -58,11 +63,12 @@ settings. Merge these **separate** snippets manually and verify with `/mcp`:
 
 `claude mcp add` does not install the per-server timeout. Either register with
 the printed `claude mcp add-json --scope user ...` command (its JSON includes
-`timeout`) or add `"timeout": 18000000` to the existing entry and confirm it in
-`~/.claude.json`. `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` belongs in the
-controlling interactive host (environment or host settings), not merely the MCP
-child environment. Preserve unrelated settings/servers; a repeated identical
-registration/merge is a no-op.
+`timeout` and `env`) or add `"timeout": 18000000` and the environment to the
+existing entry and confirm it in `~/.claude.json`.
+`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` belongs in the controlling interactive
+host (environment or host settings), not merely the MCP child environment.
+Preserve unrelated settings/servers; a repeated identical registration/merge is
+a no-op.
 
 A whole foreground stage is bounded by `limits.max_stage_seconds`; individual
 checks and the strong call are clipped to the remaining budget, so a sequence of
@@ -82,7 +88,7 @@ The MCP server exposes small foreground tools:
 | `orchestrator_reconcile` | Clear a proven-stopped uncertain attempt; fails closed |
 | `orchestrator_runs` | List recent runs for new-chat recovery |
 
-Plan approval, fallback authorization, route grants and worker-fallback consent are deliberately **not** MCP tools. A model cannot approve its own plan, authorize its own fallback, or grant its own billed route. Automatic progression is the default: a valid plan proceeds without approval, and risk/complexity/writer count never create a gate. Only an explicit design-consultation request (`plan_approval: true`) pauses; the user answers in the controlling conversation and the coordinator records that exact reply with `orchestrator_consult` (a material reply versions the plan, acceptance needs no terminal command). Legacy/manual `orchestrator.py approve-plan`, `approve-fallback`, `authorize-route` and `approve-worker-fallback` remain human-only CLI actions with exact typed confirmation, and the MCP server rejects those names.
+Plan approval, fallback authorization, route grants and worker-fallback consent are deliberately **not** MCP tools. A model cannot approve its own plan, authorize its own fallback, or grant its own billed route. Automatic progression is the default: a valid plan proceeds without approval, and risk/complexity/writer count never create a gate. Only an explicit design-consultation request (`plan_approval: true`) pauses; the user answers in the controlling conversation and the coordinator records that exact reply with `orchestrator_consult` (a material reply versions the plan; acceptance requires the bound terminal `approve-plan <run> --confirm <challenge>` command from status/consult). Legacy/manual `orchestrator.py approve-plan`, `approve-fallback`, `authorize-route` and `approve-worker-fallback` remain human-only CLI actions with exact typed confirmation, and the MCP server rejects those names.
 
 Each `orchestrator_stage` call runs one stage in the foreground. Send one short
 line in the current chat with the worker, model and effort, task and expected
@@ -129,8 +135,10 @@ answered before a valid plan exists. Present the proposal and actual questions
 in chat. Handle the reply in the controlling conversation: a material answer or
 requirement change is recorded with `orchestrator_consult` (`response`,
 `decision: "amend"`), which creates a versioned amended plan; acceptance of the
-unchanged proposal is recorded with `decision: "accept"` and needs no terminal
-command. A reply bound to a superseded plan revision or amendment epoch is
+unchanged proposal must be run by the user in an interactive terminal as
+`approve-plan <run> --confirm <bound-challenge>` shown by status/consult, because
+`orchestrator_consult` cannot grant consent. A reply or command bound to a
+superseded proposal digest, checkout/lease, plan revision or amendment epoch is
 rejected. Discussion cannot grant paid-route or destructive authorization, and
 approval of an earlier plan never authorizes its revision. Legacy/manual
 `approve-plan` stays available to a human but is not part of this flow.

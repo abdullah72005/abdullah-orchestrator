@@ -23,7 +23,7 @@ python3 -m unittest discover -s scripts/tests
 
 **Validation policy.** The 870-test row above is historical baseline evidence
 for base `7c050ee` on Python 3.10.12 and CI 3.10/3.12/3.13; it is not a result
-of the current candidate. During development, run directly affected tests,
+of the current release. During development, run directly affected tests,
 negative cases and fast compile/config/link checks; expand to integration
 modules when state, recovery, billing, grants, verification authority or
 cross-module behavior changes. Run **one complete local suite** on the exact
@@ -31,6 +31,76 @@ finalized code/test revision. Do not repeat the full suite for every edit, and
 do not treat CI as a replacement for that local gate. A documentation-only
 follow-up needs documentation/version checks plus proof that the tested
 code/test tree is byte-identical.
+
+## 1a. v1.3 QA-remediation release
+
+The v1.3 release was verified on the `v1.3-qa-remediation` branch against
+baseline `564ce71ac12c06b92cd2fd8f2b1d6ba1afb72cf7`. The per-item closure table
+is [docs/release-evidence/v1.3.0/qa-closure.md](docs/release-evidence/v1.3.0/qa-closure.md);
+raw command summaries and digests are in the same directory.
+
+Coverage added by this batch:
+
+- `test_v13_ws1_authority.py` — protected consent, handoff confirmation,
+  reviewer/architect report validity, typed decisions and retry budgets.
+- `test_v13_ws2_custody.py` — boot/pid ownership, fail-closed signalling,
+  bounded locks, adoption races, corrupt/previous-generation state, journal
+  concurrency, file modes and scoped worktree cleanup.
+- `test_v13_ws3_verification.py` — positive recipes, hard denies, executable
+  identity, source mode/index/submodule/exclude identity, disposable outputs,
+  Docker attestation, read-only secret denies and credential scrubbing.
+- `test_v13_ws4_transport.py` — transport remedy separation, bounded reports,
+  finding forwarding and delimiting, adapter error classes, exact executable,
+  route semantic equivalence and completed-recap cleanup.
+- `test_v13_ws5_mcp_release.py` — UTF-8 MCP framing, revision negotiation,
+  malformed/batch/notification handling, request-ID collisions, installer
+  verification and release identity.
+
+The offline lifecycle fixture (`test_v124_controlling_chat.py`) exercises plan,
+implement, local verification, Reviewer, one Architect correction, fresh review
+and acceptance. Explicit gates, exhausted recovery, corrupt custody, one
+parallel writer, compact transport and stale verification refusal have separate
+fixtures. Live paid routes, deployment, real Docker pulls, Windows desktop and
+host-mediated MCP elicitation are **not** covered and remain release-evidence
+limits.
+
+The required gate covers more than the reduced discovery tree. CI has three
+required jobs:
+
+- **`deterministic`** runs `python3 -m unittest discover -s scripts/tests` on
+  Python 3.10, 3.12 and 3.13, then repeats the two hermetic checks with exported
+  `ABDULLAH_STATE_DIR`, `ABDULLAH_CHECKOUT_REGISTRY` and `ABDULLAH_CONFIG`
+  overrides. It includes the full 25-test parallel-writer module restored from
+  the pre-reduction tree and the seven correction-02 fallback-authority cases.
+- **`restored`** runs the archived correction/reconnect lifecycle, supervisor
+  evidence reuse and quiet/interrupted Implementer cases that the reduction
+  removed from discovery: `test_v121_combined_lifecycle.CombinedLifecycleTests`,
+  `test_v121_evidence_reuse.EvidenceReuseTests`,
+  `test_v124_controlling_chat.ControllingChatLifecycleTests`, the two
+  `test_interactive_recovery.InteractiveWorkflowTests` quiet cases and the four
+  interrupted/recovered-dispatch methods.
+- **`fallback-authority`** runs `test_v125_fallback_authority` normally and
+  again under exported `ABDULLAH_*` overrides.
+
+The remaining archive stays manual on purpose: it duplicates current contract
+coverage or asserts superseded command surfaces, and the full archive was
+measured at roughly 1h47m serial. The split keeps the load-bearing exceptions
+required without making every pull request pay that cost. The module-by-module
+coverage map is
+[scripts/tests/README.md](../scripts/tests/README.md). The restored job is a
+serial runner in CI; the opt-in parallel helper is a developer diagnostic, not
+the gate.
+
+On the tested revision `f26ce2c` (tree `991590311199020bbd361186a33915f7b1927a61`),
+Python 3.10.12 with a scrubbed PATH (no host `pytest`) ran the deterministic
+suite as **589 tests in 903.6 s** (7 skips, exit 0), the restored job as
+**24 tests in 425.5 s** (exit 0) and reused the unchanged correction-03
+fallback-authority result (**15 tests in 446.7 s**, exit 0). The
+exported-override checks ran the same 24 restored tests in 433.4 s, plus the 14
+orchestrator and 16 correction tests, all passing. Every checksum in
+`SHA256SUMS.txt` also verified from a `git archive` of the evidence commit.
+Exact commands, raw logs, counts and the serial-fallback record are in
+[release-evidence/v1.3.0/results.txt](release-evidence/v1.3.0/results.txt).
 
 **Reviewer packet proof (v1.2.2 repair).** `test_v122_reviewer_packet_proof.py`
 builds a disposable linked worktree, records a real writer delta, runs a

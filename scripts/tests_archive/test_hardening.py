@@ -18,7 +18,8 @@ class HardeningTests(unittest.TestCase):
     def test_resume_cannot_overwrite_active_supervisor_checkpoint(self):
         with patch.object(orc, 'load', return_value=(self.rundir, self.state)), patch.object(orc, 'detach') as detach:
             with orc.exclusive(self.rundir):
-                with self.assertRaisesRegex(RuntimeError, 'Another supervisor'):
+                with self.assertRaisesRegex(
+                        RuntimeError, 'nested lock acquisition|Another supervisor'):
                     orc.modify('test-run00', 'resume')
         detach.assert_not_called()
 

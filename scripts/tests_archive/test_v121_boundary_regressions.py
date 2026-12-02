@@ -698,7 +698,12 @@ class SingleWriterApprovalTests(BoundaryBase):
             dirty=True, route=route)
         self.assertFalse(launched)
         self.assertEqual(self.state["status"], "blocked")
-        self.assertIn("route_grant", self.state["pause_reason"])
+        # A stale/invalid semantic binding is reported as route_binding before
+        # any grant decision; either typed blocker must stop the dispatch.
+        self.assertTrue(
+            "route_grant" in self.state["pause_reason"]
+            or "route_binding" in self.state["pause_reason"],
+            self.state["pause_reason"])
         self.assertFalse(any("parallel_grant" in (item.get("kind") or "")
                              for item in self.state["permission_preflight"]["missing"]))
 

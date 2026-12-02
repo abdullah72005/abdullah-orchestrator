@@ -7,7 +7,7 @@ description: Run or resume Abdullah's durable, quota-aware software engineering 
 
 One interactive conversation is the coordinator. The visible model (Luna Medium in Codex) talks to the user and invokes a bundled Python MCP supervisor. The supervisor owns execution state, process lifecycle, checkpoints, verification and recovery; a separate strong Architect (Sol High in Codex) makes consequential decisions. The **original** `abdullah-architect` and `abdullah-implementer` remain untouched.
 
-Public product version **1.2.5**. The internal supervisor protocol remains
+Public product version **1.3.0**. The internal supervisor protocol remains
 `3.1.0`, state/config schema `3`, and report contract `2`; a public tag never
 renumbers them. `python3 scripts/orchestrator.py version` prints all identifiers.
 See `docs/versioning.md` for upgrade and compatibility policy.
@@ -91,7 +91,7 @@ Legacy detached `start --background` mode is optional, is **not** the default, a
 2. Copy the whole skill directory onto the WSL filesystem and run `python3 scripts/install_wsl.py` from its root. The installer links the skill into `~/.agents/skills/abdullah-orchestrator` (Codex discovery) and `~/.claude/skills/abdullah-orchestrator` (Claude discovery), refuses to overwrite unrelated files, and creates the editable config.
 3. Edit `~/.config/abdullah-orchestrator/config.json`; verify the paid Go account and exact model/variant identifiers. Run:
    `python3 scripts/orchestrator.py doctor --project /absolute/dev/project`
-4. Register the interactive MCP server once (or use `install_wsl.py --register-codex`):
+4. Register the interactive MCP server once (or use `install_wsl.py --register-codex`, which also installs the per-server seconds timeout and `ABDULLAH_CONFIG` environment in `$CODEX_HOME/config.toml` and verifies the effective record twice):
    `codex mcp add abdullah-orchestrator -- python3 <SKILL_DIR>/scripts/orchestrator.py mcp`
    Then set the per-server timeout in `~/.codex/config.toml` and restart Codex:
 
@@ -137,8 +137,11 @@ not as success.
 3. Register the stdio MCP server in the installed CLI's settings, or merge it
    safely with an explicit path:
    `python3 scripts/install_wsl.py --register-antigravity --antigravity-settings <PATH>`.
-   The writer refuses a missing/invalid/conflicting file, preserves unrelated
-   servers, backs up before rewriting and never invents a schema.
+   The writer refuses a missing/invalid file or a different schema, preserves
+   unrelated servers, backs up privately before rewriting, repairs a stale
+   orchestrator entry, records the environment and verifies twice. Without an
+   explicit path it requires exactly one existing candidate and never
+   auto-selects the first.
 4. Keep a **server-scoped** communication timeout above `max_stage_seconds`
    with margin. The shipped bound is 18,000,000 ms (5 h) against a 17,000 s
    budget; `install_wsl.py` rejects an insufficient bound. Do not apply it
@@ -198,7 +201,7 @@ Use the MCP tools below. Every tool except `orchestrator_start` and `orchestrato
 8. **Resume the same conversation** — `orchestrator_resume` with `run_id`, then continue with `orchestrator_stage`. Resume only marks the paused run runnable; it does not execute a stage. Pending-stage preflight can still block resume and lists the exact actions; a completed paid role's exhausted grant is shown as deferred rather than blocking unrelated work. Finished lanes whose durable results await collection and exact integration checkpoints need no new grant; a pending approved fallback is preflighted against the route it will actually use, so an unused primary does not block it. Do not bypass the gate or start a parallel lane before its authority reservation succeeds.
 9. **Attach from a new conversation** — `orchestrator_runs` to list recent runs, then `orchestrator_status` for the chosen `run_id`. Read `status_line` and follow its saved `next_action`: observe a live attempt at a paced interval, resume only when instructed, reconcile uncertain ownership, or run one stage when indicated. Refresh status after contention or a lost result; never dispatch a second stage while an attempt is live.
 10. **Reconcile an uncertain run** — `orchestrator_reconcile` with `run_id`. It succeeds only when the unified containment gate proves the recorded session, launch record, job/run markers, check token, descendants and escaped processes are all stopped. It also discovers parallel lanes whose execution is uncertain even when the parent has no `active_job`/`active_check`; completed siblings and any pending scoped authorization are preserved. It clears the stale active job/check and disarms unrelated retry sessions; it fails closed when any marked survivor remains. Never retry before reconciliation. If no launch identity was ever persisted, the **user** must inspect the exact situation and run the CLI `reconcile RUN_ID --launch-missing --evidence '<inspection>'`; this writes an audited resolution and does not execute a model.
-11. **Plan approval / consultation** — automatic progression is the default: a valid plan goes to implementation without an approval gate regardless of risk, complexity or writer count. Only an explicit user request for design consultation (`plan_approval: true` at start, or an explicit ask later) creates a gate; the user answers **in the controlling conversation**, and the coordinator records that exact reply with `orchestrator_consult` (`run_id`, `response`, optional `decision: "accept" | "amend"`). A material reply creates a versioned amended plan; accepting the unchanged proposal needs no separate terminal command. `approve-plan` remains a human-only CLI action for legacy/manual use and is never an MCP tool; `approve-fallback` and `authorize-route` are likewise human-only. A model cannot approve its own plan or authorize its own paid route.
+11. **Plan approval / consultation** — automatic progression is the default: a valid plan goes to implementation without an approval gate regardless of risk, complexity or writer count. Only an explicit user request for design consultation (`plan_approval: true` at start, or an explicit ask later) creates a gate; the user answers **in the controlling conversation**, and the coordinator records that exact reply with `orchestrator_consult` (`run_id`, `response`, optional `decision: "accept" | "amend"`). `orchestrator_consult` never grants consent: accepting an unchanged proposal requires the bound human-interactive terminal command it returns (`approve-plan <run> --confirm <challenge>`), which the user runs themselves. Show that exact command from `status`/`consult` and wait; never claim to have approved it. A material reply creates a versioned amended plan and a fresh proposal-bound challenge. `approve-plan` is never an MCP tool; `approve-fallback` and `authorize-route` are likewise human-only. A model cannot approve its own plan or authorize its own paid route.
 12. **Configure models** — `orchestrator_models` (optional `run_id`) is the discoverable configure-models entry point; CLI: `orchestrator.py models [ID]`. It shows provider, model, effort/variant, billing, metadata availability and effective pins for Architect, Explorer, Implementer and Reviewer, distinguishes the host-managed conversation model from the dispatched Architect, and lists which architect hosts are configured. Changes reuse config validation, the run `routes` override, `switch-role` preview/apply and `authorize-route`; unsupported or paid routes are refused before dispatch.
 13. **Inspect run-scoped check exceptions** — `orchestrator_check_exceptions` with `run_id` lists automatic/scoped exceptions bound to this run, checkout, plan revision and exact argv. They never change shared configuration or another saved run, and never authorize paid routes, destructive actions, credentials or external access.
 14. **Resolve checkout ownership** — a `checkout_conflict` result or `orchestrator_status` conflict is not retried. Inspect `orchestrator_runs` and the CLI `checkout-status --project PATH`. An inactive conflicting run may be retired with `retire RUN_ID --reason ... --acknowledge ...`; an orphaned registry record may be cleared with `checkout-recover --project PATH --owner RUN_ID --reason ... --acknowledge ...`; a legacy run may be adopted with `adopt RUN_ID`. These are **user-executed CLI actions**, not MCP tools and not routine stage calls. The coordinator must show the exact command and wait; it must not claim to have performed a protected action. Sensitive CLI actions are disabled by default (`authorization.sensitive_cli_enabled: false`); the user must enable them in the local config. An initializing owner only gets retry/status guidance, never retirement or adoption advice.
@@ -326,11 +329,16 @@ conversation**:
   `orchestrator_consult` (`response`, `decision: "amend"`), which creates a
   versioned amended plan; then `orchestrator_resume` and `orchestrator_stage` to
   obtain it. The amendment carries the user's verbatim text.
-- Acceptance of the unchanged proposal: record it with `orchestrator_consult`
-  (`decision: "accept"`, or the default classification when it is unambiguous).
-  No separate terminal command is required and the run becomes runnable.
-- A stale reply (older plan revision or amendment epoch) is rejected; answer
-  the current revision.
+- Acceptance of the unchanged proposal: `orchestrator_consult` records the
+  discussion but cannot approve. Show the bound command from
+  `consultation.accept_action` (also in status/consult `refusal.confirmation`)
+  and wait for the user to run
+  `operator: approve-plan <run> --confirm <bound-challenge>` in their own
+  interactive terminal. A bare `approve-plan:<run>` token is refused.
+- A stale reply or command (older proposal digest, checkout/lease, plan revision
+  or amendment epoch) is rejected; show the current challenge and ask again.
+- Host-mediated elicitation is not advertised by any supported client (Codex,
+  Claude, Antigravity), so the terminal path is the only consent route.
 
 Consultation is separate from sensitive authorization. Chat discussion and
 answers inform the plan but cannot grant paid-route, destructive-operation,

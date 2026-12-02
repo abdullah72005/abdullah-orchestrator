@@ -139,55 +139,45 @@ class GrantContentionTests(unittest.TestCase):
         ledger = orc.load_grant_ledger(self.folder)
         self.assertEqual(orc._grant_usage(ledger["grants"]["grant"]), 1)
 
-    def test_holder_release_lets_a_waiter_proceed(self):
-        ready = self.folder / "ready-one"
-        holder = self.spawn(ready=str(ready), hold=0.4, rid="intent-one")
-        self.wait_for(ready)
-        waiter = self.spawn(rid="intent-two")
-        self.assertTrue(self.output(holder)["ok"])
-        self.assertTrue(self.output(waiter)["ok"])
+    def reset_grant(self, max_dispatches=2):
+        self.entry["max_dispatches"] = max_dispatches
+        self.entry_path.write_text(json.dumps(self.entry))
         ledger = orc.load_grant_ledger(self.folder)
-        self.assertEqual(orc._grant_usage(ledger["grants"]["grant"]), 2)
+        ledger["grants"]["grant"].update({"max_dispatches": max_dispatches,
+                                          "reservations": [], "releases": []})
+        orc._save_grant_ledger(self.folder, ledger)
 
-    def test_bounded_wait_timeout_is_not_supervisor_ownership(self):
-        ready = self.folder / "ready-one"
-        first = self.spawn(ready=str(ready), hold=1.5, rid="intent-one")
-        self.wait_for(ready)
-        second = self.spawn(rid="intent-two", wait=0.25)
-        two = self.output(second)
-        self.assertFalse(two["ok"], two)
-        self.assertIn("GrantLedgerTimeout", two["error"])
-        self.assertIn("ledger", two["error"])
-        self.assertNotIn("Another supervisor", two["error"])
-        self.assertTrue(self.output(first)["ok"])
+    def test_wait_timeout_cancel_and_deadline_are_typed_and_consume_nothing(self):
+        for kind in ("timeout", "cancel", "deadline"):
+            with self.subTest(kind=kind):
+                self.reset_grant()
+                ready = self.folder / f"ready-{kind}"
+                first = self.spawn(ready=str(ready), hold=1.2, rid="intent-" + kind)
+                self.wait_for(ready)
+                cancel = self.folder / f"cancel-{kind}"
+                options = {"timeout": {"wait": 0.25},
+                           "cancel": {"cancel_file": str(cancel)},
+                           "deadline": {"deadline": 0.25}}[kind]
+                second = self.spawn(rid="second-" + kind, **options)
+                if kind == "cancel":
+                    time.sleep(0.15)
+                    cancel.write_text("cancel")
+                two = self.output(second)
+                self.assertFalse(two["ok"], two)
+                self.assertTrue(self.output(first)["ok"])
+                ledger = orc.load_grant_ledger(self.folder)
+                self.assertEqual(orc._grant_usage(ledger["grants"]["grant"]), 1)
+                if kind == "timeout":
+                    self.assertIn("GrantLedgerTimeout", two["error"])
+                    self.assertIn("ledger", two["error"])
+                    self.assertNotIn("Another supervisor", two["error"])
+                elif kind == "cancel":
+                    self.assertIn("GrantWaitCancelled", two["error"])
+                else:
+                    self.assertIn("GrantDeadlineExpired", two["error"])
+                    self.assertIn("deadline", two["error"])
 
-    def test_cancel_while_waiting_fails_fast_without_consuming(self):
-        ready = self.folder / "ready-one"
-        cancel = self.folder / "cancel"
-        first = self.spawn(ready=str(ready), hold=1.5, rid="intent-one")
-        self.wait_for(ready)
-        second = self.spawn(rid="intent-two", cancel_file=str(cancel))
-        time.sleep(0.15)
-        cancel.write_text("cancel")
-        two = self.output(second)
-        self.assertFalse(two["ok"], two)
-        self.assertIn("GrantWaitCancelled", two["error"])
-        self.assertTrue(self.output(first)["ok"])
-        ledger = orc.load_grant_ledger(self.folder)
-        self.assertEqual(orc._grant_usage(ledger["grants"]["grant"]), 1)
-
-    def test_deadline_while_waiting_is_reported_separately(self):
-        ready = self.folder / "ready-one"
-        first = self.spawn(ready=str(ready), hold=1.5, rid="intent-one")
-        self.wait_for(ready)
-        second = self.spawn(rid="intent-two", deadline=0.25)
-        two = self.output(second)
-        self.assertFalse(two["ok"], two)
-        self.assertIn("GrantDeadlineExpired", two["error"])
-        self.assertIn("deadline", two["error"])
-        self.assertTrue(self.output(first)["ok"])
-
-    def test_holder_crash_releases_the_kernel_lock(self):
+    def test_dead_and_foreign_holders_do_not_block_the_ledger(self):
         ready = self.folder / "held"
         holder = subprocess.Popen(
             [sys.executable, "-c", HOLDER, str(ORCHESTRATOR), str(self.folder),
@@ -200,9 +190,36 @@ class GrantContentionTests(unittest.TestCase):
         result = self.output(child)
         self.assertTrue(result["ok"], result)
         self.assertLess(result["seconds"], 1.0)
+        # A foreign supervisor lock is independent of the dedicated ledger lock.
+        self.reset_grant()
+        held = self.folder / "supervisor-held"
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import importlib.util,pathlib,sys,time\n"
+             "s=importlib.util.spec_from_file_location('h',sys.argv[1])\n"
+             "o=importlib.util.module_from_spec(s);sys.modules[s.name]=o;s.loader.exec_module(o)\n"
+             "with o.exclusive(pathlib.Path(sys.argv[2])):\n"
+             "    pathlib.Path(sys.argv[3]).write_text('held')\n"
+             "    time.sleep(30)\n",
+             str(ORCHESTRATOR), str(self.folder), str(held)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.wait_for(held)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "Another supervisor"):
+                with orc.exclusive(self.folder):
+                    pass
+            child = self.spawn(rid="intent-despite-supervisor", wait=1.0)
+            result = self.output(child)
+            self.assertTrue(result["ok"], result)
+            self.assertLess(result["seconds"], 1.0)
+        finally:
+            proc.send_signal(signal.SIGKILL)
+            proc.communicate(timeout=10)
 
-    def test_crash_before_durable_reservation_consumes_nothing(self):
-        ready = self.folder / "ready-one"
+    def test_crash_and_replay_semantics_are_conservative(self):
+        # A crash before the durable write consumes nothing; the same intent may
+        # then be retried successfully.
+        ready = self.folder / "ready-before"
         child = self.spawn(ready=str(ready), rid="intent-before",
                            mode="crash-before-save")
         self.wait_for(ready)
@@ -213,62 +230,35 @@ class GrantContentionTests(unittest.TestCase):
         self.assertTrue(self.output(retry)["ok"])
         ledger = orc.load_grant_ledger(self.folder)
         self.assertEqual(orc._grant_usage(ledger["grants"]["grant"]), 1)
-
-    def test_crash_after_durable_reservation_is_conservative_and_idempotent(self):
-        ready = self.folder / "ready-one"
+        # A crash after the durable write is conservative and idempotent.
+        self.reset_grant()
+        ready = self.folder / "ready-after"
         child = self.spawn(ready=str(ready), rid="intent-after",
                            mode="crash-after-save")
         self.wait_for(ready)
         child.communicate(timeout=10)
         ledger = orc.load_grant_ledger(self.folder)
         self.assertEqual(orc._grant_usage(ledger["grants"]["grant"]), 1)
-        # Retrying the same reservation id must not consume again.
         retry = self.spawn(rid="intent-after")
         result = self.output(retry)
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["used"], 1)
         ledger = orc.load_grant_ledger(self.folder)
         self.assertEqual(len(ledger["grants"]["grant"]["reservations"]), 1)
-
-    def test_same_id_replay_across_processes_consumes_once(self):
+        # The same reservation id across two processes consumes once.
+        self.reset_grant()
         first = self.spawn(rid="same-intent")
         second = self.spawn(rid="same-intent")
         self.assertTrue(self.output(first)["ok"])
         self.assertTrue(self.output(second)["ok"])
         ledger = orc.load_grant_ledger(self.folder)
         self.assertEqual(len(ledger["grants"]["grant"]["reservations"]), 1)
-
-    def test_supervisor_ownership_remains_nonblocking_and_independent(self):
-        holder = self.folder / "supervisor-held"
-        proc = subprocess.Popen(
-            [sys.executable, "-c",
-             "import importlib.util,pathlib,sys,time\n"
-             "s=importlib.util.spec_from_file_location('h',sys.argv[1])\n"
-             "o=importlib.util.module_from_spec(s);sys.modules[s.name]=o;s.loader.exec_module(o)\n"
-             "with o.exclusive(pathlib.Path(sys.argv[2])):\n"
-             "    pathlib.Path(sys.argv[3]).write_text('held')\n"
-             "    time.sleep(30)\n",
-             str(ORCHESTRATOR), str(self.folder), str(holder)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.wait_for(holder)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "Another supervisor"):
-                with orc.exclusive(self.folder):
-                    pass
-            # The dedicated ledger lock is independent of supervisor ownership.
-            child = self.spawn(rid="intent-despite-supervisor", wait=1.0)
-            result = self.output(child)
-            self.assertTrue(result["ok"], result)
-            self.assertLess(result["seconds"], 1.0)
-        finally:
-            proc.send_signal(signal.SIGKILL)
-            proc.communicate(timeout=10)
-
-    def test_stale_parent_save_cannot_reset_durable_usage(self):
+        # A stale parent snapshot cannot reset durable usage.
+        self.reset_grant()
         stale = {"id": "aor31-test", "route_authorizations": [
             {"id": "grant", "role": "explorer", "route_sha256": "route",
              "max_dispatches": 2, "used": 0}]}
-        child = self.spawn(rid="intent-one")
+        child = self.spawn(rid="intent-stale")
         self.assertTrue(self.output(child)["ok"])
         orc._sync_grant_usage(stale, self.folder)
         self.assertEqual(stale["route_authorizations"][0]["used"], 1)
@@ -424,6 +414,13 @@ class CallModelGrantWaitTests(unittest.TestCase):
                                  cfg=self.cfg)
         orc.save(self.rundir, self.state)
         holder = self.start_holder()
+        # The subject is grant-ledger deadline/contention classification.
+        # Read-only path confinement has separate required regressions; admit
+        # the pinned usage-billed route for both negative controls below.
+        boundary = patch.object(orc, "read_only_adapter_boundary_blocker",
+                                return_value=None)
+        boundary.start()
+        self.addCleanup(boundary.stop)
         try:
             self.cfg["limits"]["max_grant_lock_wait_seconds"] = 5.0
             with self.assertRaisesRegex(RuntimeError, "deadline|ledger"):

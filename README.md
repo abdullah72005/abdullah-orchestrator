@@ -7,7 +7,7 @@
 <p align="center"><strong>Strong-model decisions. Cost-conscious execution. Independent verification. One controlling conversation.</strong></p>
 
 <p align="center">
-  <a href="CHANGELOG.md#125--2026-12-01"><img alt="Release v1.2.5" src="https://img.shields.io/badge/release-v1.2.5-2f6f4e"></a>
+  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3"><img alt="Release v1.3" src="https://img.shields.io/badge/release-v1.3-2f6f4e"></a>
   <a href="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab"></a>
   <a href="#requirements"><img alt="Runtime: standard library only" src="https://img.shields.io/badge/runtime-stdlib%20only-4b5563"></a>
@@ -144,25 +144,31 @@ cd abdullah-orchestrator
 python3 scripts/install_wsl.py --register-codex
 ```
 
-`main` currently publishes v1.2.5. The latest tagged release remains
-[`v1.2.4`](https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4);
+The latest tagged release is
+[`v1.3`](https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3);
 check it out for a reproducible tagged install, or install from `main` for the
-latest state. If you install from `main`, record `git rev-parse HEAD` so you can
-return to the exact commit you validated.
+latest state. The original public release is the
+[`v1.0.0` tree](https://github.com/abdullah72005/abdullah-orchestrator/tree/v1.0.0).
+If you install from `main`, record `git rev-parse HEAD` so you can return to the
+exact commit you validated.
 
-The v1.2.5 changes, review and evidence are in
-[CHANGELOG.md](CHANGELOG.md#125--2026-12-01); historical v1.2.4, v1.2.3, v1.2.2
+The v1.3 release changes, review and evidence are in
+[CHANGELOG.md](CHANGELOG.md#130--2026-12-01); historical v1.2.4, v1.2.3, v1.2.2
 and the v1.2.1 Batch 01 evidence remain in the same changelog and in
 [docs/release-evidence/verified-parallel-orchestration/](docs/release-evidence/verified-parallel-orchestration/README.md).
 
-The installer is idempotent and refuses to overwrite unrelated skills or
-servers. It:
+The installer is idempotent and never overwrites unrelated skills or servers.
+It:
 
 1. links the skill into `~/.agents/skills/abdullah-orchestrator` (Codex) and
    `~/.claude/skills/abdullah-orchestrator` (Claude; `--no-claude` to skip);
-2. creates `~/.config/abdullah-orchestrator/config.json` from the example
-   **without overwriting an existing config**;
-3. with `--register-codex`, registers the stdio supervisor if it is absent.
+2. creates `$ABDULLAH_CONFIG` when set (otherwise
+   `~/.config/abdullah-orchestrator/config.json`) from the example **without
+   overwriting an existing config**;
+3. with `--register-codex`, writes or repairs the stdin server table in
+   `$CODEX_HOME/config.toml` with the executable, args, `tool_timeout_sec` and
+   `ABDULLAH_CONFIG`, then verifies it twice. A stale orchestrator entry is
+   repaired after a private `0600` backup; unrelated tables are preserved.
 
 Edit the config for your catalog, then preflight a real project:
 
@@ -207,9 +213,10 @@ action and a bounded recovery classification.
 Design consultation remains opt-in (`plan_approval: true`). The user answers in
 the controlling conversation and the coordinator records that exact reply with
 `orchestrator_consult`; a material reply becomes a versioned amendment, and
-accepting the unchanged plan needs no terminal command. Paid-route,
-destructive-operation, deployment, credential and external-access authorization
-stay separate human-only actions.
+acceptance of the unchanged plan requires the user to run the bound
+`approve-plan <run> --confirm <challenge>` terminal command from status/consult.
+Paid-route, destructive-operation, deployment, credential and external-access
+authorization stay separate human-only actions.
 
 **Configure models** in one place: MCP `orchestrator_models` or
 `orchestrator.py models [RUN]`. It shows Architect (per host), Explorer,
@@ -249,9 +256,13 @@ python3 scripts/install_wsl.py --register-antigravity \
   --antigravity-settings ~/.gemini/settings.json   # or the installed CLI's real path
 ```
 
-The writer only merges into an existing settings file, refuses conflicts,
-preserves unrelated servers and backs up before rewriting. It never guesses a
-missing schema. `agy` is absent from the candidate's validation shell, so
+The writer only merges into an existing settings file, preserves unrelated
+servers and backs up privately before rewriting. Without an explicit path it
+requires exactly one existing candidate; zero or several candidates exit with
+explicit `--antigravity-settings` guidance instead of auto-selecting. It
+repairs a stale orchestrator entry, records the executable, args, millisecond
+timeout and `ABDULLAH_CONFIG` environment, and never guesses a missing schema.
+`agy` is absent from the candidate's validation shell, so
 Antigravity dispatch and live validation remain actionable blockers until the
 installed CLI is verified with a real model catalogue, effort support,
 authentication and billing classification.
@@ -415,11 +426,13 @@ uses the blocker for a question that must be answered before a valid plan is
 possible. The coordinator presents that actual proposal or question. The user's
 reply is handled in the controlling conversation and recorded with
 `orchestrator_consult`: a material answer becomes a versioned amended plan, while
-accepting the unchanged plan needs no terminal command. A stale reply from an
-older plan revision is rejected. Chat discussion never grants paid-route or
-destructive authorization, and approval of an earlier plan cannot authorize its
-revision. Once an amendment supersedes a blocked question, status reports
-replanning pending rather than the answered question.
+acceptance of the unchanged plan requires the user to run the bound
+`approve-plan <run> --confirm <challenge>` terminal command from status/consult.
+A stale reply or command from an older proposal digest or plan revision is
+rejected. Chat discussion never grants paid-route or destructive authorization,
+and approval of an earlier plan cannot authorize its revision. Once an amendment
+supersedes a blocked question, status reports replanning pending rather than the
+answered question.
 
 Protected human-only actions are **not** MCP tools and run in your own terminal
 when needed:
@@ -432,7 +445,8 @@ python3 scripts/orchestrator.py authorize-check <RUN> --argv '["python3","-m","u
 ```
 
 `approve-plan` remains available for a legacy/manual gate but is no longer the
-normal consultation path.
+normal consultation path; when a gate exists, show the bound challenge from
+status/consult instead of a bare run-id token.
 
 > [!WARNING]
 > The CLI `start` command is **not** the state-only `orchestrator_start` tool.
@@ -556,8 +570,9 @@ through to Claude behavior. `agy` dispatch is separately guarded: installed-help
 capability gating, stdin-only UTF-8 transport for large Arabic prompts, terminal
 structured reports with session identity, and rejection of incomplete streams,
 conflicting results, wrong sessions, permission-denied work and unsupported
-model/effort. Setup merges settings by explicit path, backs up first, is
-idempotent, and refuses missing, invalid or conflicting files. Antigravity is
+model/effort. Setup uses an explicit path or a deterministic single candidate,
+backs up privately, is idempotent, repairs a stale orchestrator entry and refuses
+missing, invalid, ambiguous or unsupported files. Antigravity is
 **fixture-tested; authenticated CLI and Windows desktop acceptance is pending**,
 including a stage longer than 180 s, rendering, interruption, reconnect and
 resume.
@@ -569,9 +584,10 @@ regardless of risk, complexity or writer count. Design consultation remains
 opt-in: an explicit request creates a gate, and the user answers in the
 controlling conversation. The coordinator records that reply with
 `orchestrator_consult`; a material reply creates a versioned amended plan, a
-stale reply is rejected, and accepting an unchanged proposal needs no separate
-command. Human-only `approve-plan`, `authorize-route`, `approve-fallback` and
-`retire` remain CLI-only.
+stale reply or command is rejected, and accepting an unchanged proposal requires
+the bound `approve-plan <run> --confirm <challenge>` terminal command shown by
+status/consult. Human-only `approve-plan`, `authorize-route`, `approve-fallback`
+and `retire` remain CLI-only.
 
 ### Model controls
 
@@ -861,18 +877,18 @@ part of this v1.2.0 list.
 
 ## Tested behavior
 
-**v1.2.5 release (offline, no model calls):** the repair is
-`20d60b6bb4cb59c4a2fd671f7ee1825bcd8a2e2f` (`20d60b6`), Architect-approved on
-`main`. Focused v1.2.5 checks cover attempt-bound Reviewer and preflight
-refusals, continuation and reattachment, legacy route recovery, and saved-route
-and fallback selection, grants and authority. A scripted fixture drove the
-legacy refusal through one repaired boundary, one Implementer, fresh
-verification, independent review and an Architect verdict: it reached an
-**approved** verdict with **zero "continue" messages**. Ordinary Codex desktop
-acceptance with the normally installed v1.2.5 skill remains open. The earlier
-v1.2.4 CLI trial and its limits are recorded below and in
-[CHANGELOG.md](CHANGELOG.md#124--2026-11-29). No tests were rerun for the release
-metadata alone.
+**v1.3 release (offline, no model calls):** the QA remediation batch is
+recorded in [CHANGELOG.md](CHANGELOG.md#130--2026-12-01) and in the local
+Architect report. Focused checks cover typed continuation, durable retry
+budgets, protected plan/handoff consent, process and lease custody, positive
+verification recipes, source identity, bounded transport, route semantics and
+MCP framing. A synthetic-provider fixture drove plan, implement, local
+verification, Reviewer, one Architect correction, fresh review and acceptance;
+separate fixtures cover pause/reconnect, compact transport, explicit gates,
+exhausted recovery, corrupt custody, one parallel writer and stale verification
+refusal. Live paid routes, deployment, real Docker pulls, Windows desktop and
+host-mediated MCP elicitation were not run and remain explicit release-evidence
+limits. The earlier v1.2.4 CLI trial and its limits are recorded below.
 
 **v1.2.4 release (offline, no model calls; previous release):** the repair is
 `c8ecb1f3e640bc42028395504963bcf6f9816ce8` (`c8ecb1f`), Architect-approved on
@@ -1036,9 +1052,10 @@ Reporting: [SECURITY.md](SECURITY.md).
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom → cause → exact recovery command |
 | [docs/versioning.md](docs/versioning.md) | Public release vs supervisor, schema and contract versions |
 | [docs/validation.md](docs/validation.md) | Test evidence, E2E milestone, explicit non-claims |
-| [CHANGELOG.md](CHANGELOG.md) | v1.2.5 changes, review, evidence and historical release notes |
+| [CHANGELOG.md](CHANGELOG.md) | v1.3 release changes, review, evidence and historical release notes |
 | [docs/release-evidence/verified-parallel-orchestration/](docs/release-evidence/verified-parallel-orchestration/README.md) | v1.2.1 Batch 01 acceptance evidence and measurements (historical) |
 | [docs/release-evidence/live-progress/](docs/release-evidence/live-progress/README.md) | Follow-up live-progress evidence, desktop fixture and operator steps |
+| [docs/controlling-chat.md](docs/controlling-chat.md) | One-turn continuation, consent gates and the operator trust boundary |
 | [docs/security-model.md](docs/security-model.md) | Trust boundaries, permissions, limitations |
 | [docs/maintenance.md](docs/maintenance.md) | Distribution, backup, rollback, OpenCode V1→V2 handoff |
 | [docs/audit/](docs/audit/) | Independent audit findings and before/after probes |
@@ -1047,19 +1064,19 @@ Reporting: [SECURITY.md](SECURITY.md).
 ## Project status
 
 > [!IMPORTANT]
-> **Project status — v1.2.5 published on `main`.** Codex + OpenCode V2 is
+> **Project status — v1.3 released.** Codex + OpenCode V2 is
 > the primary route; Codex + OpenCode Go end-to-end execution and
 > interrupted-run recovery are demonstrated. OpenCode V1 remains experimental.
 > Claude Code has passed installed-CLI registration and a headless
 > fixture-backed planning stage, and the Windows Codex desktop with a WSL agent
 > completed planning and implementation through the disposable supervisor.
-> **v1.2.5** binds refusals to the current attempt and keeps the controlling chat
-> in one turn through routine stages, with explicit reattachment after a
-> host-ended turn. It recovers saved routes, and resolves saved fallback
-> approval, grants and material from one authoritative slot with
-> generation-bound authority. Internal protocol, schema and evidence identifiers
-> are unchanged. The repair was approved at `20d60b6`; ordinary Codex desktop
-> acceptance remains open.
+> **v1.3** makes consent explicit and durable, budgets retries by logical
+> boundary, verifies process and checkout ownership before signalling, replaces
+> allow-on-unclassified verification with positive local recipes, and bounds
+> worker transport and reporting. Internal protocol, schema and report-contract
+> identifiers are unchanged; source provenance advances to `4`. Live host,
+> Docker and Windows desktop acceptance remains an explicit release-evidence
+> limit.
 > The v1.2.3 repair was reviewed at `8ee50d3`.
 > **v1.2.3** bounds Reviewer handoffs within the dispatch byte budget and keeps
 > live Implementers observed through quiet periods. Twelve independent focused

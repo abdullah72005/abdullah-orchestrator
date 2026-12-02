@@ -1,0 +1,33 @@
+test_combined_lifecycle (test_v121_combined_lifecycle.CombinedLifecycleTests) ... ok
+test_changed_formal_log_is_refused_before_reviewer_admission (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_correction_cycle_reuses_the_latest_verified_record (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_derived_reuse_record_revalidates_its_original_records (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_integration_extra_check_not_covered_executes_all_checks (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_integration_reuses_per_batch_records (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_log_change_during_strong_decision_cannot_complete (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_multi_batch_repeat_requirement_executes_at_integration (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_removed_log_is_detected_and_forces_one_fresh_execution (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_repeat_log_change_during_final_decision_cannot_complete (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_repeat_requirement_forces_another_execution (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_single_batch_accept_reuses_verified_source_once (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_source_change_after_verify_is_never_silently_accepted (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_tampered_command_log_forces_a_fresh_execution (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_tampered_record_bytes_rewinds_to_verification (test_v121_evidence_reuse.EvidenceReuseTests) ... ok
+test_scripted_client_follows_the_continuation_through_a_held_correction (test_v124_controlling_chat.ControllingChatLifecycleTests)
+A client (not the rendered host) chooses each step from the response. ... ok
+test_single_turn_correction_to_final_verdict (test_v124_controlling_chat.ControllingChatLifecycleTests) ... ok
+test_version_cli_and_skill_report_the_public_release (test_v124_controlling_chat.ControllingChatLifecycleTests) ... ok
+test_coordinator_skill_keeps_a_quiet_attempt_running (test_interactive_recovery.InteractiveWorkflowTests) ... ok
+test_live_quiet_implementer_finishes_the_same_attempt_once (test_interactive_recovery.InteractiveWorkflowTests) ... ok
+test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate (test_interactive_recovery.InteractiveWorkflowTests) ... ok
+test_recap_after_interruption_reports_partial_work_and_next_action (test_interactive_recovery.InteractiveWorkflowTests) ... ok
+test_repeated_interrupt_and_resume_never_duplicates_a_dispatch (test_interactive_recovery.InteractiveWorkflowTests) ... ok
+test_new_session_recovers_run_state_and_next_action (test_interactive_recovery.InteractiveWorkflowTests) ... ok
+
+----------------------------------------------------------------------
+Ran 24 tests in 425.452s
+
+OK
+V124_SCRIPTED_EVIDENCE {"attached_batch": "Batch 1/1", "attached_effort": "high", "attached_elapsed_seconds": 12.0, "attached_header": "Implementer \u00b7 OpenCode Go / DeepSeek V4.1 Flash \u00b7 High \u00b7 Batch 1/1 \u00b7 Running for 12s", "attached_model": "opencode-go/deepseek-v4.1-flash", "attached_revision": "77f7a06851f68911", "attached_task": "Correct batch 1: toy value \u2014 Correct the toy result to use the approved value", "continuation_actions": ["orchestrator_stage", "orchestrator_stage", "orchestrator_stage", "orchestrator_stage", "orchestrator_stage", "orchestrator_stage", "orchestrator_stage", "orchestrator_stage", "none"], "corrections": 1, "final_verdict": "approved", "implementer_jobs": ["6dab3a68d52b", "8a71de881320"], "reviewer_jobs": ["1f835901be10", "80a1b56096ea"], "run_id": "20261202T135641-d401368b", "stage_sequence": ["plan", "implement", "verify", "review", "accept", "implement", "verify", "review", "accept"], "user_continuation_messages": 0}
+V124_EVIDENCE {"accept_attempts": ["f01f496e5c194263", "afc18df3615f4b07"], "attached_batch": "Batch 1/1", "attached_effort": "high", "attached_elapsed_seconds": 12.6, "attached_header": "Implementer \u00b7 OpenCode Go / DeepSeek V4.1 Flash \u00b7 High \u00b7 Batch 1/1 \u00b7 Running for 12s", "attached_model": "opencode-go/deepseek-v4.1-flash", "attached_revision": "1e417b1e4ae2f7cd", "attached_task": "Correct batch 1: toy value \u2014 Correct the toy result to use the approved value", "check_elapsed_seconds": 0.9, "check_header": "Supervisor \u00b7 check 1/1 \u00b7 Batch 1/1 \u00b7 Verifying for 1s", "corrections": 1, "final_verdict": "approved", "implement_attempts": ["10fc9ffee28d4912", "198894ba94904f55"], "implementer_jobs": ["bb4b4aec200a", "3cb1c48b63a8"], "review_attempts": ["review-historical", "08382552585d400f", "4e5a6a601dbf49ea"], "reviewer_jobs": ["79bb450a3fa0", "377cba5a660a"], "run_id": "20261202T135809-065d810e", "stage_sequence": ["plan", "implement", "verify", "review", "accept", "implement", "verify", "review", "accept"], "verification_records": ["/tmp/tmpk8u0bnbu/v124-runs/20261202T135809-065d810e/jobs/verification-0-170ad80e.json", "/tmp/tmpk8u0bnbu/v124-runs/20261202T135809-065d810e/jobs/verification-0-6557f28b.json"]}
+wall=426.15

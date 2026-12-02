@@ -46,10 +46,15 @@ class OpenCodeV2Binary(unittest.TestCase):
                               capture_output=True, text=True, timeout=timeout,
                               check=False)
 
-    def test_version_is_tested_v2_line(self):
-        result = self._run(["--version"])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(orc.opencode_dialect(result.stdout.strip(), cfg=self.cfg), "v2")
+    def test_binary_reports_v2_dialect_and_supports_generated_flags(self):
+        version = self._run(["--version"])
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertEqual(orc.opencode_dialect(version.stdout.strip(), cfg=self.cfg), "v2")
+        result = self._run(["run", "--help"])
+        text = (result.stdout or "") + (result.stderr or "")
+        for flag in ("--agent", "--model", "--format", "--auto", "--session",
+                     "--standalone"):
+            self.assertIn(flag, text)
 
     def test_captured_variant_config_normalizes_to_the_recorded_document(self):
         fixture = json.loads(VARIANT_FIXTURE.read_text())
@@ -82,7 +87,8 @@ class OpenCodeV2Binary(unittest.TestCase):
         self.assertEqual(len(documents), 1)
         self.assertEqual(documents[0]["info"], fixture["normalized_document"])
 
-    def test_parent_config_above_git_root_is_freshly_observed(self):
+    def test_provider_observation_matches_real_normalizer(self):
+        # A parent config above the git root is freshly observed on every call.
         root = Path(self.tmp.name)
         home = root / "parent-home"
         home.mkdir()
@@ -118,70 +124,62 @@ class OpenCodeV2Binary(unittest.TestCase):
         self.assertIn(str(parent), first["effective_files"])
         self.assertNotEqual(first["endpoint_sha256"], second["endpoint_sha256"])
 
-    def test_disjoint_legacy_native_providers_match_real_normalizer(self):
-        root = Path(self.tmp.name)
-        home = root / "mixed-home"
-        home.mkdir()
-        project = root / "mixed-repo"
-        project.mkdir()
-        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        # Legacy and native provider blocks coexist without losing either.
+        mixed_root = root / "mixed"
+        mixed_root.mkdir()
+        mixed_home = mixed_root / "home"
+        mixed_home.mkdir()
+        mixed_project = mixed_root / "repo"
+        mixed_project.mkdir()
+        subprocess.run(["git", "init", "-q", str(mixed_project)], check=True)
         mixed = {"provider": {"opencode-go": {
             "options": {"baseURL": "https://legacy-retained.invalid/v1"}}},
             "providers": {"other-provider": {}}}
-        (project / "opencode.json").write_text(json.dumps(mixed))
-        env = {
+        (mixed_project / "opencode.json").write_text(json.dumps(mixed))
+        mixed_env = {
             "PATH": str(Path(self.bin).parent) + os.pathsep + os.environ["PATH"],
-            "HOME": str(home),
-            "XDG_CONFIG_HOME": str(home / "config"),
-            "XDG_DATA_HOME": str(home / "data"),
-            "XDG_CACHE_HOME": str(home / "cache"),
-            "XDG_STATE_HOME": str(home / "state"),
+            "HOME": str(mixed_home),
+            "XDG_CONFIG_HOME": str(mixed_home / "config"),
+            "XDG_DATA_HOME": str(mixed_home / "data"),
+            "XDG_CACHE_HOME": str(mixed_home / "cache"),
+            "XDG_STATE_HOME": str(mixed_home / "state"),
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
         }
-        with patch.dict(os.environ, env, clear=True):
+        with patch.dict(os.environ, mixed_env, clear=True):
             observed = orc.opencode_provider_observation(
                 {"provider": "opencode", "worker_provider": "opencode-go",
                  "model": "opencode-go/go-model", "effort": "low",
                  "billing": "go"},
-                project=project, cfg=self.cfg, role="explorer")
+                project=mixed_project, cfg=self.cfg, role="explorer")
         self.assertIn("opencode-go", observed["providers"])
         self.assertIn("other-provider", observed["providers"])
 
-    def test_run_help_supports_generated_flags(self):
-        result = self._run(["run", "--help"])
-        text = (result.stdout or "") + (result.stderr or "")
-        for flag in ("--agent", "--model", "--format", "--auto", "--session",
-                     "--standalone"):
-            self.assertIn(flag, text)
-
-    def test_generated_profiles_are_accepted_with_effective_denials(self):
-        for role in ("explorer", "implementer", "reviewer"):
-            with self.subTest(role=role):
-                result = self._run(["debug", "agents", "--standalone"], role=role)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                agents = json.loads(result.stdout)
-                agent = next(a for a in agents if a.get("id") == f"abdullah-{role}")
-                self.assertEqual(agent["mode"], "primary")
-                actual = {(r["action"], r["resource"], r["effect"])
-                          for r in agent["permissions"]}
-                expected = {(r["action"], r["resource"], r["effect"])
-                            for r in orc.opencode_profile(role, "v2")["permissions"]}
-                self.assertTrue(expected.issubset(actual), expected - actual)
-                # Ordered, effective validation: the real CLI's last-match
-                # precedence must still enforce the intended restrictions.
-                orc.validate_v2_effective_permissions(role, agent["permissions"])
-                for action in ("subagent", "external_directory"):
-                    self.assertEqual(
-                        orc.v2_effective_permission(
-                            agent["permissions"], action, "probe"), "deny")
-
-    def test_doctor_introspection_matches_binary(self):
+    def test_generated_profiles_are_accepted_and_introspected_by_the_binary(self):
         with patch.dict(os.environ, {"PATH": str(Path(self.bin).parent)
                                      + os.pathsep + os.environ.get("PATH", "")}):
             for role in ("explorer", "implementer", "reviewer"):
                 with self.subTest(role=role):
-                    self.assertIs(orc.probe_opencode_config(self.project, role, "v2"), True)
+                    result = self._run(["debug", "agents", "--standalone"], role=role)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    agents = json.loads(result.stdout)
+                    agent = next(a for a in agents if a.get("id") == f"abdullah-{role}")
+                    self.assertEqual(agent["mode"], "primary")
+                    actual = {(r["action"], r["resource"], r["effect"])
+                              for r in agent["permissions"]}
+                    expected = {(r["action"], r["resource"], r["effect"])
+                                for r in orc.opencode_profile(role, "v2")["permissions"]}
+                    self.assertTrue(expected.issubset(actual), expected - actual)
+                    # Ordered, effective validation: the real CLI's last-match
+                    # precedence must still enforce the intended restrictions.
+                    orc.validate_v2_effective_permissions(role, agent["permissions"])
+                    for action in ("subagent", "external_directory"):
+                        self.assertEqual(
+                            orc.v2_effective_permission(
+                                agent["permissions"], action, "probe"), "deny")
+                    # Doctor introspection must accept the same binary profiles.
+                    self.assertIs(
+                        orc.probe_opencode_config(self.project, role, "v2"), True)
 
     def _isolated_binary_env(self, home, *, pwd):
         return {

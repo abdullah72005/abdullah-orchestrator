@@ -35,8 +35,12 @@ class AntigravitySetupTests(unittest.TestCase):
             {"limits": {"max_stage_seconds": max_stage_seconds}}), encoding="utf-8")
         return path
 
-    # -- timeout bound ---------------------------------------------------
-    def test_timeout_must_exceed_the_whole_stage_budget(self):
+    def _register(self, path=None, write=True):
+        return install_wsl.register_antigravity(
+            path or self.settings, python=sys.executable, skill=self.skill,
+            config_path=self._config(17_000), write=write)
+
+    def test_timeout_bound_and_manual_snippet_require_headroom(self):
         config = self._config(17_000)
         accepted = install_wsl.server_timeout_bound(config_path=config)
         self.assertTrue(accepted["accepted"])
@@ -57,28 +61,39 @@ class AntigravitySetupTests(unittest.TestCase):
         self.assertTrue(install_wsl.server_timeout_bound(
             config_path=larger, requested_ms=21_000_000)["accepted"])
 
-    def test_timeout_rejects_non_finite_and_absent_bounds(self):
+        # Non-finite, boolean and out-of-range requests are refused.
         config = self._config(17_000)
-        for value in (None, True, "18000000", float("inf"), 0, -1,
+        for value in (True, "18000000", float("inf"), 0, -1,
                       install_wsl.MAX_SERVER_TIMEOUT_MS + 1):
-            if value is None:
-                # None means "use the recommendation", which is valid here.
-                continue
             with self.assertRaises((ValueError, TypeError), msg=repr(value)):
                 install_wsl.server_timeout_bound(
                     config_path=config, requested_ms=value)
 
-    # -- registration writer --------------------------------------------
-    def test_registration_preserves_unrelated_servers_and_is_idempotent(self):
+        snippets = install_wsl.antigravity_manual_snippets(
+            python=sys.executable, skill=self.skill,
+            config_path=self._config(17_000))
+        self.assertEqual(snippets["server_entry"]["timeout"],
+                         install_wsl.RECOMMENDED_SERVER_TIMEOUT_MS)
+        self.assertIn("18000000", " ".join(snippets["manual_steps"]))
+        self.assertIn("17060000", " ".join(snippets["manual_steps"]))
+        self.assertIn("not", snippets["manual_limit"])
+        self.assertIn("available in this environment",
+                      snippets["manual_limit"])
+
+    def test_registration_preserves_unrelated_and_is_idempotent(self):
         self._write({
             "theme": "dark",
             "mcpServers": {"unrelated": {"command": "/usr/bin/other",
                                           "args": ["serve"]}},
         })
         before_unrelated = json.loads(self.settings.read_text())["mcpServers"]["unrelated"]
-        result = install_wsl.register_antigravity(
-            self.settings, python=sys.executable, skill=self.skill,
-            config_path=self._config(17_000))
+        original = self.settings.read_bytes()
+        preview = self._register(write=False)
+        self.assertEqual(preview["state"], "preview")
+        self.assertTrue(preview["changed"])
+        self.assertEqual(self.settings.read_bytes(), original)
+
+        result = self._register()
         self.assertTrue(result["changed"])
         self.assertEqual(result["state"], "registered")
         self.assertTrue(result["backup"] and Path(result["backup"]).exists())
@@ -93,71 +108,54 @@ class AntigravitySetupTests(unittest.TestCase):
                          install_wsl.RECOMMENDED_SERVER_TIMEOUT_MS)
 
         first_bytes = self.settings.read_bytes()
-        again = install_wsl.register_antigravity(
-            self.settings, python=sys.executable, skill=self.skill,
-            config_path=self._config(17_000))
+        again = self._register()
         self.assertFalse(again["changed"])
         self.assertEqual(again["state"], "already_registered")
         self.assertIsNone(again["backup"])
         self.assertEqual(self.settings.read_bytes(), first_bytes)
 
-    def test_conflicting_registration_is_refused_without_writing(self):
-        self._write({"mcpServers": {
-            install_wsl.MCP_SERVER_NAME: {"command": "/usr/bin/claude",
-                                          "args": ["mcp"]}}})
+    def test_stale_registration_is_repaired_with_private_backup(self):
+        self._write({
+            "theme": "dark",
+            "mcpServers": {
+                "unrelated": {"command": "/usr/bin/other", "args": ["serve"]},
+                install_wsl.MCP_SERVER_NAME: {
+                    "command": "/usr/bin/claude",
+                    "args": ["mcp"], "timeout": 1_000},
+            },
+        })
+        before = json.loads(self.settings.read_text())["mcpServers"]["unrelated"]
         original = self.settings.read_bytes()
-        with self.assertRaisesRegex(RuntimeError, "conflicting"):
-            install_wsl.register_antigravity(
-                self.settings, python=sys.executable, skill=self.skill,
-                config_path=self._config(17_000))
-        self.assertEqual(self.settings.read_bytes(), original)
-        self.assertEqual(list(self.root.glob("*.bak")), [])
+        result = self._register()
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["state"], "repaired")
+        self.assertTrue(result["backup"] and Path(result["backup"]).exists())
+        self.assertEqual(oct(Path(result["backup"]).stat().st_mode & 0o777),
+                         "0o600")
+        stored = json.loads(self.settings.read_text())
+        self.assertEqual(stored["theme"], "dark")
+        self.assertEqual(stored["mcpServers"]["unrelated"], before)
+        entry = stored["mcpServers"][install_wsl.MCP_SERVER_NAME]
+        self.assertEqual(entry["timeout"],
+                         install_wsl.RECOMMENDED_SERVER_TIMEOUT_MS)
+        self.assertNotEqual(self.settings.read_bytes(), original)
 
     def test_missing_invalid_or_unsupported_settings_are_not_invented(self):
         missing = self.root / "absent.json"
         with self.assertRaisesRegex(RuntimeError, "No Antigravity settings file"):
-            install_wsl.register_antigravity(
-                missing, python=sys.executable, skill=self.skill,
-                config_path=self._config(17_000))
+            self._register(missing)
         self.assertFalse(missing.exists())
 
         self.settings.write_text("{not json", encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "unparsable"):
-            install_wsl.register_antigravity(
-                self.settings, python=sys.executable, skill=self.skill,
-                config_path=self._config(17_000))
+            self._register()
         self.assertEqual(self.settings.read_text(), "{not json")
 
         self._write({"mcpServers": ["not-an-object"]})
         with self.assertRaisesRegex(RuntimeError, "schema"):
-            install_wsl.register_antigravity(
-                self.settings, python=sys.executable, skill=self.skill,
-                config_path=self._config(17_000))
+            self._register()
 
-    def test_preview_does_not_write(self):
-        self._write({"mcpServers": {}})
-        original = self.settings.read_bytes()
-        result = install_wsl.register_antigravity(
-            self.settings, python=sys.executable, skill=self.skill,
-            config_path=self._config(17_000), write=False)
-        self.assertEqual(result["state"], "preview")
-        self.assertTrue(result["changed"])
-        self.assertEqual(self.settings.read_bytes(), original)
-
-    def test_manual_snippets_state_the_unverified_limit(self):
-        snippets = install_wsl.antigravity_manual_snippets(
-            python=sys.executable, skill=self.skill,
-            config_path=self._config(17_000))
-        self.assertEqual(snippets["server_entry"]["timeout"],
-                         install_wsl.RECOMMENDED_SERVER_TIMEOUT_MS)
-        self.assertIn("18000000", " ".join(snippets["manual_steps"]))
-        self.assertIn("17060000", " ".join(snippets["manual_steps"]))
-        self.assertIn("not", snippets["manual_limit"])
-        self.assertIn("available in this environment",
-                      snippets["manual_limit"])
-
-    # -- desktop bridge --------------------------------------------------
-    def test_desktop_setup_reports_the_real_wsl_identity(self):
+    def test_desktop_setup_reports_identity_and_blocks_without_prerequisites(self):
         self.skill.mkdir()
         with patch.dict(os.environ, {"WSL_DISTRO_NAME": "Ubuntu"}), \
                 patch.object(install_wsl.shutil, "which",
@@ -187,14 +185,13 @@ class AntigravitySetupTests(unittest.TestCase):
         self.assertTrue(any("own MCP settings" in note
                             for note in info["notes"]))
 
-    def test_desktop_setup_blocks_on_unknown_distro_and_missing_clis(self):
         with patch.dict(os.environ, {"WSL_DISTRO_NAME": ""}), \
                 patch.object(install_wsl.shutil, "which", return_value=None):
-            info = install_wsl.desktop_setup(
+            blocked = install_wsl.desktop_setup(
                 python=sys.executable, skill=self.skill,
                 config_path=self._config(17_000))
-        self.assertFalse(info["ok"])
-        joined = " ".join(info["blockers"])
+        self.assertFalse(blocked["ok"])
+        joined = " ".join(blocked["blockers"])
         self.assertIn("WSL_DISTRO_NAME", joined)
         self.assertIn("agy", joined)
         self.assertIn("opencode", joined)

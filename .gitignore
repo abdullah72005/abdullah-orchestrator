@@ -9,6 +9,9 @@ venv/
 config.json
 *.bak
 *.log
+# Sanitized release-evidence logs must be reproducible from the committed tree;
+# every other *.log stays ignored.
+!docs/release-evidence/**/*.log
 runs/
 runs-checkouts/
 .pytest_cache/

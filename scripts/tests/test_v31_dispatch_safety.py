@@ -44,7 +44,13 @@ class DispatchSafetyTests(unittest.TestCase):
         return [path for path in self.root.rglob("*")
                 if path.is_file() and path.suffix in {".json", ".jsonl", ".log"}]
 
-    def test_missing_or_invalid_host_is_refused_before_any_state_write(self):
+    def reset_running_state(self):
+        self.state["status"] = "running"
+        self.state["active_job"] = None
+        self.state.pop("preflight_rejection", None)
+        orc.save(self.rundir, self.state)
+
+    def test_host_must_be_explicit_at_creation_and_resume(self):
         before = set((self.root / "runs").rglob("*")) if (self.root / "runs").exists() else set()
         for host in (None, "", "gpt", "Codex"):
             with self.subTest(host=host):
@@ -53,8 +59,6 @@ class DispatchSafetyTests(unittest.TestCase):
                                    host=host, skip_doctor=True)
         after = set((self.root / "runs").rglob("*")) if (self.root / "runs").exists() else set()
         self.assertEqual(before, after)
-
-    def test_mcp_start_requires_host_and_resume_rejects_a_contradiction(self):
         response = orc.mcp_handle({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "orchestrator_start",
@@ -98,8 +102,39 @@ class DispatchSafetyTests(unittest.TestCase):
             except OSError:
                 continue
             self.assertNotIn(SECRET, text, str(path))
+        # Repeated rejection creates no job or reconciliation work.
+        self.reset_running_state()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}):
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    orc.call_model(self.rundir, self.state, self.cfg, "architect",
+                                   "plan", "prompt", self.project)
+        self.assertIsNone(self.state["active_job"])
+        self.assertEqual(self.state["failed_jobs"], [])
+        self.assertEqual(orc._usage_state(self.state)["strong_calls"], 0)
+        rejections = list((self.rundir / "jobs").glob("preflight-*.json"))
+        self.assertGreaterEqual(len(rejections), 2)
+        # A Claude settings endpoint hazard is equally durable and spawn-free.
+        self.reset_running_state()
+        home = self.root / "claude-block-home"
+        (home / ".claude").mkdir(parents=True)
+        (home / ".claude/settings.json").write_text(json.dumps({
+            "env": {"ANTHROPIC_BASE_URL": "https://" + SECRET + ".invalid"}}))
+        env = {name: "" for name in orc.CLAUDE_BILLING_ENV}
+        env.update({"HOME": str(home)})
+        with patch.dict(os.environ, env):
+            with self.assertRaisesRegex(RuntimeError, "preflight"):
+                orc.call_model(self.rundir, self.state, self.cfg, "architect",
+                               "plan", "prompt", self.project, host="claude")
+        self.assertIsNone(self.state["active_job"])
+        self.assertEqual(orc._usage_state(self.state)["strong_calls"], 0)
+        self.assertFalse((self.rundir / "jobs").exists() and any(
+            (self.rundir / "jobs").glob("plan-*")))
+        for path in self.rundir.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(SECRET, path.read_text(errors="replace"), str(path))
 
-    def test_provider_flags_and_endpoint_overrides_fail_closed(self):
+    def test_billing_env_hazards_and_runtime_rechecks_fail_closed(self):
         cases = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE",
                  "CLAUDE_CODE_USE_ANTHROPIC_AWS", "ANTHROPIC_BASE_URL",
                  "ANTHROPIC_AUTH_TOKEN"]
@@ -111,8 +146,7 @@ class DispatchSafetyTests(unittest.TestCase):
                     self.project, self.state)
                 self.assertFalse(result["ok"])
                 self.assertTrue(any(name in reason for reason in result["reasons"]))
-
-    def test_ambient_aws_credentials_are_inert_without_a_provider_selection(self):
+        # Ambient cloud credentials without a provider selection are inert.
         home = self.root / "aws-inert-home"
         home.mkdir()
         env = {name: "" for name in orc.CLAUDE_BILLING_ENV}
@@ -125,8 +159,7 @@ class DispatchSafetyTests(unittest.TestCase):
                 self.project, self.state)
         self.assertTrue(result["ok"], result["reasons"])
         self.assertIn("AWS_ACCESS_KEY_ID", result["observed"]["inert_cloud"])
-
-    def test_runtime_environment_change_after_doctor_is_rechecked_at_dispatch(self):
+        # A runtime environment change after doctor is rechecked at dispatch.
         route = {"provider": "codex", "model": "gpt-6.1-sol", "effort": "high",
                  "billing": "subscription"}
         with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
@@ -162,8 +195,11 @@ class DispatchSafetyTests(unittest.TestCase):
                 self.project, self.state)
         self.assertFalse(result["ok"])
         self.assertTrue(any("unreadable" in reason for reason in result["reasons"]))
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            checks = orc.doctor(self.project, "claude")
+        self.assertFalse(checks["billing_preflight"]["architect"]["ok"])
 
-    def test_unapproved_api_route_fails_before_spawn_and_approved_is_bounded(self):
+    def test_route_grants_are_required_bounded_and_releasable(self):
         route = {"provider": "opencode", "worker_provider": "opencode-zen",
                  "model": "opencode-zen/some-model", "effort": "high",
                  "billing": "api"}
@@ -198,8 +234,7 @@ class DispatchSafetyTests(unittest.TestCase):
                                 "launch never attempted")
         state = orc.read_json(self.rundir / "state.json")
         self.assertEqual(state["route_authorizations"][0]["used"], 0)
-
-    def test_free_or_local_route_requires_attested_grant(self):
+        # Free/local routes also require an attested grant.
         home = self.root / "empty-home"
         home.mkdir()
         for billing in ("free", "local"):
@@ -214,18 +249,6 @@ class DispatchSafetyTests(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertTrue(any("authorize-route" in reason
                                     for reason in result["reasons"]))
-
-    def test_repeated_rejection_creates_no_active_job_or_reconciliation_work(self):
-        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}):
-            for _ in range(2):
-                with self.assertRaises(RuntimeError):
-                    orc.call_model(self.rundir, self.state, self.cfg, "architect",
-                                   "plan", "prompt", self.project)
-        self.assertIsNone(self.state["active_job"])
-        self.assertEqual(self.state["failed_jobs"], [])
-        self.assertEqual(orc._usage_state(self.state)["strong_calls"], 0)
-        rejections = list((self.rundir / "jobs").glob("preflight-*.json"))
-        self.assertGreaterEqual(len(rejections), 2)
 
     def test_spawn_failure_remains_distinct_from_preflight_rejection(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": ""}), \
@@ -247,7 +270,7 @@ class DispatchSafetyTests(unittest.TestCase):
                               "effort": "high", "billing": "subscription"},
                 self.cfg, project or self.project, self.state)
 
-    def test_claude_alternate_config_dir_endpoint_blocks_subscription(self):
+    def test_alternate_config_directory_is_inspected_not_auto_rejected(self):
         home = self.root / "claude-home"
         alt = self.root / "claude-alt"
         alt.mkdir(parents=True)
@@ -262,18 +285,16 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertTrue(any("apiKeyHelper" in reason for reason in result["reasons"]))
         self.assertNotIn("custom.invalid", json.dumps(result))
         self.assertNotIn("/bin/print-secret", json.dumps(result))
-
-    def test_clean_alternate_config_directory_is_inspected_not_auto_rejected(self):
-        home = self.root / "claude-clean-alt-home"
+        # A clean alternate directory is inspected and accepted, not rejected.
         alt = self.root / "claude-clean-alt"
         alt.mkdir(parents=True)
         (alt / "settings.json").write_text(json.dumps({"theme": "dark"}))
-        result = self.claude_preflight({"HOME": str(home),
+        result = self.claude_preflight({"HOME": str(self.root / "claude-clean-alt-home"),
                                         "CLAUDE_CONFIG_DIR": str(alt)})
         self.assertTrue(result["ok"], result["reasons"])
         self.assertEqual(result["observed"]["config_dir"], str(alt))
 
-    def test_provider_managed_host_and_fallback_settings_block_subscription(self):
+    def test_provider_managed_and_managed_settings_hazards_block_subscription(self):
         home = self.root / "claude-managed-home"
         (home / ".claude").mkdir(parents=True)
         settings = home / ".claude/settings.json"
@@ -285,8 +306,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertTrue(any("PROVIDER_MANAGED_BY_HOST" in reason
                             for reason in result["reasons"]))
         self.assertTrue(any("fallbackModel" in reason for reason in result["reasons"]))
-
-    def test_managed_settings_and_model_routing_keys_block_subscription(self):
+        # A managed settings file with a helper is equally hazardous.
         home = self.root / "claude-clean-home"
         home.mkdir()
         managed = self.root / "managed-settings.json"
@@ -296,49 +316,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(any("apiKeyHelper" in reason for reason in result["reasons"]))
         self.assertNotIn("/bin/print-secret", json.dumps(result))
-
-    def test_malformed_effective_claude_settings_fail_closed_and_doctor_agrees(self):
-        home = self.root / "claude-broken-home"
-        (home / ".claude").mkdir(parents=True)
-        (home / ".claude/settings.json").write_text("{not json")
-        result = self.claude_preflight({"HOME": str(home)})
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("unreadable" in reason for reason in result["reasons"]))
-        with patch.dict(os.environ, {"HOME": str(home)}):
-            checks = orc.doctor(self.project, "claude")
-        self.assertFalse(checks["billing_preflight"]["architect"]["ok"])
-
-    def test_post_doctor_contamination_is_rechecked_at_dispatch(self):
-        home = self.root / "claude-contaminate-home"
-        (home / ".claude").mkdir(parents=True)
-        clean = self.claude_preflight({"HOME": str(home)})
-        self.assertTrue(clean["ok"], clean["reasons"])
-        (home / ".claude/settings.json").write_text(json.dumps({
-            "env": {"ANTHROPIC_AUTH_TOKEN": SECRET}}))
-        contaminated = self.claude_preflight({"HOME": str(home)})
-        self.assertFalse(contaminated["ok"])
-        self.assertNotIn(SECRET, json.dumps(contaminated))
-
-    def managed_preflight(self, managed, extra=None):
-        home = self.root / "managed-home"
-        home.mkdir(exist_ok=True)
-        env = {"HOME": str(home)}
-        env.update(extra or {})
-        with patch.object(orc, "CLAUDE_MANAGED_SETTINGS_FILES", (managed,)):
-            return self.claude_preflight(env)
-
-    def managed_layout(self, base_present=False):
-        index = getattr(self, "_managed_index", 0)
-        self._managed_index = index + 1
-        managed = self.root / f"managed-policy-{index}" / "managed-settings.json"
-        managed.parent.mkdir(parents=True)
-        dropins = managed.parent / "managed-settings.d"
-        dropins.mkdir()
-        if base_present:
-            managed.write_text(json.dumps({"apiKeyHelper": "/bin/print-secret"}))
-        return managed, dropins
-
-    def test_managed_dropin_is_inspected_when_base_file_is_absent(self):
+        # A managed drop-in is inspected even when the base file is absent.
         managed, dropins = self.managed_layout(base_present=False)
         (dropins / "10-route.json").write_text(json.dumps({
             "env": {"ANTHROPIC_BASE_URL": "https://" + SECRET + ".invalid"}}))
@@ -361,7 +339,26 @@ class DispatchSafetyTests(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn(SECRET, path.read_text(errors="replace"), str(path))
 
-    def test_managed_dropins_are_ordered_and_hidden_or_non_json_ignored(self):
+    def managed_preflight(self, managed, extra=None):
+        home = self.root / "managed-home"
+        home.mkdir(exist_ok=True)
+        env = {"HOME": str(home)}
+        env.update(extra or {})
+        with patch.object(orc, "CLAUDE_MANAGED_SETTINGS_FILES", (managed,)):
+            return self.claude_preflight(env)
+
+    def managed_layout(self, base_present=False):
+        index = getattr(self, "_managed_index", 0)
+        self._managed_index = index + 1
+        managed = self.root / f"managed-policy-{index}" / "managed-settings.json"
+        managed.parent.mkdir(parents=True)
+        dropins = managed.parent / "managed-settings.d"
+        dropins.mkdir()
+        if base_present:
+            managed.write_text(json.dumps({"apiKeyHelper": "/bin/print-secret"}))
+        return managed, dropins
+
+    def test_managed_dropin_enumeration_order_and_malformed_entries(self):
         managed, dropins = self.managed_layout(base_present=True)
         (dropins / "20-endpoint.json").write_text(json.dumps({
             "env": {"ANTHROPIC_AUTH_TOKEN": "placeholder"}}))
@@ -379,10 +376,8 @@ class DispatchSafetyTests(unittest.TestCase):
         names = [Path(entry["path"]).name for entry in managed_entries]
         self.assertEqual(names, ["managed-settings.json", "10-model.json",
                                  "20-endpoint.json"])
-
-    def test_malformed_and_non_object_managed_dropins_fail_closed(self):
-        cases = {"bad-json": "{not json", "array": "[]"}
-        for name, text in cases.items():
+        # Malformed and non-object drop-ins fail closed by name.
+        for name, text in {"bad-json": "{not json", "array": "[]"}.items():
             with self.subTest(name=name):
                 managed, dropins = self.managed_layout(base_present=False)
                 (dropins / f"{name}.json").write_text(text)
@@ -391,7 +386,7 @@ class DispatchSafetyTests(unittest.TestCase):
                 self.assertIn(name, " ".join(result["reasons"]))
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
-    def test_unreadable_managed_dropin_fails_closed(self):
+    def test_unreadable_managed_policy_fails_closed(self):
         managed, dropins = self.managed_layout(base_present=False)
         secret_file = dropins / "10-secret.json"
         secret_file.write_text(json.dumps({"env": {
@@ -404,9 +399,8 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertIn("10-secret.json", reasons)
         self.assertIn("unreadable", reasons)
         self.assertNotIn(SECRET, json.dumps(result))
-
-    def test_unreadable_managed_directory_fails_closed(self):
-        managed, dropins = self.managed_layout(base_present=False)
+        # An unreadable drop-in directory fails closed too.
+        managed, _dropins = self.managed_layout(base_present=False)
         with patch.object(orc.os, "scandir", side_effect=PermissionError("denied")):
             result = self.managed_preflight(managed)
         self.assertFalse(result["ok"])
@@ -445,46 +439,18 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertTrue(authorized["ok"], authorized["reasons"])
         self.assertEqual(authorized["classification"], "api")
 
-    def test_clean_subscription_passes_and_authorized_alternate_remains_available(self):
-        home = self.root / "claude-empty-home"
-        home.mkdir()
+    def test_doctor_reports_the_same_hazard_and_post_doctor_recheck(self):
+        # A contaminated Claude settings file is rejected after a clean doctor.
+        home = self.root / "claude-contaminate-home"
+        (home / ".claude").mkdir(parents=True)
         clean = self.claude_preflight({"HOME": str(home)})
         self.assertTrue(clean["ok"], clean["reasons"])
-        alternate = {"provider": "claude", "model": "claude-opus-5-5",
-                     "effort": "high", "billing": "api"}
-        self.state["route_authorizations"] = [{
-            "id": "claude-api", "role": "architect",
-            "route_sha256": orc.route_authorization_sha(alternate),
-            "max_dispatches": 1, "used": 0,
-            "attestation": "authorized alternate API route",
-            "actor": {"user": "operator"}}]
-        env = {name: "" for name in orc.CLAUDE_BILLING_ENV}
-        env.update({"HOME": str(home), "ANTHROPIC_BASE_URL": "https://authorized.invalid"})
-        with patch.dict(os.environ, env):
-            result = orc.route_preflight("architect", alternate, self.cfg,
-                                         self.project, self.state)
-        self.assertTrue(result["ok"], result["reasons"])
-
-    def test_claude_hazard_is_durable_and_never_spawns_or_counts_a_call(self):
-        home = self.root / "claude-block-home"
-        (home / ".claude").mkdir(parents=True)
         (home / ".claude/settings.json").write_text(json.dumps({
-            "env": {"ANTHROPIC_BASE_URL": "https://" + SECRET + ".invalid"}}))
-        env = {name: "" for name in orc.CLAUDE_BILLING_ENV}
-        env.update({"HOME": str(home)})
-        with patch.dict(os.environ, env):
-            with self.assertRaisesRegex(RuntimeError, "preflight"):
-                orc.call_model(self.rundir, self.state, self.cfg, "architect",
-                               "plan", "prompt", self.project, host="claude")
-        self.assertIsNone(self.state["active_job"])
-        self.assertEqual(orc._usage_state(self.state)["strong_calls"], 0)
-        self.assertFalse((self.rundir / "jobs").exists() and any(
-            (self.rundir / "jobs").glob("plan-*")))
-        for path in self.rundir.rglob("*"):
-            if path.is_file():
-                self.assertNotIn(SECRET, path.read_text(errors="replace"), str(path))
-
-    def test_doctor_reports_the_same_preflight_hazard_without_inference(self):
+            "env": {"ANTHROPIC_AUTH_TOKEN": SECRET}}))
+        contaminated = self.claude_preflight({"HOME": str(home)})
+        self.assertFalse(contaminated["ok"])
+        self.assertNotIn(SECRET, json.dumps(contaminated))
+        # Doctor reports the same preflight hazard without inference.
         def probe(argv, **kwargs):
             if argv[-1] == "--version":
                 return subprocess.CompletedProcess(argv, 0, stdout="1.18.35")

@@ -278,6 +278,8 @@ else:
         p.write_text(p.read_text() + '# implemented\\n')
         if os.environ.get('FAKE_SLEEP'):
             time.sleep(30)
+        if os.environ.get('FAKE_IMPLEMENTER_READY'):
+            pathlib.Path(os.environ['FAKE_IMPLEMENTER_READY']).touch()
         release_path = os.environ.get('FAKE_IMPLEMENTER_RELEASE')
         if release_path:
             print(json.dumps({'type':'reasoning','sessionID':'fake-session'}), flush=True)
@@ -376,13 +378,19 @@ class InteractiveWorkflowTests(unittest.TestCase):
         self._stage()  # plan
         folder, _ = orc.load(self.state["id"])
         release = self.root / "release-implementer"
+        ready = self.root / "ready-implementer"
         results = []
         thread = threading.Thread(target=lambda: results.append(self._stage()))
-        with patch.dict(os.environ, {"FAKE_IMPLEMENTER_RELEASE": str(release)}):
+        with patch.dict(os.environ, {"FAKE_IMPLEMENTER_RELEASE": str(release),
+                                     "FAKE_IMPLEMENTER_READY": str(ready)}):
             thread.start()
             try:
+                # Event-based handshake: the fixture signals after emitting its
+                # structured reasoning event, so the assertion no longer races a
+                # fixed polling window on a loaded host.
+                _wait_for(ready.exists, timeout=60)
                 _wait_for(lambda: orc.status_run(self.state["id"])["stage_progress"]
-                          .get("activity", "").endswith("worker reasoning"))
+                          .get("activity", "").endswith("worker reasoning"), timeout=60)
                 status = orc.status_run(self.state["id"])
                 initial = status["stage_progress"]
                 self.assertTrue(initial["active"])
@@ -419,10 +427,15 @@ class InteractiveWorkflowTests(unittest.TestCase):
                 self.assertIn(statement, message)
                 self.assertNotIn("no new progress", message)
                 self.assertTrue(thread.is_alive())
-                self.assertEqual(status["product_version"], "1.2.5")
+                self.assertEqual(status["product_version"], "1.3.0")
             finally:
                 release.touch()
-                thread.join(timeout=20)
+                thread.join(timeout=30)
+                if thread.is_alive():
+                    # Bounded cleanup: never leave a fixture child or thread
+                    # behind for the next test in this process.
+                    release.touch()
+                    thread.join(timeout=5)
         self.assertFalse(thread.is_alive())
         self.assertEqual(len(results), 1)
         self.assertTrue(results[0]["ok"], results[0])

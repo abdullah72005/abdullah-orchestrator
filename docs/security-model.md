@@ -1,5 +1,8 @@
 # Security model
 
+The controlling-chat surface and its consent boundary are described in
+[controlling-chat.md](controlling-chat.md).
+
 This document states what the workflow enforces, what it only *discourages*,
 and where the trust boundary actually sits. It is deliberately conservative:
 if a control is not enforced by the supervisor or the underlying CLI, it is
@@ -25,6 +28,30 @@ described as a limitation.
   terminal and the exact typed confirmation. This is a process boundary, not
   cryptographic proof: a same-user process that allocates a TTY and types the
   token can pass it.
+- **Consultation cannot manufacture consent.** `orchestrator_consult` presents
+  the proposal and records the user's reply as discussion, but a
+  coordinator/model-supplied response, decision or actor carries zero authority.
+  Accepting an unchanged plan requires the protected `approve-plan` operator
+  path (TTY plus the exact `approve-plan:<run>:<digest>` challenge bound to the
+  displayed proposal, checkout/lease identity, approval kind, plan revision and
+  amendment epoch). A server-originated one-time request binds the reply to the
+  proposal digest, plan revision and amendment epoch; a stale or replayed reply
+  is refused. Host-mediated elicitation is not implemented for any supported
+  client, so the terminal path is the supported consent route.
+- **Imported handoffs request confirmation.** `authorize_handoff` persists the
+  imported proposal and a versioned `handoff_authorization` record with
+  `confirmed: false`. It does not set plan approval or advance the phase; the
+  run stays at `awaiting_plan_approval` until the protected terminal approval
+  runs. Amendments invalidate the old confirmation.
+- **Retry budgets are durable by logical boundary.** Runs created by this
+  version persist a versioned ledger. Each phase/batch/plan
+  revision/amendment epoch (plus lane) records typed attempts before launch.
+  Only a transient failure whose prior execution is proven stopped and whose
+  source is intact may earn one automatic redispatch. Deterministic failures get
+  none. Polling, resume, a new job ID or changed wording cannot reset the
+  allowance; a material replan or an explicit operator-scoped reset starts a
+  fresh boundary. An exhausted boundary blocks before dispatch and before an
+  Architect acceptance call.
 - **One writer per checkout.** A lease registry names one owning run per
   canonical checkout. Conflicting stages return the owner and resolution
   commands rather than racing.
@@ -134,9 +161,12 @@ Generated profiles are role-specific.
   permission set. Any later `allow`/`ask` that reopens a mandatory deny —
   including through glob overlap — makes `doctor` fail.
 
-V1 cannot express every pattern-level denial. V1 relies on the documented tool
-restrictions plus OS isolation for credential files. The supervisor refuses to
-generate a profile for an unrecognized version rather than guessing.
+Both dialects generate explicit wildcard denies for `read`, `glob` and `grep`
+on `*.env`/`*.env.*`, with `*.env.example` kept readable. V1 uses the same
+pattern-map permission contract; the supervisor validates the generated
+contract and refuses to dispatch a role whose dialect cannot enforce the
+read/search boundary. It refuses to generate a profile for an unrecognized
+version rather than guessing.
 
 **Claude host.** Architect and Implementer runs use
 `--permission-mode bypassPermissions`; read-only roles use `plan`. This is a
@@ -150,7 +180,12 @@ Worker and verification environments remove variables whose names end in
 `CLIENT_SECRET`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`, `_ACCESS_KEY_ID`,
 `_DATABASE_URL`, or `_REDIS_URL`, plus known exact names (`DATABASE_URL`,
 `REDIS_URL`, `MONGO_URL`, `MONGODB_URI`, `DOCKER_AUTH_CONFIG`, `SSH_AUTH_SOCK`,
-`PYPI_TOKEN`). Credential-bearing URL variables are removed too.
+`PYPI_TOKEN`). Credential-bearing URL components are removed from diagnostic,
+audit, routing and context projections: URL userinfo and query fields such as
+`token`, `sig`, `signature`, `key`, `api_key`, `access_token`, `password` and
+`secret` are stripped. Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NO_PROXY` and lowercase variants) are scrubbed the same way while
+their non-secret route identity is preserved.
 
 If `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is set while subscription billing is
 configured, the supervisor fails closed rather than risk silent API billing.
@@ -158,20 +193,34 @@ configured, the supervisor fails closed rather than risk silent API billing.
 
 ## Command policy
 
-Verification runs argv arrays with no shell. The shipped policy rejects:
+Verification runs argv arrays with no shell. The default is a **positive,
+argument-aware recipe list** for a trusted checkout:
 
-- shell wrappers and wrapper binaries (`bash -lc`, `sh -c`, `env`, `timeout`,
-  `sudo`);
-- interpreter string evaluation (`python3 -c`, `node -e`);
-- indirect Docker execution and arbitrary script files;
-- malformed argv.
+- Python `-m unittest`, `-m pytest` and `-m compileall`;
+- documented local Compose `run`/`exec` of a safe inner argv, with no
+  entrypoint, volume, user, name, env-file, network or environment overrides;
+- `npm test`, `npm run test:*`, `node --test` and `npx --no-install`;
+- `make` with `test`/`check`/`lint`/`build`-style targets;
+- read-only `git status`/`diff`/`log`/`show`/`rev-parse`/`ls-files`/...;
+- common local checkers and explicitly supplied absolute trusted executables.
 
-Unusual checks require an explicit, scoped exception with a non-model
-`authorized_by`. Exceptions are recorded in evidence with the exact command.
-Disabling a rejection requires the documented `unsafe_acknowledged` string.
+An argv outside the recipe list is unclassified and refused. The following
+hard-denied categories have **no** acknowledgement or exception override:
+supervisor push, deployment, publication/release, package installation,
+network/external writes, broad destructive filesystem/device actions and
+production/operations tools. Exceptions remain only for other unusual local
+checks and stay scoped to the exact argv, project/run, plan authority and
+recorded executable identity.
 
-**This filters known-obfuscated invocation forms only.** It does not prevent an
-allowed command from touching files, the network, or credentials.
+Admission and spawn both resolve the executable through the scrubbed check
+`PATH` and verify its SHA-256 identity; a replacement between preflight and
+execution fails closed. Preflight, evidence and reuse all call the same policy.
+Arbitrary code inside an allowed test runner is outside the isolation boundary:
+the recipe prevents accidental supervisor deployment/installation commands, not
+malicious test code.
+
+**This is not filesystem, network or credential isolation.** It does not prevent
+an allowed command from touching files, the network, or credentials.
 
 ## Secret handling in the repository
 

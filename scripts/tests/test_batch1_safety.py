@@ -8,10 +8,7 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
-import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -23,6 +20,7 @@ orc = baseline.orc
 class Batch1Safety(unittest.TestCase):
     def setUp(self):
         baseline.ControlTests.setUp(self)
+        baseline.fast_route_resolution(self)
         self.state_patch = patch.object(orc, "DEFAULT_STATE", self.root / "runs")
         self.state_patch.start()
         self.addCleanup(self.state_patch.stop)
@@ -43,33 +41,16 @@ class Batch1Safety(unittest.TestCase):
         self.assertIsNotNone(ident)
         return ident
 
+    def _create(self, project, root, **kwargs):
+        with patch.object(orc, "DEFAULT_STATE", root):
+            return orc.create_run(project=str(project), goal="batch1", host="codex",
+                                  skip_doctor=True, **kwargs)
+
     # ------------------------------------------------------------------
     # AO-01: unverified verification interruption must not be resumable
     # ------------------------------------------------------------------
 
-    def test_interrupt_reused_pid_check_stays_uncertain(self):
-        proc = self._sleeping_process()
-        try:
-            ident = self._check_identity(proc)
-            self.state["active_check"] = {
-                "argv": ["true"], "log": str(self.rundir / "check.log"),
-                "candidate_hash": "candidate",
-                "pid": proc.pid, "pid_start": ident["pid_start"] + 1,
-                "pgid": ident["pgid"], "sid": ident["sid"], "process": ident,
-            }
-            self._save()
-            result = orc.interrupt_run("test-run00", "test interruption")
-            self.assertFalse(result["termination"]["stopped"])
-            saved = orc.read_json(self.rundir / "state.json")
-            self.assertEqual(saved["status"], "uncertain")
-            self.assertIsNotNone(saved["active_check"])
-            with self.assertRaisesRegex(RuntimeError, "Uncertain"):
-                orc.resume_run("test-run00")
-        finally:
-            proc.kill()
-            proc.wait(timeout=5)
-
-    def test_interrupt_missing_identity_check_stays_uncertain(self):
+    def test_unverified_interrupt_identity_stays_uncertain(self):
         self.state["active_check"] = {
             "argv": ["true"], "log": str(self.rundir / "check.log"),
             "candidate_hash": "candidate",
@@ -82,10 +63,34 @@ class Batch1Safety(unittest.TestCase):
         self.assertIsNotNone(saved["active_check"])
         self.assertIn("no_process_identity",
                       json.dumps(saved["interruptions"][-1]["termination"]))
+        with self.assertRaisesRegex(RuntimeError, "Uncertain"):
+            orc.resume_run("test-run00")
 
-    def test_interrupt_verified_check_pauses_and_requires_rerun(self):
+        proc = self._sleeping_process()
+        try:
+            ident = self._check_identity(proc)
+            self.state.update(status="running", active_check={
+                "argv": ["true"], "log": str(self.rundir / "check.log"),
+                "candidate_hash": "candidate",
+                "pid": proc.pid, "pid_start": ident["pid_start"] + 1,
+                "pgid": ident["pgid"], "sid": ident["sid"], "process": ident,
+            })
+            self._save()
+            result = orc.interrupt_run("test-run00", "test interruption")
+            self.assertFalse(result["termination"]["stopped"])
+            saved = orc.read_json(self.rundir / "state.json")
+            self.assertEqual(saved["status"], "uncertain")
+            self.assertIsNotNone(saved["active_check"])
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    def test_verified_interrupt_pauses_and_preserves_dirty_worktree(self):
         proc = self._sleeping_process()
         ident = self._check_identity(proc)
+        dirty = self.project / "app.py"
+        dirty.write_text("value = 2\n")
+        before = dirty.read_text()
         self.state["active_check"] = {
             "argv": ["true"], "log": str(self.rundir / "check.log"),
             "candidate_hash": "candidate",
@@ -100,6 +105,8 @@ class Batch1Safety(unittest.TestCase):
             self.assertEqual(saved["status"], "paused")
             self.assertIsNone(saved["active_check"])
             self.assertEqual(saved["verification_interrupted"]["argv"], ["true"])
+            self.assertEqual(dirty.read_text(), before)
+            self.assertIn("app.py", orc.git(self.project, ["status", "--porcelain"]).decode())
         finally:
             try:
                 proc.wait(timeout=5)
@@ -107,65 +114,45 @@ class Batch1Safety(unittest.TestCase):
                 proc.kill()
                 proc.wait(timeout=5)
 
-    def test_interrupt_preserves_dirty_worktree(self):
-        dirty = self.project / "app.py"
-        dirty.write_text("value = 2\n")
-        before = dirty.read_text()
-        self.state["active_check"] = {
-            "argv": ["true"], "log": str(self.rundir / "check.log"),
-            "candidate_hash": "candidate",
-        }
-        self._save()
-        orc.interrupt_run("test-run00", "dirty tree")
-        self.assertEqual(dirty.read_text(), before)
-        self.assertIn("app.py", orc.git(self.project, ["status", "--porcelain"]).decode())
-
     # ------------------------------------------------------------------
     # AO-02: one non-final run per checkout
     # ------------------------------------------------------------------
 
-    def _create(self, project, root):
-        with patch.object(orc, "DEFAULT_STATE", root):
-            return orc.create_run(project=str(project), goal="batch1", host="codex",
-                                  skip_doctor=True)
-
-    def test_second_run_for_same_checkout_is_refused(self):
-        project = self._repo("create-project")
-        root = self.root / "create-runs"
+    def test_checkout_lease_is_exclusive(self):
+        project = self._repo("exclusive-project")
+        root = self.root / "exclusive-runs"
         first_id, _folder, first = self._create(project, root)
         self.assertEqual(first["project_lease"]["checkout_key"],
                          orc.checkout_identity(project)["key"])
         with self.assertRaises(orc.CheckoutOwnedError) as caught:
             self._create(project, root)
         self.assertIn(first_id, str(caught.exception))
+        link = self.root / "project-link"
+        link.symlink_to(project, target_is_directory=True)
+        with self.assertRaises(orc.CheckoutOwnedError):
+            self._create(link, root)
 
-    def test_concurrent_create_run_admits_exactly_one(self):
-        project = self._repo("concurrent-project")
-        root = self.root / "concurrent-runs"
+        concurrent_project = self._repo("concurrent-project")
+        concurrent_root = self.root / "concurrent-runs"
         def start(index):
             try:
-                return ("ok", orc.create_run(project=str(project),
+                return ("ok", orc.create_run(project=str(concurrent_project),
                                              goal=f"goal-{index}", host="codex",
                                              skip_doctor=True)[0])
             except Exception as exc:
                 return ("error", type(exc).__name__ + ": " + str(exc))
-        with patch.object(orc, "DEFAULT_STATE", root):
+        with patch.object(orc, "DEFAULT_STATE", concurrent_root):
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 results = [future.result() for future in
                            [pool.submit(start, 0), pool.submit(start, 1)]]
-        self.assertEqual(sum(1 for status, _ in results if status == "ok"), 1, results)
-        self.assertEqual(sum(1 for status, _ in results if status == "error"), 1, results)
+        winners = [value for status, value in results if status == "ok"]
+        errors = [value for status, value in results if status == "error"]
+        self.assertEqual(len(winners), 1, results)
+        self.assertEqual(len(errors), 1, results)
+        self.assertIn(winners[0], errors[0])
+        self.assertNotIn("corrupt", errors[0].lower())
 
-    def test_symlinked_path_is_the_same_checkout(self):
-        project = self._repo("symlink-project")
-        link = self.root / "project-link"
-        link.symlink_to(project, target_is_directory=True)
-        root = self.root / "symlink-runs"
-        self._create(project, root)
-        with self.assertRaises(orc.CheckoutOwnedError):
-            self._create(link, root)
-
-    def test_final_run_releases_checkout(self):
+    def test_final_status_releases_checkout(self):
         project = self._repo("release-project")
         root = self.root / "release-runs"
         first_id, folder, _state = self._create(project, root)
@@ -177,29 +164,19 @@ class Batch1Safety(unittest.TestCase):
                 project=str(project), goal="second", host="codex", skip_doctor=True)
         self.assertNotEqual(first_id, second_id)
 
-    def test_uncertain_run_keeps_lease_and_blocks_new_run(self):
-        project = self._repo("uncertain-project")
-        root = self.root / "uncertain-runs"
-        first_id, folder, _state = self._create(project, root)
-        with patch.object(orc, "DEFAULT_STATE", root):
-            _folder, saved = orc.load(first_id)
-            saved.update(status="uncertain", active_check={"argv": ["true"]})
-            orc.save(folder, saved)
-            with self.assertRaises(orc.CheckoutOwnedError):
-                orc.create_run(project=str(project), goal="second", host="codex",
-                               skip_doctor=True)
-
-    def test_final_status_with_uncertain_check_still_holds_lease(self):
-        project = self._repo("final-uncertain-project")
-        root = self.root / "final-uncertain-runs"
-        first_id, folder, _state = self._create(project, root)
-        with patch.object(orc, "DEFAULT_STATE", root):
-            _folder, saved = orc.load(first_id)
-            saved.update(status="complete", active_check={"argv": ["true"]})
-            orc.save(folder, saved)
-            with self.assertRaises(orc.CheckoutOwnedError):
-                orc.create_run(project=str(project), goal="second", host="codex",
-                               skip_doctor=True)
+    def test_unfinished_or_uncertain_check_holds_lease(self):
+        for status in ("uncertain", "complete"):
+            with self.subTest(status=status):
+                project = self._repo(f"holds-{status}-project")
+                root = self.root / f"holds-{status}-runs"
+                first_id, folder, _state = self._create(project, root)
+                with patch.object(orc, "DEFAULT_STATE", root):
+                    _folder, saved = orc.load(first_id)
+                    saved.update(status=status, active_check={"argv": ["true"]})
+                    orc.save(folder, saved)
+                    with self.assertRaises(orc.CheckoutOwnedError):
+                        orc.create_run(project=str(project), goal="second", host="codex",
+                                       skip_doctor=True)
 
     def test_missing_owner_state_requires_explicit_takeover(self):
         project = self._repo("missing-owner-project")
@@ -240,11 +217,11 @@ class Batch1Safety(unittest.TestCase):
     # AO-07: guarded verification in the legacy non-interactive mode
     # ------------------------------------------------------------------
 
-    def test_legacy_noninteractive_timeout_has_identity_and_reconciles(self):
+    def test_guarded_timeout_records_identity_and_reconciles(self):
         self.state["interactive"] = False
         batch = {"title": "check", "checks": [[
-            sys.executable, "-c", "import time; time.sleep(5)"]]}
-        self.cfg["limits"]["max_check_seconds"] = 0.3
+            sys.executable, "-c", "import time; time.sleep(2)"]]}
+        self.cfg["limits"]["max_check_seconds"] = 0.2
         with self.assertRaises(TimeoutError):
             orc.run_checks(self.rundir, self.state, self.cfg, self.project, batch)
         saved = orc.read_json(self.rundir / "state.json")
@@ -262,7 +239,7 @@ class Batch1Safety(unittest.TestCase):
         self.state["interactive"] = False
         code = "import subprocess, time; subprocess.Popen(['sleep','30']); time.sleep(30)"
         batch = {"title": "check", "checks": [[sys.executable, "-c", code]]}
-        self.cfg["limits"]["max_check_seconds"] = 0.4
+        self.cfg["limits"]["max_check_seconds"] = 0.3
         with self.assertRaises(TimeoutError):
             orc.run_checks(self.rundir, self.state, self.cfg, self.project, batch)
         check = orc.read_json(self.rundir / "state.json")["active_check"]
@@ -273,33 +250,60 @@ class Batch1Safety(unittest.TestCase):
     # INC-01: nested Explorer dispatch is policy-gated
     # ------------------------------------------------------------------
 
-    def test_legacy_missing_explorer_policy_is_none(self):
+    def test_explorer_policy_gates_context_and_creation(self):
         self.assertNotIn("explorer_policy", self.state)
         self.assertEqual(orc.explorer_policy_for(self.state), "none")
         context = orc.architect_context(self.rundir, self.state, "plan")
         self.assertIsNone(context["explorer_dispatch"])
-
-    def test_architect_prompt_only_advertises_explorer_when_allowed(self):
         self.state["explorer_policy"] = "on_demand"
         plan = orc.architect_context(self.rundir, self.state, "plan")
         decision = orc.architect_context(self.rundir, self.state, "decision")
         self.assertIsNotNone(plan["explorer_dispatch"])
         self.assertIn("--parent-job __ABDULLAH_PARENT_JOB__", plan["explorer_dispatch"])
         self.assertIsNone(decision["explorer_dispatch"])
+        for index, kwargs in enumerate((
+                {}, {"allow_explorer": True}, {"require_explorer": True})):
+            with self.subTest(kwargs=kwargs):
+                project = self._repo(f"policy-project-{index}")
+                root = self.root / f"policy-runs-{index}"
+                with patch.object(orc, "DEFAULT_STATE", root):
+                    _id, _folder, state = orc.create_run(
+                        project=str(project), goal="x", host="codex",
+                        skip_doctor=True, **kwargs)
+                expected = "on_demand" if kwargs.get("allow_explorer") else (
+                    "required" if kwargs.get("require_explorer") else "none")
+                self.assertEqual(state["explorer_policy"], expected)
 
     def _explorer_args(self, **overrides):
         values = {"run": "test-run00", "task": "inspect", "parent_job": "parent-job"}
         values.update(overrides)
         return SimpleNamespace(**values)
 
-    def test_explore_refuses_policy_none_without_model_call(self):
+    def test_explore_refusals_never_call_model(self):
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
                 patch.object(orc, "call_model") as call:
             with self.assertRaisesRegex(RuntimeError, "disabled"):
                 orc.explore(self._explorer_args())
+            self.state.update(explorer_policy="on_demand", status="running", phase="accept",
+                              active_job={"id": "parent-job", "role": "architect",
+                                          "status": "running"})
+            with self.assertRaisesRegex(RuntimeError, "phase"):
+                orc.explore(self._explorer_args())
+            self.state["phase"] = "plan"
+            self.state["status"] = "paused"
+            with self.assertRaisesRegex(RuntimeError, "running"):
+                orc.explore(self._explorer_args())
+            self.state.update(status="running", phase="plan")
+            tracker = self.rundir / "explorations" / "tracker"
+            tracker.mkdir(parents=True)
+            orc.atomic_json(tracker / "state.json", {
+                "host": "codex", "project": str(self.project), "active_job": None,
+                "completed_jobs": [], "failed_jobs": [], "explorer_calls": 8})
+            with self.assertRaisesRegex(RuntimeError, "budget"):
+                orc.explore(self._explorer_args())
             call.assert_not_called()
 
-    def test_explore_requires_exact_active_architect_parent(self):
+    def test_explore_requires_exact_active_parent(self):
         self.state.update(explorer_policy="on_demand", status="running", phase="plan",
                           active_job={"id": "parent-job", "role": "architect",
                                       "status": "running"})
@@ -313,36 +317,20 @@ class Batch1Safety(unittest.TestCase):
             call.assert_not_called()
             orc.explore(self._explorer_args())
             call.assert_called_once()
-
-    def test_explore_refuses_wrong_phase_and_paused_status(self):
-        self.state.update(explorer_policy="on_demand", status="running", phase="accept",
-                          active_job={"id": "parent-job", "role": "architect",
-                                      "status": "running"})
+        self.state["active_job"]["status"] = "uncertain"
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
                 patch.object(orc, "call_model") as call:
-            with self.assertRaisesRegex(RuntimeError, "phase"):
-                orc.explore(self._explorer_args())
-            self.state["phase"] = "plan"
-            self.state["status"] = "paused"
-            with self.assertRaisesRegex(RuntimeError, "running"):
+            with self.assertRaisesRegex(RuntimeError, "active Architect job"):
                 orc.explore(self._explorer_args())
             call.assert_not_called()
-
-    def test_explore_budget_is_enforced(self):
-        self.state.update(explorer_policy="on_demand", status="running", phase="plan",
-                          active_job={"id": "parent-job", "role": "architect",
-                                      "status": "running"})
-        tracker = self.rundir / "explorations" / "tracker"
-        tracker.mkdir(parents=True)
-        orc.atomic_json(tracker / "state.json", {
-            "host": "codex", "project": str(self.project), "active_job": None,
-            "completed_jobs": [], "failed_jobs": [], "explorer_calls": 8})
+        self.state["active_job"]["status"] = "running"
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
-                patch.object(orc, "call_model") as call:
-            with self.assertRaisesRegex(RuntimeError, "budget"):
-                orc.explore(self._explorer_args())
-            call.assert_not_called()
-
+                patch.object(orc, "call_model", return_value=(report, {"id": "e2"})) as call, \
+                patch.dict(os.environ, {"ABDULLAH_RUN_ID": "test-run00",
+                                        "ABDULLAH_PARENT_JOB": "parent-job"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            orc.explore(self._explorer_args(parent_job=None))
+        call.assert_called_once()
 
     def test_architect_subprocess_receives_parent_job_environment(self):
         captured = {}
@@ -366,35 +354,6 @@ class Batch1Safety(unittest.TestCase):
         prompt = captured["stdin_data"]
         self.assertIn(captured["env"]["ABDULLAH_PARENT_JOB"], prompt)
         self.assertNotIn("__ABDULLAH_PARENT_JOB__", prompt)
-
-    def test_explore_accepts_parent_job_from_supervisor_environment(self):
-        self.state.update(explorer_policy="on_demand", status="running", phase="plan",
-                          active_job={"id": "parent-job", "role": "architect",
-                                      "status": "running"})
-        report = {"status": "complete", "summary": "read", "files": ["app.py"],
-                  "tests": [], "evidence": ["app.py:1"], "unknowns": [], "blocker": ""}
-        args = self._explorer_args(parent_job=None)
-        with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
-                patch.object(orc, "call_model", return_value=(report, {"id": "e1"})) as call, \
-                patch.dict(os.environ, {"ABDULLAH_RUN_ID": "test-run00",
-                                        "ABDULLAH_PARENT_JOB": "parent-job"}), \
-                contextlib.redirect_stdout(io.StringIO()):
-            orc.explore(args)
-        call.assert_called_once()
-
-    def test_new_run_requires_explicit_explorer_permission(self):
-        for index, kwargs in enumerate((
-                {}, {"allow_explorer": True}, {"require_explorer": True})):
-            with self.subTest(kwargs=kwargs):
-                project = self._repo(f"policy-project-{index}")
-                root = self.root / f"policy-runs-{index}"
-                with patch.object(orc, "DEFAULT_STATE", root):
-                    _id, _folder, state = orc.create_run(
-                        project=str(project), goal="x", host="codex",
-                        skip_doctor=True, **kwargs)
-                expected = "on_demand" if kwargs.get("allow_explorer") else (
-                    "required" if kwargs.get("require_explorer") else "none")
-                self.assertEqual(state["explorer_policy"], expected)
 
 
 if __name__ == "__main__":

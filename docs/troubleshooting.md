@@ -48,20 +48,29 @@ codex mcp list
 claude mcp get abdullah-orchestrator
 ```
 
-Remove only the conflicting entry you actually own, then re-run the installer.
-Never delete a skill or server you did not create.
+A stale **user-scoped** orchestrator entry is repaired automatically after a
+private backup, preserving unrelated servers and settings. A Claude entry in a
+different scope is refused rather than duplicated; remove only the entry you
+actually own, then re-run the installer. Never delete a skill or server you did
+not create.
 
 ### Codex appears to hang or times out at ~5 minutes
 
-The per-server `tool_timeout_sec` in `~/.codex/config.toml` is too low. Set it
-above your largest configured stage cap (default `18000`) and restart Codex. A
-running session keeps its old client configuration.
+The per-server `tool_timeout_sec` in `$CODEX_HOME/config.toml` (default
+`~/.codex/config.toml`) is too low. Re-run
+`python3 scripts/install_wsl.py --register-codex` or set it above your largest
+configured stage cap (default `18000`) and restart Codex. A running session
+keeps its old client configuration. `--timeout-ms` is rejected unless it is
+finite and exceeds the configured `limits.max_stage_seconds` plus the 60 s
+cleanup margin.
 
 ### Claude stage gets auto-backgrounded
 
-Set `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` in the user settings used by the
-interactive host, and add the per-server `"timeout"` to the user MCP store, not
-`settings.json`. See [Installation](installation.md#claude-code-host).
+Re-run `python3 scripts/install_wsl.py --register-claude`. It writes
+`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` to the user settings and adds the
+per-server `"timeout"` plus `ABDULLAH_CONFIG` environment to the user MCP store
+(not `settings.json`), with a private backup, then verifies by reloading twice.
+See [Installation](installation.md#claude-code-host).
 
 ### Antigravity: `agy` missing, unsupported help or wrong schema
 
@@ -69,9 +78,12 @@ interactive host, and add the per-server `"timeout"` to the user MCP store, not
 PATH, `agy --help` does not advertise `--print`/`--model`/`--output-format`
 (plus `--effort`/`--session` when used), or the configured model/effort is
 unsupported. Do not edit the adapter to guess flags. Install the CLI, verify the
-installed version/docs/catalogue, then retry. `--register-antigravity` only
-merges into an explicit existing settings file; a missing file, invalid JSON or
-conflicting `abdullah-orchestrator` entry is refused without writing.
+installed version/docs/catalogue, then retry. `--register-antigravity` merges
+into an explicit existing settings file; without one it requires exactly one
+existing candidate and refuses zero or several with `--antigravity-settings`
+guidance. A missing file, invalid JSON, a different schema or an unverifiable
+reload is a non-success; a stale orchestrator entry is repaired with a private
+backup and unrelated settings stay intact.
 
 ```bash
 agy --version && agy --help
@@ -88,8 +100,10 @@ timeout below the stage budget; keep the server-scoped bound above
 That is expected: automatic progression is the default. A gate exists only when
 the user explicitly requested design consultation (`plan_approval: true`).
 Answer in the controlling conversation; the coordinator records it with
-`orchestrator_consult`. Do not run `approve-plan` for an ordinary run, and do not
-treat consultation as paid-route or destructive-action authorization.
+`orchestrator_consult`, but acceptance requires the user to run the bound
+`approve-plan <run> --confirm <challenge>` terminal command from status/consult.
+Do not run `approve-plan` for an ordinary run, and do not treat consultation as
+paid-route or destructive-action authorization.
 
 ## Run lifecycle
 
@@ -130,7 +144,21 @@ python3 scripts/orchestrator.py adopt <LEGACY_RUN>
 ```
 
 If the conflicting run is actually still working, stop it — never retire live
-work.
+work. `retire` is administrative abandonment; it refuses while `active_job` or
+`active_check` is not proven stopped, and the refusal names that target. Resolve
+in this order and keep the artifacts:
+
+```bash
+python3 scripts/orchestrator.py interrupt <OWNER_RUN> --reason "stop before retirement"
+python3 scripts/orchestrator.py reconcile <OWNER_RUN>
+python3 scripts/orchestrator.py retire <OWNER_RUN> \
+  --reason "abandoned after reconciliation" --acknowledge "artifacts preserved"
+```
+
+If `reconcile` reports an uncertain or launch-missing boundary, use the audited
+`--launch-missing --evidence '...'` form below rather than deleting state. A
+successful retirement records `mode: administrative_abandonment`, the preserved
+job/verification counts and any proven termination evidence.
 
 ### `Uncertain active dispatch: reconcile exact process/session/checkout first`
 
@@ -229,10 +257,51 @@ legacy record never reaches acceptance silently.
 ### Docker-based verification fails
 
 `doctor` only reports whether `docker` exists. The supervisor additionally
-requires Docker source proof (Compose/Dockerfile inputs hashed). If the project
+requires Docker source proof: the service's immutable image identity, the
+checkout bind mount, the effective Compose project, and the exact container that
+executes the check. Observation uses the same resolved `docker` binary and
+`DOCKER_CONTEXT`/`DOCKER_HOST`/Compose environment as execution. If the project
 switches Compose files or uses an indirect Docker invocation, the command policy
-or provenance binding will reject it. Keep verification argv direct, for example
-`docker compose run --rm test <cmd>`.
+or provenance binding will reject it. Keep verification argv direct, for
+example:
+
+```bash
+docker compose run test <cmd>
+```
+
+The supervisor injects a unique `abdullah.attempt=<id>` label and binds the
+one-off container carrying that exact label; containers created concurrently by
+unrelated runs are ignored. The supervised launch uses the same resolved
+`docker` executable and recorded `DOCKER_CONTEXT`/`DOCKER_HOST`/Compose
+environment that produced the inspection evidence — never a bare `docker` from
+the ambient PATH.
+
+`docker compose run --rm` is refused *before* the check starts: the one-off
+container is removed before the supervisor can observe its image, mount and
+working directory. Use the supported recipes instead:
+
+```bash
+# one-off run, then explicit cleanup of the one-off container
+docker compose run test <cmd>
+docker compose rm -f test
+
+# or a long-lived service instance
+docker compose up -d test
+docker compose exec test <cmd>
+```
+
+`docker compose exec` binds the exact service instance selected by `--index`
+(default 1). The admitted recipe is translated before spawn to
+`docker exec <container-id> ...`, so Compose cannot select a different
+instance at execution time if the service changes between discovery and launch.
+Only flags with an exact `docker exec` equivalent are translated (`--index`,
+`-i`/`-t`, `-e`/`--env`, `-w`/`--workdir`, `-u`/`--user`); `--detach`,
+run-only options and unknown options are refused before the check starts. If
+the index cannot be resolved to one running container — for example a scaled
+service without container-number labels — the check is refused rather than
+inspecting whichever container `ps` listed first. A `-p/--project-name` or
+`COMPOSE_PROJECT_NAME` that disagrees with the resolved Compose configuration is
+also refused before spawn.
 
 ## Tests and development
 
@@ -240,18 +309,31 @@ or provenance binding will reject it. Keep verification argv direct, for example
 # deterministic suite, no model calls
 python3 -m unittest discover -s scripts/tests -v
 
-# one module
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts/tests \
-  python3 -m unittest test_v31_review_recovery -v
+# one module; archived lifecycle modules need the archive on PYTHONPATH
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
+  python3 -m unittest test_v121_combined_lifecycle -v
 
 # opt-in real OpenCode introspection (still no inference)
 ABDULLAH_OPENCODE_V2_BIN="$(command -v opencode)" \
   python3 -m unittest discover -s scripts/tests -p "test_opencode_v2_integration.py"
 ```
 
-Seven skips in the default suite are expected: they are the opt-in module above.
-A skip is never a pass. If the suite tries to launch a real `codex`, `claude` or
-`opencode`, that is a test bug — the guard should have replaced it.
+The default suite reports expected platform/opt-in skips (the real-OpenCode
+introspection module and platform-gated cases). A skip is never a pass. If the
+suite tries to launch a real `codex`, `claude` or `opencode`, that is a test bug
+— the guard should have replaced it.
+
+The correction/reconnect lifecycle and quiet Implementer are required CI
+coverage even though their modules live in `scripts/tests_archive/`. Run the
+same gate locally with:
+
+```bash
+PYTHONPATH=scripts:scripts/tests:scripts/tests_archive python3 -m unittest -v \
+  test_v121_combined_lifecycle.CombinedLifecycleTests \
+  test_v124_controlling_chat.ControllingChatLifecycleTests \
+  test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
+  test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
+```
 
 ## When to stop and report
 

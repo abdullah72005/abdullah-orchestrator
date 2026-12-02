@@ -1,7 +1,6 @@
 """v3.1 durable route grants across process boundaries and fallback consent."""
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -127,7 +126,7 @@ class GrantLedgerTests(unittest.TestCase):
         self.assertIn("preflight", again.stderr)
         self.assertEqual(self.history.read_text().splitlines(), ["explorer"])
 
-    def test_unbound_legacy_route_cannot_authorize_or_reserve(self):
+    def test_legacy_grants_need_material_binding_and_keep_consumption(self):
         route = {"provider": "opencode", "worker_provider": "opencode-zen",
                  "model": "opencode-zen/explorer-model", "effort": "low",
                  "billing": "api"}
@@ -144,11 +143,9 @@ class GrantLedgerTests(unittest.TestCase):
             orc.reserve_route_grant(
                 self.state, self.rundir, "explorer", route,
                 reservation_id="unbound-intent")
-
-    def test_legacy_state_consumption_is_not_reset_by_first_ledger_write(self):
-        route = {"provider": "opencode", "worker_provider": "opencode-zen",
-                 "model": "opencode-zen/explorer-model", "effort": "low",
-                 "billing": "api"}
+        # A material-bound legacy grant keeps its recorded `used` count when
+        # the first durable ledger write runs.
+        route = dict(route)
         route["routing_fingerprint"] = orc.routing_fingerprint(
             route, self.cfg, project=self.project, role="explorer")
         entry = {"id": "legacy-grant", "role": "explorer",
@@ -169,43 +166,6 @@ class GrantLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "exhausted"):
             orc.reserve_route_grant(self.state, self.rundir, "explorer", route,
                                     reservation_id="third-intent")
-
-    def test_reservation_replay_is_idempotent(self):
-        route, _ = self.prepare_nested_parent()
-        state = orc.read_json(self.rundir / "state.json")
-        state["route_authorizations"][0]["used"] = 0
-        first = orc.reserve_route_grant(
-            state, self.rundir, "explorer", route, reservation_id="intent-1")
-        second = orc.reserve_route_grant(
-            state, self.rundir, "explorer", route, reservation_id="intent-1")
-        self.assertEqual(first["used"], 1)
-        self.assertEqual(second["used"], 1)
-        ledger = orc.load_grant_ledger(self.rundir, run_id="test-run00")
-        self.assertEqual(len(ledger["grants"]["grant-explorer"]["reservations"]), 1)
-
-    def test_concurrent_process_reservations_cannot_exceed_the_bound(self):
-        route, _ = self.prepare_nested_parent()
-        snippet = (
-            "import json, pathlib, sys; sys.path.insert(0, %r); "
-            "import orchestrator as o; state=o.read_json(pathlib.Path(%r)); "
-            "route=json.loads(%r); "
-            "print(o.reserve_route_grant(state, pathlib.Path(%r), 'explorer', route, "
-            "reservation_id=sys.argv[1])['used'])"
-            % (str(Path(__file__).resolve().parents[1]),
-               str(self.rundir / "state.json"), json.dumps(route),
-               str(self.rundir)))
-        processes = [subprocess.Popen(
-            [sys.executable, "-c", snippet, "intent-" + str(index)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=self.explore_env()) for index in range(2)]
-        outputs = []
-        for proc in processes:
-            out, err = proc.communicate(timeout=60)
-            outputs.append((proc.returncode, out, err))
-        successes = [out for code, out, _ in outputs if code == 0]
-        self.assertEqual(len(successes), 1, outputs)
-        ledger = orc.load_grant_ledger(self.rundir, run_id="test-run00")
-        self.assertEqual(len(ledger["grants"]["grant-explorer"]["reservations"]), 1)
 
     def test_public_authorize_route_fallback_then_dispatch_once(self):
         fallback = {"provider": "opencode-zen",
@@ -238,27 +198,6 @@ class GrantLedgerTests(unittest.TestCase):
         self.assertIsNone(state["worker_fallback_authorization"])
         self.assertEqual(state["route_authorizations"][-1]["used"], 1)
 
-    def test_missing_alternate_grant_keeps_one_dispatch_consent(self):
-        fallback = {"provider": "opencode-zen",
-                    "model": "opencode-zen/explorer-fallback",
-                    "variant": "low", "billing": "api"}
-        self.write_config(self.api_explorer(fallback))
-        route = orc.model_route(self.cfg, "codex", "explorer",
-                                project=self.project)
-        self.state.update(model_routes={"explorer": route})
-        orc.save(self.rundir, self.state)
-        with patch.object(orc.sys, "stdin", FakeTTY()):
-            orc.approve_worker_fallback_run(
-                "test-run00", "explorer",
-                confirmation="approve-worker-fallback:test-run00")
-        self.state = orc.read_json(self.rundir / "state.json")
-        with self.assertRaisesRegex(RuntimeError, "preflight"):
-            orc.call_model(self.rundir, self.state, self.cfg, "explorer",
-                           "explorer", "prompt", self.project)
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertIsNotNone(state["worker_fallback_authorization"])
-        self.assertFalse(self.history.exists())
-
     def test_failed_fallback_consumes_consent_and_grant(self):
         fallback = {"provider": "opencode-zen",
                     "model": "opencode-zen/explorer-fallback",
@@ -289,7 +228,7 @@ class GrantLedgerTests(unittest.TestCase):
                                      "explorer", "prompt", self.project)
         self.assertEqual(job["route"]["billing"], "go")
 
-    def test_changed_alternate_and_exhausted_grant_never_silently_fall_back(self):
+    def test_fallback_without_a_usable_grant_never_falls_back(self):
         fallback = {"provider": "opencode-zen",
                     "model": "opencode-zen/explorer-fallback",
                     "variant": "low", "billing": "api"}
@@ -297,8 +236,23 @@ class GrantLedgerTests(unittest.TestCase):
         route = orc.model_route(self.cfg, "codex", "explorer",
                                 project=self.project)
         self.state.update(model_routes={"explorer": route})
-        self.grant(route["fallback_route"], selected_route="fallback")
         orc.save(self.rundir, self.state)
+        # Consent without an alternate grant is refused before spawn, and the
+        # one-dispatch consent is retained for a later authorized attempt.
+        with patch.object(orc.sys, "stdin", FakeTTY()):
+            orc.approve_worker_fallback_run(
+                "test-run00", "explorer",
+                confirmation="approve-worker-fallback:test-run00")
+        self.state = orc.read_json(self.rundir / "state.json")
+        with self.assertRaisesRegex(RuntimeError, "preflight"):
+            orc.call_model(self.rundir, self.state, self.cfg, "explorer",
+                           "explorer", "prompt", self.project)
+        state = orc.read_json(self.rundir / "state.json")
+        self.assertIsNotNone(state["worker_fallback_authorization"])
+        self.assertFalse(self.history.exists())
+        # Now grant the exact alternate; a changed consent is refused, exact
+        # consent consumes the only grant, and a second consent is refused.
+        self.grant(route["fallback_route"], selected_route="fallback")
         with patch.object(orc.sys, "stdin", FakeTTY()):
             orc.approve_worker_fallback_run(
                 "test-run00", "explorer",
@@ -308,8 +262,6 @@ class GrantLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             orc.call_model(self.rundir, self.state, self.cfg, "explorer",
                            "explorer", "prompt", self.project)
-        # Restore exact consent, consume the only grant, then a second consent
-        # must be refused before spawn.
         self.state["worker_fallback_authorization"] = {
             "role": "explorer",
             "route_sha256": orc.route_authorization_sha(route["fallback_route"]),
