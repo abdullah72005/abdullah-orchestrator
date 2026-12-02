@@ -181,7 +181,8 @@ class ControlTests(unittest.TestCase):
                 code.strip() == "pass"
                 or any(token in code for token in (
                     "time.sleep(", "os.fork", "print('ok')", "print('no')",
-                    "raise SystemExit(0)", "pathlib.Path(")))
+                    "raise SystemExit(0)", "pathlib.Path(",
+                    "from pathlib import Path")))
             if not containment_probe:
                 return None
             try:

@@ -171,10 +171,15 @@ class StageInvariantTests(unittest.TestCase):
                        cwd=self.project, check=True, capture_output=True)
 
     def reset_state(self):
-        self.state["completed_jobs"] = []
-        self.state["failed_jobs"] = []
-        self.state["active_job"] = None
-        self.state["active_check"] = None
+        # Each subtest models a fresh run, not a continuation of the previous
+        # uncertain dispatch.  Clear the retry ledger with the job records so a
+        # deliberately escaped survivor from one case cannot (correctly) block
+        # the next case as unresolved ownership.
+        self.state.update({
+            "status": "running", "phase": "plan", "pause_reason": None,
+            "completed_jobs": [], "failed_jobs": [],
+            "active_job": None, "active_check": None,
+            "retry_ledger": {}})
         orc.save(self.rundir, self.state)
 
     def test_source_mutation_blocks_and_preserves_evidence(self):
