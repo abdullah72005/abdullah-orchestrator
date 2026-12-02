@@ -257,10 +257,42 @@ legacy record never reaches acceptance silently.
 ### Docker-based verification fails
 
 `doctor` only reports whether `docker` exists. The supervisor additionally
-requires Docker source proof (Compose/Dockerfile inputs hashed). If the project
+requires Docker source proof: the service's immutable image identity, the
+checkout bind mount, the effective Compose project, and the exact container that
+executes the check. Observation uses the same resolved `docker` binary and
+`DOCKER_CONTEXT`/`DOCKER_HOST`/Compose environment as execution. If the project
 switches Compose files or uses an indirect Docker invocation, the command policy
-or provenance binding will reject it. Keep verification argv direct, for example
-`docker compose run --rm test <cmd>`.
+or provenance binding will reject it. Keep verification argv direct, for
+example:
+
+```bash
+docker compose run test <cmd>
+```
+
+The supervisor injects a unique `abdullah.attempt=<id>` label and binds the
+one-off container carrying that exact label; containers created concurrently by
+unrelated runs are ignored.
+
+`docker compose run --rm` is refused *before* the check starts: the one-off
+container is removed before the supervisor can observe its image, mount and
+working directory. Use the supported recipes instead:
+
+```bash
+# one-off run, then explicit cleanup of the one-off container
+docker compose run test <cmd>
+docker compose rm -f test
+
+# or a long-lived service instance
+docker compose up -d test
+docker compose exec test <cmd>
+```
+
+`docker compose exec` binds the exact service instance selected by `--index`
+(default 1). If the index cannot be resolved to one running container — for
+example a scaled service without container-number labels — the check is
+refused rather than inspecting whichever container `ps` listed first. A
+`-p/--project-name` or `COMPOSE_PROJECT_NAME` that disagrees with the resolved
+Compose configuration is also refused before spawn.
 
 ## Tests and development
 

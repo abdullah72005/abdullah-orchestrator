@@ -134,6 +134,9 @@ class DockerIdentityTests(unittest.TestCase):
             "kind": "compose-run", "attested": True,
             "image_id": image_id, "service_image_id": image_id,
             "container_id": "c" * 64, "working_dir": "/workspace",
+            "execution_bound": True, "binding_method": "attempt-label",
+            "attempt_id": "attempt-1",
+            "attempt_label": "abdullah.attempt=attempt-1",
             "service": "web", "source": str(self.project.resolve()),
             "source_mount": {"source": str(self.project.resolve()),
                              "container": "/workspace", "read_only": False},
@@ -143,7 +146,9 @@ class DockerIdentityTests(unittest.TestCase):
             "execution_context": {
                 "operation": "run", "service": "web",
                 "image_id": image_id, "service_image_id": image_id,
-                "container_id": "c" * 64, "working_dir": "/workspace"},
+                "container_id": "c" * 64, "working_dir": "/workspace",
+                "attempt_id": "attempt-1",
+                "attempt_label": "abdullah.attempt=attempt-1"},
             "attestation_overrides": [],
         }
         proof.update(overrides)

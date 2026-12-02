@@ -237,23 +237,28 @@ class DockerEvidenceTests(unittest.TestCase):
         ps_calls = {"count": 0}
 
         def runner(argv, **kwargs):
-            if argv[:2] == ["docker", "compose"] and "config" in argv:
+            if Path(str(argv[0])).name != "docker":
+                raise AssertionError(f"Unexpected docker binary {argv[0]}")
+            if argv[1:2] == ["compose"] and "config" in argv:
                 return subprocess.CompletedProcess(
                     argv, 0, stdout=self.compose_config(project))
-            if argv[:2] == ["docker", "compose"] and argv[-2:] == ["ps", "-aq"]:
+            if argv[1:2] == ["compose"] and argv[-2:] == ["ps", "-aq"]:
                 ps_calls["count"] += 1
                 # First observation is the pre-run snapshot; the second sees
                 # exactly the one-off container the run created.
                 stdout = "" if ps_calls["count"] == 1 else container_id + "\n"
                 return subprocess.CompletedProcess(argv, 0, stdout=stdout)
-            if argv[:2] == ["docker", "image"] and "inspect" in argv:
+            if argv[1:2] == ["image"] and "inspect" in argv:
                 return subprocess.CompletedProcess(argv, 0, stdout=image_id + "\n")
-            if argv[:2] == ["docker", "inspect"]:
+            if argv[1:2] == ["inspect"]:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
                     "Id": container_id, "Name": "/demo_web_run_x",
                     "Image": executed_image_id,
                     "Config": {"Image": "demo:test", "WorkingDir": "/workspace",
-                               "Env": ["A=1"], "User": ""},
+                               "Env": ["A=1"], "User": "",
+                               "Labels": {"com.docker.compose.service": "web",
+                                          "com.docker.compose.oneoff": "True",
+                                          "com.docker.compose.project": "demo"}},
                     "Mounts": [{"Type": "bind", "Source": str(project),
                                 "Destination": "/workspace", "ReadOnly": False}],
                     "State": {"Status": "exited"}}))
@@ -349,6 +354,9 @@ class DockerEvidenceTests(unittest.TestCase):
                 "image_id": "sha256:" + "b" * 64,
                 "service_image_id": "sha256:" + "b" * 64,
                 "container_id": "c" * 64, "working_dir": "/workspace",
+                "execution_bound": True, "binding_method": "attempt-label",
+                "attempt_id": "attempt-1",
+                "attempt_label": "abdullah.attempt=attempt-1",
                 "service": "web", "source": str(project.resolve()),
                 "source_mount": {"source": str(project.resolve()),
                                  "container": "/workspace", "read_only": False},
@@ -359,7 +367,9 @@ class DockerEvidenceTests(unittest.TestCase):
                                       "image_id": "sha256:" + "b" * 64,
                                       "service_image_id": "sha256:" + "b" * 64,
                                       "container_id": "c" * 64,
-                                      "working_dir": "/workspace"},
+                                      "working_dir": "/workspace",
+                                      "attempt_id": "attempt-1",
+                                      "attempt_label": "abdullah.attempt=attempt-1"},
                 "attestation_overrides": [],
             }
             for label, proof in (

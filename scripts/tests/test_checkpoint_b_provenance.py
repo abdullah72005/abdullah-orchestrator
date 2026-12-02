@@ -165,14 +165,17 @@ class CheckpointBProvenance(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     argv, 0,
                     stdout="" if ps_calls["count"] == 1 else container_id + "\n")
-            if argv[:2] == ["docker", "image"]:
+            if Path(str(argv[0])).name == "docker" and argv[1:2] == ["image"]:
                 return subprocess.CompletedProcess(argv, 0, stdout=image_id + "\n")
-            if argv[:2] == ["docker", "inspect"]:
+            if Path(str(argv[0])).name == "docker" and argv[1:2] == ["inspect"]:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
                     "Id": container_id, "Name": "/demo_web_run_x",
                     "Image": image_id,
                     "Config": {"Image": "demo:test", "WorkingDir": "/workspace",
-                               "User": "1000", "Env": ["MODE=test", "TOKEN=secret"]},
+                               "User": "1000", "Env": ["MODE=test", "TOKEN=secret"],
+                               "Labels": {"com.docker.compose.service": "web",
+                                          "com.docker.compose.oneoff": "True",
+                                          "com.docker.compose.project": "demo"}},
                     "Mounts": [{"Type": "bind", "Source": str(self.project),
                                 "Destination": "/workspace", "ReadOnly": False}],
                     "State": {"Status": "exited"}}))

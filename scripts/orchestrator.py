@@ -264,6 +264,14 @@ COMPOSE_SAFE_RUN_OPTIONS = frozenset({
     "--quiet-pull", "--build", "-d", "--detach",
 })
 COMPOSE_SAFE_VALUE_OPTIONS = frozenset({"--workdir", "-w", "--index"})
+# A unique, supervisor-owned marker is injected into every supervised
+# ``compose run`` so post-run attestation binds the exact attempt instead of
+# inferring it from "the container that appeared after the snapshot".
+COMPOSE_ATTEMPT_LABEL = "abdullah.attempt"
+COMPOSE_CONTEXT_ENV_KEYS = (
+    "DOCKER_HOST", "DOCKER_CONTEXT", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME",
+    "COMPOSE_PROFILES",
+)
 PACKAGE_INSTALL_SUBCOMMANDS = {
     "npm": frozenset({"install", "i", "add", "update", "upgrade", "ci",
                       "exec", "x"}),
@@ -15498,7 +15506,60 @@ def _compose_image_identity(value):
     return None
 
 
-def _compose_run_image_id(project, prefix, service, image, timeout=30):
+def _docker_probe_environment(env=None):
+    return dict(env) if env is not None else scrubbed_env()
+
+
+def _docker_probe_binary(env=None, policy=None):
+    """Resolve the one docker executable used for execution *and* observation.
+
+    A plan is admitted against the scrubbed check PATCH; the executor resolves
+    ``docker`` through that same PATH.  Observations must use that exact
+    resolved binary too, otherwise a shim on the ambient PATH could answer for a
+    different daemon.  ``policy`` carries the admitted executable identity, so
+    prefer it and never fall back to a bare lookup once it is known.
+    """
+    if isinstance(policy, dict):
+        for entry in policy.get("executables") or []:
+            if not isinstance(entry, dict):
+                continue
+            if Path(str(entry.get("requested") or "")).name != "docker":
+                continue
+            identity = entry.get("identity") or {}
+            if identity.get("path"):
+                return os.path.realpath(identity["path"]), True
+    env = _docker_probe_environment(env)
+    try:
+        resolved = shutil.which("docker", path=env.get("PATH"))
+    except (OSError, TypeError):
+        resolved = None
+    if not resolved:
+        return "docker", False
+    return os.path.realpath(resolved), True
+
+
+def _docker_context_record(env):
+    env = _docker_probe_environment(env)
+    return {key: env[key] for key in COMPOSE_CONTEXT_ENV_KEYS if key in env}
+
+
+def _docker_probe_env(proof, env=None):
+    """Effective probe environment: current env plus the recorded context."""
+    probe = _docker_probe_environment(env)
+    recorded = proof.get("docker_env") if isinstance(proof, dict) else None
+    if isinstance(recorded, dict):
+        # The observation must use the same DOCKER_HOST/DOCKER_CONTEXT/Compose
+        # selection the check executed with, not whatever is ambient now.
+        for key in COMPOSE_CONTEXT_ENV_KEYS:
+            if key in recorded:
+                probe[key] = recorded[key]
+            else:
+                probe.pop(key, None)
+    return probe
+
+
+def _compose_run_image_id(project, prefix, service, image, timeout=30,
+                          docker_bin="docker", env=None):
     """Resolve the immutable image id of the service's configured image.
 
     ``compose images -q`` lists already-created containers, not the one-off
@@ -15511,9 +15572,9 @@ def _compose_run_image_id(project, prefix, service, image, timeout=30):
         return None
     try:
         inspected = subprocess.run(
-            ["docker", "image", "inspect", "-f", "{{.Id}}", image],
+            [docker_bin, "image", "inspect", "-f", "{{.Id}}", image],
             cwd=project, capture_output=True, text=True, timeout=timeout,
-            check=False)
+            check=False, env=env)
         if inspected.returncode != 0:
             return None
         return _compose_image_identity(inspected.stdout)
@@ -15521,13 +15582,14 @@ def _compose_run_image_id(project, prefix, service, image, timeout=30):
         return None
 
 
-def _compose_container_ids(project, prefix, timeout=30):
+def _compose_container_ids(project, prefix, timeout=30, docker_bin="docker",
+                           env=None):
     """Container ids belonging to this exact Compose project, or None."""
     try:
         result = subprocess.run(
-            ["docker", "compose", *prefix, "ps", "-aq"],
+            [docker_bin, "compose", *prefix, "ps", "-aq"],
             cwd=project, capture_output=True, text=True, timeout=timeout,
-            check=False)
+            check=False, env=env)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:
@@ -15535,14 +15597,16 @@ def _compose_container_ids(project, prefix, timeout=30):
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
-def _docker_container_binding(container_id, timeout=30):
+def _docker_container_binding(container_id, timeout=30, docker_bin="docker",
+                              env=None):
     """Inspect one actual container's immutable image and execution context."""
     if not container_id:
         return None
     try:
         info = subprocess.run(
-            ["docker", "inspect", "-f", "{{json .}}", container_id],
-            capture_output=True, text=True, timeout=timeout, check=False)
+            [docker_bin, "inspect", "-f", "{{json .}}", container_id],
+            capture_output=True, text=True, timeout=timeout, check=False,
+            env=env)
         if info.returncode != 0:
             return None
         data = json.loads(info.stdout)
@@ -15567,6 +15631,84 @@ def _docker_container_binding(container_id, timeout=30):
         "labels": config.get("Labels") or {},
         "status": state_value.get("Status"),
     }
+
+
+def _compose_exec_index(args):
+    """Return the explicit ``--index`` value (Compose defaults to 1)."""
+    index = "1"
+    position = 0
+    while position < len(args):
+        token = args[position]
+        if token == "--index":
+            if position + 1 >= len(args):
+                raise RuntimeError("Missing value for --index in Compose exec command")
+            index = args[position + 1]
+            position += 2
+            continue
+        if token.startswith("--index="):
+            index = token.partition("=")[2]
+        position += 1
+    if not re.fullmatch(r"[1-9][0-9]*", str(index)):
+        raise RuntimeError(
+            f"Invalid Compose exec index {index!r}; use a positive integer "
+            "that names exactly one running service container")
+    return str(index)
+
+
+def _resolve_exec_container(project, prefix, service, args, timeout=30,
+                            docker_bin="docker", env=None,
+                            compose_project=None):
+    """Select and hold the exact running container a ``compose exec`` targets."""
+    index = _compose_exec_index(args)
+    try:
+        ps = subprocess.run(
+            [docker_bin, "compose", *prefix, "ps", "-q", service],
+            cwd=project, capture_output=True, text=True, timeout=timeout,
+            check=True, env=env)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f"Cannot observe the running container for Compose service {service}: "
+            f"{error}. Refusing unattested Docker evidence.") from error
+    candidates = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+    if not candidates:
+        raise RuntimeError(
+            f"No running container for {service}. Start it with "
+            f"`docker compose up -d {service}`, then use "
+            f"`docker compose exec {service} <check>`.")
+    matched = []
+    for container_id in candidates:
+        binding = _docker_container_binding(
+            container_id, timeout=timeout, docker_bin=docker_bin, env=env)
+        if binding is None:
+            continue
+        labels = binding.get("labels") or {}
+        container_service = labels.get("com.docker.compose.service")
+        if container_service not in (None, service):
+            continue
+        if str(labels.get("com.docker.compose.oneoff") or "").casefold() in {
+                "true", "1"}:
+            # A leftover `run` container is not the service instance under test.
+            continue
+        if compose_project and labels.get(
+                "com.docker.compose.project") not in (None, compose_project):
+            continue
+        number = str(labels.get("com.docker.compose.container-number") or "")
+        if number:
+            if number != index:
+                continue
+        elif index != "1" or len(candidates) > 1:
+            # Without a container-number label an explicit --index cannot be
+            # verified and multiple candidates cannot be told apart.
+            continue
+        matched.append(binding)
+    if len(matched) != 1:
+        raise RuntimeError(
+            f"Cannot resolve the exact running container for Compose service "
+            f"{service} at index {index} ({len(matched)} match(es) of "
+            f"{len(candidates)} candidate(s)); refusing unattested Docker "
+            "evidence. Run exactly one instance, or select one with "
+            f"`docker compose exec --index N {service} <check>`.")
+    return matched[0], index
 
 
 def _matching_source_mounts(mounts, project):
@@ -15596,48 +15738,164 @@ def _docker_binding_failure(proof, reason):
     return result
 
 
-def finalize_docker_source(proof, project, timeout=30):
-    """Bind a completed ``compose run`` to the exact one-off container it made.
+def _finalize_docker_exec(proof, project, timeout=30, env=None):
+    """Re-verify the container held for ``compose exec`` after it ran."""
+    if proof.get("attested") is not True or not proof.get("container_id"):
+        return _docker_binding_failure(
+            proof, "the held Compose exec container is not attested")
+    docker_bin = str(proof.get("docker_bin") or "docker")
+    probe_env = _docker_probe_env(proof, env)
+    binding = _docker_container_binding(
+        proof["container_id"], timeout=timeout, docker_bin=docker_bin,
+        env=probe_env)
+    if binding is None:
+        return _docker_binding_failure(
+            proof, "the container that executed the check is no longer observable")
+    if binding.get("image_id") != proof.get("image_id"):
+        return _docker_binding_failure(
+            proof, "the held container image identity changed before observation")
+    labels = binding.get("labels") or {}
+    if labels.get("com.docker.compose.service") not in (None, proof.get("service")):
+        return _docker_binding_failure(
+            proof, "the held container no longer belongs to the attested service")
+    if proof.get("compose_project") and labels.get(
+            "com.docker.compose.project") not in (None, proof["compose_project"]):
+        return _docker_binding_failure(
+            proof, "the held container no longer belongs to the attested project")
+    index = str(proof.get("exec_index") or "1")
+    number = str(labels.get("com.docker.compose.container-number") or "")
+    if number and number != index:
+        return _docker_binding_failure(
+            proof, "the held container no longer matches the attested --index")
+    matching = _matching_source_mounts(binding.get("mounts"), project)
+    if not matching:
+        return _docker_binding_failure(
+            proof, "the held container no longer binds the checkout root")
+    working = proof.get("working_dir") or binding.get("working_dir")
+    if not working or not any(
+            working == item["container"]
+            or working.startswith(str(item["container"] or "").rstrip("/") + "/")
+            for item in matching):
+        return _docker_binding_failure(
+            proof, "the held container working directory is outside the "
+                   "checkout bind mount")
+    if str(binding.get("status") or "").lower() != "running":
+        return _docker_binding_failure(
+            proof, "the held container is no longer running after the check")
+    result = dict(proof)
+    result.update({
+        "attested": True, "execution_bound": True,
+        "binding_method": "container-id",
+        "source_mount": matching[0], "matching_mounts": matching,
+        "working_dir": working,
+        "container_binding": {
+            "container_id": binding["container_id"],
+            "container_name": binding["container_name"],
+            "image_id": binding["image_id"], "image": binding.get("image"),
+            "working_dir": binding.get("working_dir"),
+            "status": binding.get("status"),
+            "observed_mounts": len(binding.get("mounts") or []),
+        },
+    })
+    return result
 
-    The actual container must still be observable after the check.  Its
-    immutable image id, resolved image reference, effective working directory
-    and checkout bind mount are recorded.  A ``--rm`` run, a missing/ambiguous
-    container, or an image identity that differs from the service the config
-    resolved is unverifiable and stays unattested so acceptance refuses it.
+
+def finalize_docker_source(proof, project, timeout=30, env=None):
+    """Bind a completed Compose check to the exact container that executed it.
+
+    For ``compose run`` the supervisor injects ``--label abdullah.attempt=<id>``
+    before spawning, so the container is identified by that exact label, not by
+    "the container that appeared after the snapshot".  Concurrent unrelated
+    containers (including another run of the same service) are therefore
+    ignored.  For ``compose exec`` the container id resolved before spawn is
+    re-inspected after the check and must still be the same image, service,
+    index and source mount.
+
+    The container must still be observable: ``--rm`` is refused before spawn,
+    and a missing/ambiguous container or a different immutable image keeps the
+    proof unattested so acceptance refuses it.
     """
-    if not isinstance(proof, dict) or proof.get("kind") != "compose-run":
+    if not isinstance(proof, dict) or proof.get("kind") not in {
+            "compose-run", "compose-exec"}:
         return proof
+    if proof.get("kind") == "compose-exec":
+        return _finalize_docker_exec(proof, project, timeout=timeout, env=env)
     prefix = [str(item) for item in proof.get("probe_prefix") or []]
-    before = {str(item) for item in proof.get("containers_before") or []}
-    current = _compose_container_ids(project, prefix, timeout=timeout)
+    docker_bin = str(proof.get("docker_bin") or "docker")
+    probe_env = _docker_probe_env(proof, env)
+    current = _compose_container_ids(project, prefix, timeout=timeout,
+                                     docker_bin=docker_bin, env=probe_env)
     if current is None:
         return _docker_binding_failure(
             proof, "the Compose project container list could not be observed")
-    created = [item for item in current if item not in before]
-    if not created:
-        return _docker_binding_failure(
-            proof,
-            "the actual one-off container is not observable; compose run --rm "
-            "and external container changes cannot be attested")
     bindings = [item for item in (
-        _docker_container_binding(cid, timeout=timeout) for cid in created)
+        _docker_container_binding(cid, timeout=timeout, docker_bin=docker_bin,
+                                  env=probe_env) for cid in current)
         if isinstance(item, dict)]
     service = proof.get("service")
-    one_off = [
-        item for item in bindings
-        if (item.get("labels") or {}).get("com.docker.compose.service") == service
-        and str((item.get("labels") or {}).get(
-            "com.docker.compose.oneoff") or "").casefold() in {"true", "1"}]
-    if len(one_off) == 1:
-        binding = one_off[0]
-    elif len(bindings) == 1:
-        binding = bindings[0]
+    compose_project = proof.get("compose_project")
+    attempt_id = proof.get("attempt_id")
+    attempt_label = str(proof.get("attempt_label") or "")
+    attempt_key, _, attempt_value = attempt_label.partition("=")
+    if proof.get("binding_version", 1) >= 2:
+        # Never fall back to "the only new container": that accepted any
+        # concurrently created container and could not name the exact attempt.
+        if (attempt_key != COMPOSE_ATTEMPT_LABEL or not attempt_value
+                or attempt_value != attempt_id):
+            return _docker_binding_failure(
+                proof, "the proof carries no unique supervisor attempt label; "
+                       "the actual container cannot be bound")
+        observed = []
+        for item in bindings:
+            labels = item.get("labels") or {}
+            if labels.get(COMPOSE_ATTEMPT_LABEL) != attempt_value:
+                continue
+            if labels.get("com.docker.compose.service") != service:
+                continue
+            if compose_project and labels.get(
+                    "com.docker.compose.project") not in (None, compose_project):
+                continue
+            if str(labels.get("com.docker.compose.oneoff") or "").casefold() not in {
+                    "true", "1"}:
+                continue
+            observed.append(item)
+        if len(observed) != 1:
+            return _docker_binding_failure(
+                proof,
+                "the actual one-off container for attempt "
+                f"{attempt_id or '<unknown>'} is not uniquely observable "
+                f"({len(observed)} labelled match(es) of {len(current)} "
+                "project container(s)); compose run --rm and unrelated "
+                "container changes cannot be attested")
+        binding = observed[0]
     else:
-        return _docker_binding_failure(
-            proof,
-            "the actual one-off container is not uniquely observable "
-            f"({len(created)} new container(s)); compose run --rm and external "
-            "container changes cannot be attested")
+        # Legacy/diagnostic proofs predate attempt labels.  They are still
+        # resolved for reporting, but acceptance requires execution_bound.
+        before = {str(item) for item in proof.get("containers_before") or []}
+        created = [item for item in current if item not in before]
+        if not created:
+            return _docker_binding_failure(
+                proof,
+                "the actual one-off container is not observable; compose run "
+                "--rm and external container changes cannot be attested")
+        candidate_bindings = [item for item in bindings
+                              if item.get("container_id") in set(created)]
+        one_off = [
+            item for item in candidate_bindings
+            if (item.get("labels") or {}).get(
+                "com.docker.compose.service") == service
+            and str((item.get("labels") or {}).get(
+                "com.docker.compose.oneoff") or "").casefold() in {"true", "1"}]
+        if len(one_off) == 1:
+            binding = one_off[0]
+        elif len(candidate_bindings) == 1:
+            binding = candidate_bindings[0]
+        else:
+            return _docker_binding_failure(
+                proof,
+                "the actual one-off container is not uniquely observable "
+                f"({len(created)} new container(s)); compose run --rm and "
+                "external container changes cannot be attested")
     if binding is None or not binding.get("image_id"):
         return _docker_binding_failure(
             proof, "the actual one-off container image identity could not be inspected")
@@ -15664,6 +15922,7 @@ def finalize_docker_source(proof, project, timeout=30):
                    "the checkout bind mount")
     source_mount = matching[0]
     result = dict(proof)
+    execution_bound = proof.get("binding_version", 1) >= 2
     result.update({
         "attested": True, "container_id": binding["container_id"],
         "container_name": binding["container_name"],
@@ -15672,6 +15931,9 @@ def finalize_docker_source(proof, project, timeout=30):
         "service_image_id": service_image_id or binding["image_id"],
         "working_dir": working, "matching_mounts": matching,
         "source_mount": source_mount,
+        "execution_bound": execution_bound,
+        "binding_method": ("attempt-label" if execution_bound
+                           else "legacy-container-diff"),
         "container_binding": {
             "container_id": binding["container_id"],
             "container_name": binding["container_name"],
@@ -15688,7 +15950,9 @@ def finalize_docker_source(proof, project, timeout=30):
             "image_id": binding["image_id"],
             "service_image_id": service_image_id or binding["image_id"],
             "container_id": binding["container_id"],
-            "container_name": binding["container_name"]},
+            "container_name": binding["container_name"],
+            "attempt_id": proof.get("attempt_id"),
+            "attempt_label": proof.get("attempt_label")},
     })
     result.pop("pending_container_binding", None)
     return result
@@ -15706,12 +15970,26 @@ def _docker_evidence_problem(command, project):
         return "Compose evidence has no source proof"
     if proof.get("attested") is not True:
         return "Compose source proof is not attested"
+    if proof.get("execution_bound") is not True:
+        return ("Compose evidence is not bound to the actual supervised "
+                "execution (unique attempt label for run, held container for exec)")
     if not proof.get("image_id"):
         return ("Compose evidence records no actual image identity; "
                 "a config image string is not proof")
     if proof.get("attestation_overrides"):
         return ("Compose evidence records attestation-breaking overrides: "
                 + ", ".join(str(item) for item in proof["attestation_overrides"]))
+    executed = command.get("executed_argv")
+    if isinstance(executed, list):
+        expected = argv
+        if proof.get("kind") == "compose-run" and proof.get("attempt_label"):
+            try:
+                expected = bind_compose_attempt(argv, proof)
+            except RuntimeError as error:
+                return f"Compose evidence cannot be reproduced: {error}"
+        if [str(item) for item in executed] != expected:
+            return ("Compose evidence records execution that differs from the "
+                    "approved command beyond the supervisor attempt label")
     context = proof.get("execution_context")
     if not isinstance(context, dict) or context.get("operation") not in {"run", "exec"}:
         return "Compose evidence has no bound execution context"
@@ -15726,7 +16004,20 @@ def _docker_evidence_problem(command, project):
                 "the proof")
     if context.get("operation") == "run":
         # A compose-run proof is valid only when the actual one-off container's
-        # immutable image matches the service image resolved from config.
+        # immutable image matches the service image resolved from config and the
+        # container itself carries the supervisor's unique attempt label.
+        attempt_label = proof.get("attempt_label")
+        attempt_id = proof.get("attempt_id")
+        if not attempt_label or not attempt_id:
+            return ("Compose run evidence carries no supervisor attempt binding")
+        if attempt_label != f"{COMPOSE_ATTEMPT_LABEL}={attempt_id}":
+            return "Compose run attempt label is inconsistent with its identity"
+        if (context.get("attempt_id") != attempt_id
+                or context.get("attempt_label") != attempt_label):
+            return ("Compose execution context does not bind the attempt label "
+                    "of the actual one-off container")
+        if proof.get("binding_method") != "attempt-label":
+            return ("Compose run evidence was not resolved by its attempt label")
         service_image_id = proof.get("service_image_id")
         if not service_image_id:
             return "Compose run evidence has no resolved service image identity"
@@ -15756,8 +16047,37 @@ def _docker_evidence_problem(command, project):
     return None
 
 
-def check_docker_source(project: Path, cmd: list[str], timeout=30):
-    """Attest Compose image, service, mounts and working directory provenance."""
+def _compose_declared_project(prefix, env):
+    """Effective Compose project name declared by ``-p`` or COMPOSE_PROJECT_NAME."""
+    declared = None
+    index = 0
+    while index < len(prefix):
+        token = prefix[index]
+        base = token.split("=", 1)[0]
+        if base in {"-p", "--project-name"}:
+            if "=" in token:
+                declared = token.partition("=")[2]
+                index += 1
+            else:
+                declared = prefix[index + 1] if index + 1 < len(prefix) else None
+                index += 2
+            continue
+        index += 1
+    if declared:
+        return declared
+    return (env or {}).get("COMPOSE_PROJECT_NAME") or None
+
+
+def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
+                        policy=None):
+    """Attest Compose image, service, mounts and working directory provenance.
+
+    ``policy`` is the admitted command-policy decision for the live check.  Its
+    resolved ``docker`` executable and the scrubbed check environment are used
+    for every inspection, so execution and observation share one binary and one
+    Docker/Compose context.  A proof produced without it is a diagnostic
+    (``binding_version`` 1) and never carries ``execution_bound``.
+    """
     if cmd[:2] != ["docker", "compose"]:
         basenames = [Path(item).name for item in cmd]
         indirect = "docker" in basenames or "docker-compose" in basenames
@@ -15766,6 +16086,8 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
     if not any(token in {"run", "exec"} for token in cmd):
         return {"kind": "compose-command", "attested": False,
                 "source": str(project), "argv": cmd}
+    probe_env = _docker_probe_environment(env)
+    docker_bin, docker_resolved = _docker_probe_binary(env, policy)
     op = next(token for token in cmd if token in {"run", "exec"})
     pos = cmd.index(op)
     prefix = cmd[2:pos]
@@ -15827,6 +16149,7 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
     service_image_id = None
     container_id = None
     containers_before = None
+    exec_index = None
     build = None
     user = None
     entrypoint = None
@@ -15835,28 +16158,30 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
     compose_files = [val for idx, val in enumerate(prefix)
                      if idx and prefix[idx - 1] in {"-f", "--file"}]
     if op == "exec":
-        ps = subprocess.run(["docker", "compose", *prefix, "ps", "-q", service], cwd=project,
-                            capture_output=True, text=True, timeout=timeout, check=True)
-        cid = ps.stdout.strip().splitlines()
-        if not cid:
-            raise RuntimeError(f"No running container for {service}")
-        container_id = cid[0]
-        info = subprocess.run(["docker", "inspect", "-f", "{{json .}}", container_id],
-                              capture_output=True, text=True, timeout=timeout, check=True)
-        inspector = json.loads(info.stdout)
-        mounts = inspector.get("Mounts", [])
-        working = working or inspector.get("Config", {}).get("WorkingDir")
-        image = inspector.get("Config", {}).get("Image")
-        image_id = _compose_image_identity(inspector.get("Image"))
+        binding, exec_index = _resolve_exec_container(
+            project, prefix, service, args, timeout=timeout,
+            docker_bin=docker_bin, env=probe_env,
+            compose_project=_compose_declared_project(prefix, probe_env))
+        container_id = binding["container_id"]
+        mounts = binding.get("mounts", [])
+        working = working or binding.get("working_dir")
+        image = binding.get("image")
+        image_id = binding.get("image_id")
         service_image_id = image_id
-        user = inspector.get("Config", {}).get("User")
-        entrypoint = inspector.get("Config", {}).get("Entrypoint")
-        environment_keys = sorted({item.split("=", 1)[0] for item in
-                                   inspector.get("Config", {}).get("Env", []) if "=" in item})
+        user = binding.get("user")
+        entrypoint = binding.get("entrypoint")
+        environment_keys = list(binding.get("environment_keys") or [])
+        option_roles["--index"] = f"container_index={exec_index}"
+        container_project = (binding.get("labels") or {}).get(
+            "com.docker.compose.project")
+        if container_project:
+            # The held container names the effective project exactly.
+            compose_project = container_project
     else:
-        conf = subprocess.run(["docker", "compose", *prefix, "config", "--format", "json"],
-                              cwd=project, capture_output=True, text=True,
-                              timeout=timeout, check=True)
+        conf = subprocess.run(
+            [docker_bin, "compose", *prefix, "config", "--format", "json"],
+            cwd=project, capture_output=True, text=True,
+            timeout=timeout, check=True, env=probe_env)
         config_data = json.loads(conf.stdout)
         svc = config_data.get("services", {}).get(service, {})
         working = working or svc.get("working_dir")
@@ -15865,16 +16190,30 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
         entrypoint = svc.get("entrypoint")
         environment_keys = sorted((svc.get("environment") or {}).keys())
         compose_project = config_data.get("name") or compose_project
-        # Snapshot the project's containers before the one-off run so the
-        # post-execution check can identify the exact container it created.
-        containers_before = _compose_container_ids(project, prefix,
-                                                   timeout=timeout)
+        declared_project = _compose_declared_project(prefix, probe_env)
+        if (declared_project and compose_project
+                and str(declared_project).casefold()
+                != str(compose_project).casefold()):
+            # The command's declared project and the resolved config disagree,
+            # so it is impossible to say which containers the check touched.
+            raise RuntimeError(
+                f"Compose project context mismatch: the command declares "
+                f"{declared_project!r} but the resolved configuration is "
+                f"{compose_project!r}. Alignment between execution and "
+                "observation cannot be attested; drop -p/--project-name or "
+                "COMPOSE_PROJECT_NAME, or fix the Compose file.")
+        # Snapshot the project's containers before the one-off run.  It is
+        # recorded for diagnostics only; finalize binds the attempt label.
+        containers_before = _compose_container_ids(
+            project, prefix, timeout=timeout, docker_bin=docker_bin,
+            env=probe_env)
         if containers_before is None:
             raise RuntimeError(
                 f"Cannot observe the Compose project containers for {service}; "
                 "refusing unattested Docker evidence")
-        service_image_id = _compose_run_image_id(project, prefix, service, image,
-                                                 timeout=timeout)
+        service_image_id = _compose_run_image_id(
+            project, prefix, service, image, timeout=timeout,
+            docker_bin=docker_bin, env=probe_env)
         build_value = svc.get("build")
         if isinstance(build_value, str):
             build = {"context": build_value}
@@ -15925,15 +16264,38 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
     # config-side expectation is known here.  finalize_docker_source() must bind
     # the actual container and immutable image after execution; until then the
     # proof is not attestable.
+    if op == "exec":
+        compose_project = (_compose_declared_project(prefix, probe_env)
+                           or compose_project)
     attested = op == "exec"
+    binding_version = 2 if policy is not None else 1
+    attempt_id = uuid.uuid4().hex if op == "run" else None
+    attempt_label = (f"{COMPOSE_ATTEMPT_LABEL}={attempt_id}"
+                     if attempt_id else None)
+    post_run_observable = op != "run" or "--rm" not in args
+    unattestable_reason = None
+    if op == "run" and not post_run_observable:
+        unattestable_reason = (
+            "compose run --rm removes the one-off container before the "
+            "supervisor can observe its image, mount and working directory")
     return {"kind": f"compose-{op}", "attested": attested,
             "pending_container_binding": op == "run",
+            "binding_version": binding_version,
+            "execution_bound": attested,
+            "binding_method": ("container-id" if op == "exec"
+                               else "attempt-label"),
+            "attempt_id": attempt_id, "attempt_label": attempt_label,
+            "post_run_observable": post_run_observable,
+            "unattestable_reason": unattestable_reason,
+            "docker_bin": docker_bin, "docker_resolved": docker_resolved,
+            "docker_env": _docker_context_record(probe_env),
             "service": service,
             "matching_mounts": matching, "compose_project": compose_project,
             "compose_files": compose_files, "image": image,
             "image_id": image_id, "service_image_id": service_image_id,
             "container_id": container_id,
             "containers_before": containers_before,
+            "exec_index": exec_index,
             "probe_prefix": prefix,
             "build": build, "user": user, "entrypoint": entrypoint,
             "entrypoint_role": ("service_config" if entrypoint else "image_default"),
@@ -15949,7 +16311,87 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30):
                 "compose_files": compose_files, "working_dir": working,
                 "image": image, "image_id": image_id,
                 "service_image_id": service_image_id,
-                "container_id": container_id}}
+                "container_id": container_id,
+                "attempt_id": attempt_id, "attempt_label": attempt_label}}
+
+
+def bind_compose_attempt(cmd, proof):
+    """Inject the supervisor's unique attempt label into a ``compose run``.
+
+    The returned argv is what actually executes; the proof (and the plan argv
+    recorded as evidence) remain the approved command.  Only the supervisor
+    calls this, after admission, and only with a label it generated.
+    """
+    argv = [str(item) for item in cmd]
+    label = (proof or {}).get("attempt_label") if isinstance(proof, dict) else None
+    if not label:
+        raise RuntimeError(
+            "Compose run evidence has no supervisor attempt label; refusing to "
+            "spawn an unattestable check")
+    if argv[:2] != ["docker", "compose"] or "run" not in argv:
+        return argv
+    position = argv.index("run")
+    if "--label" in argv[:position + 1] or any(
+            item.startswith("--label=") for item in argv[:position + 1]):
+        raise RuntimeError(
+            "Compose run already carries a --label option; the supervisor "
+            "reserves --label for its own attempt binding")
+    return argv[:position + 1] + ["--label", str(label)] + argv[position + 1:]
+
+
+def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
+                         env=None):
+    """Refuse unattestable Compose recipes and return the argv to execute.
+
+    Called before the guarded spawn.  ``--rm`` cannot be observed afterwards,
+    so it is refused with an actionable supported recipe instead of failing
+    attestation after the command already ran.
+    """
+    cfg = cfg or config()
+    if not (cfg.get("verification") or {}).get("require_docker_source_proof"):
+        return {}, [str(item) for item in cmd]
+    argv = [str(item) for item in cmd]
+    admitted = policy if policy is not None else {}
+    if argv[:2] != ["docker", "compose"]:
+        return check_docker_source(project, argv, timeout=timeout, env=env,
+                                   policy=admitted), argv
+    if not any(token in {"run", "exec"} for token in argv):
+        return check_docker_source(project, argv, timeout=timeout, env=env,
+                                   policy=admitted), argv
+    op = next(token for token in argv if token in {"run", "exec"})
+    position = argv.index(op)
+    args = argv[position + 1:]
+    if op == "run" and "--rm" in args:
+        raise RuntimeError(
+            "Compose run --rm removes the one-off container before the "
+            "supervisor can attest its image, mount and working directory; the "
+            "check was not started. Use `docker compose run <service> <check>` "
+            "without --rm and remove the one-off container afterwards "
+            "(`docker compose rm -f <service>`), or `docker compose up -d "
+            "<service>` followed by `docker compose exec <service> <check>`.")
+    if op == "run" and ("-d" in args or "--detach" in args):
+        raise RuntimeError(
+            "Compose run --detach returns before the check finishes, so its "
+            "exit status, log and container cannot be attested; the check was "
+            "not started. Run it in the foreground: `docker compose run "
+            "<service> <check>`.")
+    proof = check_docker_source(project, argv, timeout=timeout, env=env,
+                                policy=admitted)
+    if proof.get("kind") in {"compose-run", "compose-exec"}:
+        if not proof.get("docker_resolved"):
+            raise RuntimeError(
+                "The docker executable could not be resolved under the scrubbed "
+                "check PATH; the check was not started. Install the Docker CLI "
+                "on that PATH or use a local non-Docker recipe.")
+        if proof.get("kind") == "compose-exec" and not proof.get("container_id"):
+            raise RuntimeError(
+                "The exact Compose exec container could not be resolved; the "
+                "check was not started.")
+    if proof.get("kind") == "compose-run":
+        executed = bind_compose_attempt(argv, proof)
+    else:
+        executed = argv
+    return proof, executed
 
 
 def _check_token_processes(token):
@@ -16179,7 +16621,10 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                 "Verification command rejected by command policy: " +
                 json.dumps(policy, sort_keys=True))
         # Exactly the plan's argv, never shell=True. Workers cannot replace approved checks.
-        mounts = check_docker_source(project, cmd) if cfg["verification"]["require_docker_source_proof"] else {}
+        mounts, executed_cmd = (
+            prepare_docker_check(project, cmd, cfg=cfg, policy=policy)
+            if cfg["verification"]["require_docker_source_proof"]
+            else ({}, list(cmd)))
         logpath = run_dir / "jobs" / f"check-{state['batch_index']}-{index}-{uuid.uuid4().hex[:8]}.log"
         logpath.parent.mkdir(exist_ok=True)
         launch_file = logpath.with_suffix(".launch.json")
@@ -16208,7 +16653,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                 # every resolved executable digest; a replacement in between
                 # fails closed without spawning.
                 revalidate_command_policy(policy)
-                proc, lease_fd = _spawn_guarded(cmd, project, check_env, log,
+                proc, lease_fd = _spawn_guarded(executed_cmd, project, check_env, log,
                                                 launch_file=launch_file)
                 launch = _wait_launch(launch_file)
                 identity = ((launch or {}).get("guard") if isinstance(launch, dict) else None) \
@@ -16345,15 +16790,15 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
         evidence.setdefault("containment", []).append(containment)
         if (cfg["verification"].get("require_docker_source_proof")
                 and isinstance(mounts, dict)
-                and mounts.get("kind") == "compose-run"):
-            # Bind the actual one-off container after it has run; a removed,
-            # ambiguous or differently-imaged container is unverifiable.
+                and mounts.get("kind") in {"compose-run", "compose-exec"}):
+            # Bind the run to the actual one-off container, or re-verify that
+            # the held exec container is still the same observable target.
             mounts = finalize_docker_source(mounts, project)
             if not mounts.get("attested"):
                 evidence["passed"] = False
                 evidence["error"] = (
                     "Docker verification evidence could not be bound to the "
-                    "actual one-off container: "
+                    "actual executed container: "
                     + str(mounts.get("binding_error") or "unattested"))
         try:
             log_bytes = logpath.stat().st_size
@@ -16361,7 +16806,8 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
         except OSError:
             log_bytes = None
             log_digest = None
-        evidence["commands"].append({"argv": cmd, "returncode": rc, "log": str(logpath),
+        evidence["commands"].append({"argv": cmd, "executed_argv": executed_cmd,
+                                     "returncode": rc, "log": str(logpath),
                                      "log_sha256": log_digest, "log_bytes": log_bytes,
                                      "source_proof": mounts,
                                      "command_policy": policy,
