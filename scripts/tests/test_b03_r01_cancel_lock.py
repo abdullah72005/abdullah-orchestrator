@@ -325,7 +325,40 @@ class HeldLockCancelDeliveryTests(unittest.TestCase):
             self.assertTrue(wait_for(lambda: obs_a["finished_at"] is not None,
                                      timeout=3.0))
 
-    def test_explicit_run_wide_interrupt_is_never_overwritten(self):
+    def test_contending_stage_returns_typed_pending_observation(self):
+        admitted = threading.Event()
+        stage, obs = self._fake_stage(self.rundir, "attempt-pending",
+                                      admitted=admitted)
+        with patch.object(orc, "stage_run", side_effect=stage):
+            self._serve()
+            self._stage_call(20)
+            self.assertTrue(admitted.wait(5), "stage was never admitted")
+            # A second stage call cannot join the owned invocation.  It must
+            # surface a typed pending observation, not a bare error and not a
+            # duplicate dispatch.
+            self._stage_call(21)
+            self.assertTrue(wait_for(
+                lambda: any(item.get("id") == 21
+                            for item in responses(self.out)), timeout=5.0))
+            reply = next(item for item in responses(self.out)
+                         if item.get("id") == 21)
+            result = reply["result"]
+            self.assertFalse(result.get("isError"))
+            payload = json.loads(result["content"][0]["text"])
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["pending"])
+            self.assertTrue(payload["retryable"])
+            self.assertEqual(payload["run_id"], self.state["id"])
+            self.assertEqual(payload["next_action"], "orchestrator_status")
+            self.assertFalse(payload["final_allowed"])
+            self.assertEqual(payload["stage_progress"]["attempt_id"],
+                             "attempt-pending")
+            self._cancel(20)
+            self.assertTrue(wait_for(lambda: obs["observed"], timeout=2.0))
+            self.assertTrue(wait_for(lambda: obs["finished_at"] is not None,
+                                     timeout=3.0))
+
+
         admitted = threading.Event()
         stage, obs = self._fake_stage(self.rundir, "attempt-owned",
                                       admitted=admitted)

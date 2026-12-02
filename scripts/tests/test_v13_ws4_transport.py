@@ -410,7 +410,45 @@ class ReportingTests(Harness):
         self.assertEqual(len(sent), 1)
         self.assertGreater(counter["reads"], 1)
 
-    def test_legacy_acknowledgement_is_historical_not_a_bypass(self):
+    def test_fresh_worker_event_updates_progress_when_the_label_is_unchanged(self):
+        sent = []
+        stop = threading.Event()
+        snapshot = {"available": True, "active": True, "ownership": "active",
+                    "attempt_id": "attempt-A", "elapsed_seconds": None,
+                    "stage": "implement", "agent_label": "Implementer",
+                    "activity": "worker running",
+                    "worker_stream_activity": "worker reasoning",
+                    "worker_stream_event_at": "2026-12-02T20:00:00Z",
+                    "worker_stream_age_seconds": 120.0,
+                    "worker_stream_age_bucket": 4}
+        counter = {"reads": 0}
+
+        def reader(_run_id):
+            counter["reads"] += 1
+            value = dict(snapshot)
+            if counter["reads"] >= 3:
+                value.update({
+                    "worker_stream_event_at": "2026-12-02T20:01:00Z",
+                    "worker_stream_age_seconds": 60.0,
+                    "worker_stream_age_bucket": 2})
+            return value
+
+        def send(token, sequence, message):
+            sent.append((token, sequence, message))
+            return True
+
+        thread = threading.Thread(
+            target=orc._emit_stage_progress,
+            args=(send, 1, "test-run00", {"attempt": "attempt-A"}, stop),
+            kwargs={"snapshot_reader": reader, "interval": 0.01})
+        thread.start()
+        time.sleep(0.15)
+        stop.set()
+        thread.join(timeout=2)
+        self.assertGreaterEqual(counter["reads"], 4)
+        self.assertEqual(len(sent), 2, sent)
+
+
         evidence_path = self.root / "legacy-verification.json"
         orc.atomic_json(evidence_path, {})
         state = dict(self.state)

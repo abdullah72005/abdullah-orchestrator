@@ -47,7 +47,7 @@ This work runs inside an active Abdullah Orchestrator stage. The supervisor owns
 The supervisor supplies one `requirements` block containing the user's verbatim goal and amendment text. It is not the Architect's interpretation; a plan or summary that omits or narrows it does not replace it. Escalate a genuine conflict instead of silently resolving it.
 
 ## Interactive stage result (MCP `orchestrator_stage`)
-`{"ok":true|false,"run_id":"...","stage":"plan|explore|implement|verify|review|accept|diagnose|integrate","agent":"architect|explorer|implementer|reviewer|null","agent_label":"Architect — Sol gpt-6.2-sol · High","started_at":"2026-11-18T14:32:05+01:00","started_at_offset":3600,"batch":{"label":"Batch 1/1","index":0,"total":1},"host":"codex|claude|antigravity","route":{"role":"implementer","provider":"opencode","worker_provider":"opencode-go","model":"...","effort":"high","billing":"go","configured":{...},"effective":{...},"route_source":"pinned|approved_fallback|approved_worker_fallback|ordinary_planning_trial"},"task":"...","expected":"...","status":"running|paused|blocked|uncertain|complete|awaiting_plan_approval","phase":"...","elapsed_seconds":12.3,"outcome":"complete|paused|blocked|error|uncertain","summary":"compact one line","report":{...bounded role report...},"error":null,"pause_reason":null,"progress_line":"✓ Implementer | ...","next_action":"orchestrator_stage|orchestrator_resume|orchestrator_reconcile|...","next":{...preview...}}`
+`{"ok":true|false,"run_id":"...","stage":"plan|explore|implement|verify|review|accept|diagnose|integrate","agent":"architect|explorer|implementer|reviewer|null","agent_label":"Architect — Sol gpt-6.2-sol · High","started_at":"2026-11-18T14:32:05+01:00","started_at_offset":3600,"batch":{"label":"Batch 1/1","index":0,"total":1},"host":"codex|claude|antigravity","route":{"role":"implementer","provider":"opencode","worker_provider":"opencode-go","model":"...","effort":"high","billing":"go","configured":{...},"effective":{...},"route_source":"pinned|approved_fallback|approved_worker_fallback|ordinary_planning_trial"},"task":"...","expected":"...","status":"running|paused|blocked|uncertain|complete|awaiting_plan_approval","phase":"...","elapsed_seconds":12.3,"outcome":"complete|paused|blocked|error|uncertain","summary":"compact one line","report":{...bounded role report...},"error":null,"pause_reason":null,"progress_line":"✓ Implementer | ...","next_action":"orchestrator_stage|orchestrator_resume|orchestrator_reconcile|...","final_allowed":true|false,"progress":{"worker_stream_age_seconds":12.3,"supervisor_activity_age_seconds":45.0,"worker_stream_timestamp_status":"valid|unavailable|future","informational_only":true},"next":{...preview...}}`
 
 `started_at` is the local wall-clock start with its UTC offset; `elapsed_seconds` is monotonic. The batch identity and agent label are captured before the stage can change them, so a verification result is reported as supervisor work rather than as the next Reviewer or Architect stage. `configured` and `effective` are both shown when a fallback or planning trial is selected.
 
@@ -113,7 +113,9 @@ observation (`orchestrator_status`). A proven-stopped job with durable
 a second worker. A proven-stopped job or check without completion evidence
 implies `orchestrator_reconcile`; the reconcile gate still refuses a live or
 unproven identity and reports exactly which inspection the operator must
-perform. Quiet activity alone never proves a stop.
+perform. Quiet activity alone never proves a stop. `final_allowed` is true only
+when no owned attempt/check is live and no runnable authorized continuation
+remains; a pending stage contention is a typed observation, not a failed launch.
 
 Structured supervisor actions are returned complete in stage and status
 payloads, including operator confirmation templates. Only display text (the

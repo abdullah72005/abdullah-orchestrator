@@ -390,5 +390,63 @@ class RouteMigrationTests(unittest.TestCase):
         self.assertIsNone(orc.read_json(self.rundir / "state.json").get("active_job"))
 
 
+    def test_local_route_without_endpoint_refuses_and_grant_remains(self):
+        routes = recorded_routes()
+        routes["implementer"]["fallback_route"] = {
+            "provider": "local", "model": "local/probe-model",
+            "effort": "low", "billing": "local"}
+        self.legacy_state(model_routes=routes)
+        config_path = self.project / "opencode.json"
+        config_path.write_text(json.dumps({
+            "provider": {"local": {"models": {"probe-model": {}}}}}))
+        before = (self.rundir / "state.json").read_bytes()
+        journal = self.rundir / orc.JOURNAL_FILE
+        journal_before = journal.read_bytes() if journal.exists() else None
+        backups = self.root / "local-refusal-backups"
+        with self.assertRaises(orc.RouteMigrationRefused) as caught:
+            orc.migrate_run("test-run00", backup_dir=backups)
+        report = caught.exception.report
+        self.assertEqual(report["role"], "implementer")
+        self.assertEqual(report["slot"], "fallback")
+        self.assertEqual(report["reason_code"], "local_endpoint_missing")
+        self.assertIn("local endpoint", report["reason"])
+        self.assertEqual((self.rundir / "state.json").read_bytes(), before)
+        self.assertEqual(
+            journal.read_bytes() if journal.exists() else None, journal_before)
+        self.assertFalse(backups.exists())
+        # The same route with an observed local endpoint migrates without a
+        # grant, then still requires the exact grant at dispatch.
+        config_path.write_text(json.dumps({
+            "provider": {"local": {
+                "options": {"baseURL": "http://127.0.0.1:11434/v1"},
+                "models": {"probe-model": {}}}}}))
+        result = orc.migrate_run("test-run00", backup_dir=self.root / "backups")
+        self.assertTrue(result["migrated"])
+        state = orc.read_json(self.rundir / "state.json")
+        fallback = state["model_routes"]["implementer"]["fallback_route"]
+        self.assertTrue(fallback["routing_binding"])
+        self.assertFalse(state.get("route_authorizations"))
+        cfg = orc.config()
+        ungranted = orc.route_preflight(
+            "implementer", fallback, cfg, self.project, state,
+            run_dir=self.rundir, selected_route="fallback")
+        self.assertFalse(ungranted["ok"])
+        self.assertEqual(ungranted["current_routing_fingerprint"],
+                         fallback["routing_fingerprint"])
+        self.assertIn("authorize-route", " ".join(ungranted["reasons"]))
+        state["route_authorizations"] = [{
+            "id": "grant-local-fallback", "role": "implementer",
+            "route_sha256": orc.route_authorization_sha(fallback),
+            "max_dispatches": 1, "used": 0,
+            "attestation": "reviewed local loopback endpoint",
+            "selected_route": "fallback"}]
+        orc.save(self.rundir, state)
+        granted = orc.route_preflight(
+            "implementer", fallback, cfg, self.project, state,
+            run_dir=self.rundir, selected_route="fallback")
+        self.assertTrue(granted["ok"], granted["reasons"])
+        self.assertEqual(granted["classification"], "local")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -401,7 +401,7 @@ Full threat model: [docs/security-model.md](docs/security-model.md). Reporting:
 >
 > Internal versions remain supervisor `3.1.0`, state/config schema `3`, worker
 > report contract `2` and verification evidence `2`. The public product version is
-> `1.3.0`. Live host, Docker and Windows desktop acceptance, authenticated
+> `1.3.1`. Live host, Docker and Windows desktop acceptance, authenticated
 > Antigravity, and long-duration endurance testing remain explicit limits.
 
 ## Contributing

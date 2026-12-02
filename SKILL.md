@@ -7,7 +7,7 @@ description: Run or resume Abdullah's durable, quota-aware software engineering 
 
 One interactive conversation is the coordinator. The visible model (Luna Medium in Codex) talks to the user and invokes a bundled Python MCP supervisor. The supervisor owns execution state, process lifecycle, checkpoints, verification and recovery; a separate strong Architect (Sol High in Codex) makes consequential decisions. The **original** `abdullah-architect` and `abdullah-implementer` remain untouched.
 
-Public product version **1.3.0**. The internal supervisor protocol remains
+Public product version **1.3.1**. The internal supervisor protocol remains
 `3.1.0`, state/config schema `3`, and report contract `2`; a public tag never
 renumbers them. `python3 scripts/orchestrator.py version` prints all identifiers.
 See `docs/versioning.md` for upgrade and compatibility policy.
@@ -58,6 +58,18 @@ engineering stage is runnable. While the chat still owns the foreground
 `orchestrator_stage` call, await that call's result instead of starting a second
 stage. `next_action: orchestrator_status` means observe; explicit uncertainty,
 refusal, stale ownership and reconciliation keep their existing handling.
+
+A pending or yielded foreground result is not completion. If the host returns a
+pending wait while the same invocation can still be joined, wait on it again in
+the same turn. If that invocation can no longer be joined but the durable attempt
+is live, call `orchestrator_status` and follow its saved `next_action` in the same
+turn. A second stage call while the run lock is held returns `pending: true` with
+`next_action: orchestrator_status` rather than a bare error. Never send a final
+answer while `final_allowed` is false, while an owned attempt or check is live,
+or while `next_action` is `orchestrator_stage`, `orchestrator_status`,
+`orchestrator_resume` or `orchestrator_reconcile`. Progress updates belong in
+commentary; a final answer is appropriate only for a completed run, a genuine
+user stop, or a gate that needs the user's action.
 
 A host can end a turn on its own limits; the supervisor cannot keep that turn
 alive. Reattach with `orchestrator_runs` then `orchestrator_status`, read the
@@ -348,13 +360,19 @@ a writer through `orchestrator_stage` or `orchestrator_resume`.
 
 ## Interruption, questions and amendment
 
-Silence alone never authorizes an interrupt or retry. A quiet heartbeat, elapsed
-time marker, or absence of new edits is informational. When the supervisor
-reports an active Implementer, continue observing the same attempt within its
-configured deadline. Report that the Implementer is active and waiting for its
-report. Give the age of the last observed activity when available, and call it
-an edit only when there is a timestamped edit observation. Honor explicit user
-stops, confirmed failures, and the supervisor's configured deadline.
+Silence alone never authorizes an interrupt or retry. The 45-minute
+informational marker, a quiet heartbeat, elapsed time, a missing milestone or
+todo update, an old supervisor timestamp and absent inline progress never
+authorize completion or redispatch either. When the supervisor reports an
+active Implementer, continue observing the same attempt within its configured
+deadline. `stage_progress` now exposes supervisor lifecycle age
+(`supervisor_activity_age_seconds`) separately from the latest valid
+worker-stream event (`worker_stream_age_seconds`); either may be unknown. Report
+the Implementer as active and waiting for its report, with the ages when
+available, and call it an edit only when there is a timestamped edit observation.
+Honor explicit user stops, confirmed host cancellation or disconnect, the
+supervisor's configured deadline and a provider error where the evidence
+distinguishes them; a bare exit stays unexplained until reconciled.
 
 If a foreground tool call is still running, the user must use the host's cancel/interrupt action (for example Esc in Codex). A queued chat message cannot preempt an already-running tool. The MCP server receives the host cancellation notification and performs the same verified stop; it then returns the safe state.
 

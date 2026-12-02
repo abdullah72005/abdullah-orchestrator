@@ -4,6 +4,43 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] — 2026-12-02
+
+**Local candidate; not tagged or published.** The public product version is
+`1.3.1`. Internal identifiers are unchanged: supervisor protocol `3.1.0`,
+state/config schema `3`, worker report contract `2` and verification evidence
+`2`.
+
+### Migration safety
+
+- Explicit migration now applies the same local-route endpoint prerequisite as
+  dispatch. A recorded primary or fallback billed as `local` without an observed
+  `endpoint_sha256` refuses the whole migration before state, journal or backup
+  is written, naming the role and slot. A provable local route still requires its
+  explicit grant at dispatch.
+- Migration continues to prove each OpenCode worker slot from the same successful
+  observation dispatch uses, save the redacted binding, and refuse unprovable or
+  route-integrity-failing routes atomically.
+
+### Controlling turn continuity
+
+- The coordinator keeps waiting on the same foreground worker invocation when a
+  host yields a pending wait, and follows read-only durable status in the same
+  turn when that exact invocation can no longer be joined. It advances from the
+  saved `next_action` through verification, review and acceptance instead of
+  ending the turn while authorized work or a live owned attempt remains.
+
+### Long-running OpenCode evidence
+
+- Status and progress expose supervisor lifecycle age separately from the latest
+  valid worker-stream event, both advisory. The 45-minute marker, missing todo,
+  old supervisor timestamp, quiet output or absent inline progress cannot stop a
+  healthy attempt; configured caps, cancellation, containment and terminal report
+  validation are unchanged.
+- Stop diagnostics distinguish explicit interrupt, host cancellation or
+  disconnect, elapsed deadline and provider error when the evidence distinguishes
+  them, and report an unexplained exit plainly.
+
 ## [1.3.0] — 2026-12-01
 
 **Published as the `v1.3` tag and GitHub Release, and on `main`.** The changelog
