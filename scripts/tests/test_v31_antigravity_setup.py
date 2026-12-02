@@ -114,15 +114,31 @@ class AntigravitySetupTests(unittest.TestCase):
         self.assertIsNone(again["backup"])
         self.assertEqual(self.settings.read_bytes(), first_bytes)
 
-    def test_conflicting_registration_is_refused_without_writing(self):
-        self._write({"mcpServers": {
-            install_wsl.MCP_SERVER_NAME: {"command": "/usr/bin/claude",
-                                          "args": ["mcp"]}}})
+    def test_stale_registration_is_repaired_with_private_backup(self):
+        self._write({
+            "theme": "dark",
+            "mcpServers": {
+                "unrelated": {"command": "/usr/bin/other", "args": ["serve"]},
+                install_wsl.MCP_SERVER_NAME: {
+                    "command": "/usr/bin/claude",
+                    "args": ["mcp"], "timeout": 1_000},
+            },
+        })
+        before = json.loads(self.settings.read_text())["mcpServers"]["unrelated"]
         original = self.settings.read_bytes()
-        with self.assertRaisesRegex(RuntimeError, "conflicting"):
-            self._register()
-        self.assertEqual(self.settings.read_bytes(), original)
-        self.assertEqual(list(self.root.glob("*.bak")), [])
+        result = self._register()
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["state"], "repaired")
+        self.assertTrue(result["backup"] and Path(result["backup"]).exists())
+        self.assertEqual(oct(Path(result["backup"]).stat().st_mode & 0o777),
+                         "0o600")
+        stored = json.loads(self.settings.read_text())
+        self.assertEqual(stored["theme"], "dark")
+        self.assertEqual(stored["mcpServers"]["unrelated"], before)
+        entry = stored["mcpServers"][install_wsl.MCP_SERVER_NAME]
+        self.assertEqual(entry["timeout"],
+                         install_wsl.RECOMMENDED_SERVER_TIMEOUT_MS)
+        self.assertNotEqual(self.settings.read_bytes(), original)
 
     def test_missing_invalid_or_unsupported_settings_are_not_invented(self):
         missing = self.root / "absent.json"

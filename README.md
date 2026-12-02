@@ -157,14 +157,18 @@ The v1.3.0 candidate changes, review and evidence are in
 and the v1.2.1 Batch 01 evidence remain in the same changelog and in
 [docs/release-evidence/verified-parallel-orchestration/](docs/release-evidence/verified-parallel-orchestration/README.md).
 
-The installer is idempotent and refuses to overwrite unrelated skills or
-servers. It:
+The installer is idempotent and never overwrites unrelated skills or servers.
+It:
 
 1. links the skill into `~/.agents/skills/abdullah-orchestrator` (Codex) and
    `~/.claude/skills/abdullah-orchestrator` (Claude; `--no-claude` to skip);
-2. creates `~/.config/abdullah-orchestrator/config.json` from the example
-   **without overwriting an existing config**;
-3. with `--register-codex`, registers the stdio supervisor if it is absent.
+2. creates `$ABDULLAH_CONFIG` when set (otherwise
+   `~/.config/abdullah-orchestrator/config.json`) from the example **without
+   overwriting an existing config**;
+3. with `--register-codex`, writes or repairs the stdin server table in
+   `$CODEX_HOME/config.toml` with the executable, args, `tool_timeout_sec` and
+   `ABDULLAH_CONFIG`, then verifies it twice. A stale orchestrator entry is
+   repaired after a private `0600` backup; unrelated tables are preserved.
 
 Edit the config for your catalog, then preflight a real project:
 
@@ -251,9 +255,13 @@ python3 scripts/install_wsl.py --register-antigravity \
   --antigravity-settings ~/.gemini/settings.json   # or the installed CLI's real path
 ```
 
-The writer only merges into an existing settings file, refuses conflicts,
-preserves unrelated servers and backs up before rewriting. It never guesses a
-missing schema. `agy` is absent from the candidate's validation shell, so
+The writer only merges into an existing settings file, preserves unrelated
+servers and backs up privately before rewriting. Without an explicit path it
+requires exactly one existing candidate; zero or several candidates exit with
+explicit `--antigravity-settings` guidance instead of auto-selecting. It
+repairs a stale orchestrator entry, records the executable, args, millisecond
+timeout and `ABDULLAH_CONFIG` environment, and never guesses a missing schema.
+`agy` is absent from the candidate's validation shell, so
 Antigravity dispatch and live validation remain actionable blockers until the
 installed CLI is verified with a real model catalogue, effort support,
 authentication and billing classification.
@@ -558,8 +566,9 @@ through to Claude behavior. `agy` dispatch is separately guarded: installed-help
 capability gating, stdin-only UTF-8 transport for large Arabic prompts, terminal
 structured reports with session identity, and rejection of incomplete streams,
 conflicting results, wrong sessions, permission-denied work and unsupported
-model/effort. Setup merges settings by explicit path, backs up first, is
-idempotent, and refuses missing, invalid or conflicting files. Antigravity is
+model/effort. Setup uses an explicit path or a deterministic single candidate,
+backs up privately, is idempotent, repairs a stale orchestrator entry and refuses
+missing, invalid, ambiguous or unsupported files. Antigravity is
 **fixture-tested; authenticated CLI and Windows desktop acceptance is pending**,
 including a stage longer than 180 s, rendering, interruption, reconnect and
 resume.

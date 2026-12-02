@@ -130,52 +130,85 @@ class InstallerTests(unittest.TestCase):
 
     def _fake_codex(self, existing=None):
         script = self.root / "codex"
-        state = self.root / "codex-state.txt"
+        config = self.root / "codex-config.toml"
         log = self.root / "codex-log.txt"
         if existing is not None:
-            state.write_text(existing)
+            config.write_text(
+                "[mcp_servers.other]\ncommand = \"/usr/bin/other\"\n\n"
+                "[mcp_servers.abdullah-orchestrator]\n"
+                "command = \"/usr/bin/other-py\"\n"
+                "args = [\"/tmp/other.py\", \"mcp\"]\n")
         script.write_text(
             "#!/usr/bin/env python3\n"
-            "import os, sys\n"
+            "import os, re, sys\n"
             "from pathlib import Path\n"
-            "state = Path(os.environ['FAKE_CODEX_STATE'])\n"
+            "config = Path(os.environ['FAKE_CODEX_CONFIG'])\n"
             "log = Path(os.environ['FAKE_CODEX_LOG'])\n"
             "previous = log.read_text() if log.exists() else ''\n"
             "log.write_text(previous + ' '.join(sys.argv[1:]) + '\\n')\n"
             "args = sys.argv[1:]\n"
+            "text = config.read_text() if config.exists() else ''\n"
+            "def record():\n"
+            "    m = re.search(r'^\\s*\\[mcp_servers\\.abdullah-orchestrator\\]\\s*$', text, re.M)\n"
+            "    if not m: return None\n"
+            "    body = text[m.end():]\n"
+            "    nxt = re.search(r'^\\s*\\[', body, re.M)\n"
+            "    body = body[:nxt.start()] if nxt else body\n"
+            "    c = re.search(r'^\\s*command\\s*=\\s*\"([^\"]*)\"', body, re.M)\n"
+            "    a = re.search(r'^\\s*args\\s*=\\s*\\[(.*?)\\]', body, re.M | re.S)\n"
+            "    if not c: return None\n"
+            "    return [c.group(1)] + re.findall(r'\"([^\"]*)\"', a.group(1) if a else '')\n"
             "if args[:2] == ['mcp', 'get']:\n"
-            "    if state.exists():\n"
-            "        print(state.read_text()); raise SystemExit(0)\n"
+            "    items = record()\n"
+            "    if items:\n"
+            "        print('command: ' + ' '.join(items)); raise SystemExit(0)\n"
+            "    print('No MCP server found with name: abdullah-orchestrator')\n"
             "    raise SystemExit(1)\n"
             "if args[:2] == ['mcp', 'add']:\n"
-            "    state.write_text('command: ' + ' '.join(args[3:]))\n"
+            "    sep = args.index('--')\n"
+            "    section = ('[mcp_servers.abdullah-orchestrator]\\ncommand = \"'\n"
+            "               + args[sep + 1] + '\"\\nargs = ['\n"
+            "               + ', '.join('\"' + item + '\"' for item in args[sep + 2:])\n"
+            "               + ']\\n')\n"
+            "    if not record():\n"
+            "        config.write_text(text + ('\\n' if text else '') + section)\n"
             "    raise SystemExit(0)\n"
             "raise SystemExit(2)\n")
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
-        return script, state, log
+        return script, config, log
 
-    def test_register_verifies_final_record_and_refuses_conflict(self):
-        script, state, log = self._fake_codex()
-        env = {**os.environ, "FAKE_CODEX_STATE": str(state),
+    def test_register_verifies_final_record_and_repairs_stale_entry(self):
+        script, config, log = self._fake_codex()
+        env = {**os.environ, "FAKE_CODEX_CONFIG": str(config),
                "FAKE_CODEX_LOG": str(log)}
-        result = installer.register_codex(cli=str(script), python=sys.executable,
-                                          skill=SRC.parent.parent, env=env)
+        result = installer.register_codex(
+            cli=str(script), python=sys.executable,
+            skill=SRC.parent.parent, env=env, codex_config=config)
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["changed"])
         self.assertEqual(result["state"], "registered")
         self.assertIn("ABDULLAH_CONFIG", result["required_env"])
+        self.assertIn("tool_timeout_sec = 18000", config.read_text())
         calls = log.read_text().splitlines()
         self.assertGreaterEqual(sum(1 for item in calls if item.startswith("mcp get")), 3)
 
-        # An existing unrelated entry is never overwritten.
-        before = log.read_text()
-        script, state, log = self._fake_codex(existing="command: other-py other.py mcp")
-        conflict = installer.register_codex(cli=str(script), python=sys.executable,
-                                            skill=SRC.parent.parent, env=env)
-        self.assertFalse(conflict["ok"])
-        self.assertEqual(conflict["state"], "conflict")
-        new_calls = log.read_text()[len(before):]
-        self.assertNotIn("mcp add", new_calls)
+        # A stale orchestrator entry is repaired with a backup; unrelated
+        # tables and their settings survive.
+        script, config, log = self._fake_codex(
+            existing="command: other-py other.py mcp")
+        env = {**os.environ, "FAKE_CODEX_CONFIG": str(config),
+               "FAKE_CODEX_LOG": str(log)}
+        stale = installer.register_codex(
+            cli=str(script), python=sys.executable, skill=SRC.parent.parent,
+            env=env, codex_config=config)
+        self.assertTrue(stale["ok"], stale)
+        self.assertEqual(stale["state"], "repaired")
+        self.assertTrue(stale["backup"] and Path(stale["backup"]).exists())
+        repaired = config.read_text()
+        self.assertIn("[mcp_servers.other]", repaired)
+        self.assertIn("tool_timeout_sec = 18000", repaired)
+        self.assertNotIn("other.py", repaired.split(
+            "[mcp_servers.abdullah-orchestrator]", 1)[1])
 
     def test_missing_cli_and_config_path_fallback(self):
         result = installer.register_codex(cli=None, python=sys.executable,

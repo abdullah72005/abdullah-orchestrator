@@ -81,6 +81,11 @@ class ClaudeSetupTests(unittest.TestCase):
         self.fake.write_text(FAKE_CLAUDE)
         self.fake.chmod(0o755)
         self.state = self.root / "claude-state.json"
+        self.store = self.root / "claude-store.json"
+        self.settings_file = self.root / "claude-settings.json"
+        self.config = self.root / "config.json"
+        self.config.write_text(json.dumps(
+            {"limits": {"max_stage_seconds": 17_000}}), encoding="utf-8")
         self.reset_state()
         self.env = {**os.environ, "FAKE_CLAUDE_STATE": str(self.state),
                     "FAKE_CLAUDE_MODE": "normal"}
@@ -95,7 +100,8 @@ class ClaudeSetupTests(unittest.TestCase):
     def register(self, **kwargs):
         return install_wsl.register_claude(
             cli=str(self.fake), python="/usr/bin/python3",
-            skill=self.skill, env=self.env, **kwargs)
+            skill=self.skill, env=self.env, config_path=self.config,
+            store_path=self.store, settings_path=self.settings_file, **kwargs)
 
     def servers(self):
         return json.loads(self.state.read_text())["servers"]
@@ -106,7 +112,8 @@ class ClaudeSetupTests(unittest.TestCase):
         server = self.servers()["abdullah-orchestrator"]
         self.assertEqual(server["scope"], "user")
         self.assertEqual(server["type"], "stdio")
-        self.assertEqual(server["command"], "/usr/bin/python3")
+        self.assertEqual(server["command"],
+                         str(Path("/usr/bin/python3").resolve()))
         self.assertEqual(server["args"],
                          [str(self.skill / "scripts/orchestrator.py"), "mcp"])
         self.assertIn("unrelated-server", self.servers())
@@ -120,26 +127,17 @@ class ClaudeSetupTests(unittest.TestCase):
     def test_fresh_registration_preserves_unrelated_and_repeat_is_a_noop(self):
         self.register_once()
 
-    def test_conflicting_registrations_are_never_overwritten(self):
+    def test_conflicting_scope_is_never_overwritten(self):
         expected_args = [str(self.skill / "scripts/orchestrator.py"), "mcp"]
-        cases = {
-            "different_argv": {"scope": "user", "type": "stdio",
-                               "command": "/usr/bin/python3",
-                               "args": ["/some/other/orchestrator.py", "mcp"]},
-            "wrong_scope": {"scope": "project", "type": "stdio",
-                            "command": "/usr/bin/python3",
-                            "args": expected_args},
-        }
-        for label, entry in cases.items():
-            with self.subTest(case=label):
-                self.reset_state()
-                state = json.loads(self.state.read_text())
-                state["servers"]["abdullah-orchestrator"] = entry
-                self.state.write_text(json.dumps(state))
-                before = self.state.read_bytes()
-                with self.assertRaisesRegex(RuntimeError, "conflicting"):
-                    self.register()
-                self.assertEqual(self.state.read_bytes(), before)
+        entry = {"scope": "project", "type": "stdio",
+                 "command": "/usr/bin/python3", "args": expected_args}
+        state = json.loads(self.state.read_text())
+        state["servers"]["abdullah-orchestrator"] = entry
+        self.state.write_text(json.dumps(state))
+        before = self.state.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "conflicting"):
+            self.register()
+        self.assertEqual(self.state.read_bytes(), before)
 
     def test_unparsable_and_failed_inspection_are_not_treated_as_missing(self):
         for mode, pattern in (("malformed", "unparsable"),
@@ -159,8 +157,8 @@ class ClaudeSetupTests(unittest.TestCase):
                                             skill=self.skill, env=self.env)
         alt = self.root / "claude-config"
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(alt)}):
-            snippets = install_wsl.manual_claude_snippets("/usr/bin/python3",
-                                                          self.skill)
+            snippets = install_wsl.manual_claude_snippets(
+                "/usr/bin/python3", self.skill, config_path=self.config)
         self.assertEqual(snippets["settings"]["destination"],
                          str(alt / "settings.json"))
         self.assertEqual(snippets["mcp_server"]["destination"],
@@ -170,7 +168,8 @@ class ClaudeSetupTests(unittest.TestCase):
             ["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"], "0")
         server = snippets["mcp_server"]["content"]["abdullah-orchestrator"]
         self.assertEqual(server["timeout"], 18_000_000)
-        self.assertEqual(server["command"], "/usr/bin/python3")
+        self.assertEqual(server["command"],
+                         str(Path("/usr/bin/python3").resolve()))
         self.assertEqual(server["args"],
                          [str(self.skill / "scripts/orchestrator.py"), "mcp"])
         self.assertIn("mcp add-json", snippets["timeout_command"])
@@ -203,8 +202,8 @@ class ClaudeSetupTests(unittest.TestCase):
             "unrelated-server": {"type": "stdio", "command": "/usr/bin/other",
                                  "args": ["serve"]}}}))
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(root)}):
-            snippets = install_wsl.manual_claude_snippets("/usr/bin/python3",
-                                                          self.skill)
+            snippets = install_wsl.manual_claude_snippets(
+                "/usr/bin/python3", self.skill, config_path=self.config)
             host = json.loads(settings.read_text())
             host.setdefault("env", {}).update(
                 snippets["settings"]["content"]["env"])

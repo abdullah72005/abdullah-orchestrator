@@ -91,7 +91,7 @@ Legacy detached `start --background` mode is optional, is **not** the default, a
 2. Copy the whole skill directory onto the WSL filesystem and run `python3 scripts/install_wsl.py` from its root. The installer links the skill into `~/.agents/skills/abdullah-orchestrator` (Codex discovery) and `~/.claude/skills/abdullah-orchestrator` (Claude discovery), refuses to overwrite unrelated files, and creates the editable config.
 3. Edit `~/.config/abdullah-orchestrator/config.json`; verify the paid Go account and exact model/variant identifiers. Run:
    `python3 scripts/orchestrator.py doctor --project /absolute/dev/project`
-4. Register the interactive MCP server once (or use `install_wsl.py --register-codex`):
+4. Register the interactive MCP server once (or use `install_wsl.py --register-codex`, which also installs the per-server seconds timeout and `ABDULLAH_CONFIG` environment in `$CODEX_HOME/config.toml` and verifies the effective record twice):
    `codex mcp add abdullah-orchestrator -- python3 <SKILL_DIR>/scripts/orchestrator.py mcp`
    Then set the per-server timeout in `~/.codex/config.toml` and restart Codex:
 
@@ -137,8 +137,11 @@ not as success.
 3. Register the stdio MCP server in the installed CLI's settings, or merge it
    safely with an explicit path:
    `python3 scripts/install_wsl.py --register-antigravity --antigravity-settings <PATH>`.
-   The writer refuses a missing/invalid/conflicting file, preserves unrelated
-   servers, backs up before rewriting and never invents a schema.
+   The writer refuses a missing/invalid file or a different schema, preserves
+   unrelated servers, backs up privately before rewriting, repairs a stale
+   orchestrator entry, records the environment and verifies twice. Without an
+   explicit path it requires exactly one existing candidate and never
+   auto-selects the first.
 4. Keep a **server-scoped** communication timeout above `max_stage_seconds`
    with margin. The shipped bound is 18,000,000 ms (5 h) against a 17,000 s
    budget; `install_wsl.py` rejects an insufficient bound. Do not apply it

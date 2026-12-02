@@ -66,7 +66,7 @@ ANTIGRAVITY_CANDIDATE_SETTINGS = (
 
 
 def manual_claude_command(python=None, skill=None):
-    python = python or sys.executable
+    python = str(Path(python or sys.executable).resolve())
     skill = Path(skill or SKILL)
     return ["claude", "mcp", "add", "--scope", "user", "--transport", "stdio",
             MCP_SERVER_NAME, "--", python,
@@ -87,14 +87,17 @@ def claude_config_paths():
             "root": home / ".claude"}
 
 
-def manual_claude_snippets(python=None, skill=None):
+def manual_claude_snippets(python=None, skill=None, timeout_ms=None,
+                           config_path=None):
     """Separate host-settings and user MCP-store snippets; never write them."""
     command = manual_claude_command(python, skill)
+    entry = supervisor_mcp_entry(python, skill, timeout_ms, config_path)
     server = {
         "type": "stdio",
-        "command": command[9],
-        "args": [command[10], command[11]],
-        "timeout": RECOMMENDED_SERVER_TIMEOUT_MS,
+        "command": entry["command"],
+        "args": entry["args"],
+        "timeout": entry["timeout"],
+        "env": {"ABDULLAH_CONFIG": str(effective_config_path(config_path))},
     }
     add_json = ["claude", "mcp", "add-json", "--scope", "user",
                 MCP_SERVER_NAME, json.dumps(server, separators=(",", ":"))]
@@ -118,17 +121,18 @@ def manual_claude_snippets(python=None, skill=None):
             "do not put mcpServers in settings.json.",
             "`claude mcp add` does not install the per-server timeout. Either register "
             "with the printed `claude mcp add-json` command or add "
-            f"\"timeout\": {RECOMMENDED_SERVER_TIMEOUT_MS} to the existing entry in "
-            f"{paths['mcp_store']}.",
+            f"\"timeout\": {entry['timeout']} and the ABDULLAH_CONFIG env to the "
+            f"existing entry in {paths['mcp_store']}.",
             "Preserve unrelated settings and MCP servers; re-running the installer "
             "must be a no-op for an identical registration.",
         ],
         "verify": ["Run /mcp inside Claude Code and confirm the server is connected.",
                    "Run `claude mcp get abdullah-orchestrator` to inspect scope/command.",
                    f"Confirm the user MCP entry in {paths['mcp_store']} has "
-                   f"timeout {RECOMMENDED_SERVER_TIMEOUT_MS}.",
+                   f"timeout {entry['timeout']}.",
                    "A foreground tool call should not auto-background; Ctrl-C/Esc should "
                    "cancel it and the supervisor should preserve recoverable state."],
+        "timeout_bound": entry["timeout_bound"],
         "manual_limit": ("Fake CLI tests and documented snippets do not prove the real "
                          "Claude interactive UX, authenticated long stages or reconnect "
                          "semantics. Those require a separately authorized live check."),
@@ -221,61 +225,255 @@ def _registration_matches(record, python, skill):
     return actual == expected[9:]
 
 
-def register_claude(cli=None, python=None, skill=None, env=None):
-    """Idempotent user-scoped stdio registration with staged rollback.
+def _read_json_object(path, label):
+    """Read a host JSON object without guessing on unparsable input."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"Cannot read {label} at {path} ({exc.__class__.__name__}); "
+            "fix it or register manually.") from exc
+    if not isinstance(value, dict):
+        raise RuntimeError(
+            f"Cannot read {label} at {path}: the JSON root is not an object.")
+    return value
 
-    Never overwrites an existing conflicting server and never removes a server
-    that this invocation did not create.
+
+def _claude_store_problems(value, entry, required_env):
+    """Validate the effective user-scoped Claude record, not just a substring."""
+    if not isinstance(value, dict):
+        return ["no Claude user MCP store"]
+    servers = value.get("mcpServers")
+    if not isinstance(servers, dict):
+        return ["the Claude user MCP store has no mcpServers object"]
+    record = servers.get(MCP_SERVER_NAME)
+    if not isinstance(record, dict):
+        return [f"{MCP_SERVER_NAME} is not registered in the user MCP store"]
+    problems = []
+    if str(record.get("type") or "stdio").lower() != "stdio":
+        problems.append("transport is not stdio")
+    command = record.get("command")
+    try:
+        same = Path(str(command)).expanduser().resolve() == Path(entry["command"])
+    except (OSError, ValueError):
+        same = str(command) == entry["command"]
+    if not same:
+        problems.append(f"command {command!r} does not match {entry['command']!r}")
+    args = record.get("args") if isinstance(record.get("args"), list) else []
+    if [str(item) for item in args] != entry["args"]:
+        problems.append("args do not match the installed supervisor")
+    if record.get("timeout") != entry["timeout"]:
+        problems.append(
+            f"timeout {record.get('timeout')!r} does not match {entry['timeout']}")
+    env = record.get("env") if isinstance(record.get("env"), dict) else {}
+    for key, value in required_env.items():
+        if env.get(key) != value:
+            problems.append(f"env {key} does not match {value!r}")
+    return problems
+
+
+def _claude_settings_problems(value):
+    env = (value or {}).get("env") if isinstance(value, dict) else None
+    if not isinstance(env, dict):
+        return ["Claude settings have no env object"]
+    return [f"{key} is not {expected!r}"
+            for key, expected in FOREGROUND_ENV.items()
+            if env.get(key) != expected]
+
+
+def _claude_store_with_entry(value, entry, required_env):
+    value = copy.deepcopy(value) if value else {}
+    servers = value.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise RuntimeError("The Claude user MCP store has a non-object mcpServers")
+    servers[MCP_SERVER_NAME] = {
+        "type": "stdio",
+        "command": entry["command"],
+        "args": list(entry["args"]),
+        "timeout": entry["timeout"],
+        "env": dict(required_env),
+    }
+    return value
+
+
+def _claude_settings_with_foreground(value):
+    value = copy.deepcopy(value) if value else {}
+    env = value.setdefault("env", {})
+    if not isinstance(env, dict):
+        raise RuntimeError("The Claude user settings env is not an object")
+    env.update(FOREGROUND_ENV)
+    return value
+
+
+def _restore_bytes(path, text, existed):
+    path = Path(path)
+    if existed and text is not None:
+        path.write_text(text, encoding="utf-8")
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def register_claude(cli=None, python=None, skill=None, env=None, timeout_ms=None,
+                    config_path=None, settings_path=None, store_path=None,
+                    backup_dir=None):
+    """Register and verify the effective Claude user-scoped MCP record.
+
+    The CLI owns the endpoint; the installer then applies the documented
+    millisecond timeout and foreground environment to the user MCP store and
+    user settings, backing both up privately.  A stale entry for this server
+    name is repaired, unrelated entries and settings are preserved, and a
+    server registered in another scope is refused.  The effective record is
+    reloaded twice before success is reported; an unverifiable registration is
+    rolled back with the exact manual setup.
     """
-    python = python or sys.executable
+    python = str(Path(python or sys.executable).resolve())
     skill = Path(skill or SKILL)
-    cli = cli or shutil.which("claude")
+    if cli is None:
+        cli = shutil.which("claude", path=(env or os.environ).get("PATH"))
+    entry = supervisor_mcp_entry(python, skill, timeout_ms, config_path)
     manual = manual_claude_command(python, skill)
+    snippets = manual_claude_snippets(python, skill, timeout_ms, config_path)
+    required_env = {"ABDULLAH_CONFIG": str(effective_config_path(config_path))}
+    paths = claude_config_paths()
+    settings_file = Path(settings_path or paths["settings"])
+    store_file = Path(store_path or paths["mcp_store"])
+    base = {"snippets": snippets, "manual": manual,
+            "required_env": required_env,
+            "store_path": str(store_file),
+            "settings_path": str(settings_file),
+            "backup_store": None, "backup_settings": None}
     if not cli:
         raise RuntimeError(
             "Claude CLI not found; install it or register manually with: "
-            + " ".join(shlex.quote(item) for item in manual))
+            + " ".join(shlex.quote(item) for item in manual)
+            + " and merge: "
+            + json.dumps(snippets["mcp_server"]["content"], sort_keys=True)
+            + ". Or register with: " + snippets["timeout_command"])
     before = inspect_claude_registration(cli, env=env)
     if before["state"] == "error":
         raise RuntimeError(
             "Cannot inspect existing Claude MCP registration without guessing: "
             + before.get("reason", "unknown error") + ". Manual command: "
             + " ".join(shlex.quote(item) for item in manual))
-    if before["state"] == "present":
-        if _registration_matches(before["record"], python, skill):
-            return {"ok": True, "changed": False, "state": "already_registered",
-                    "record": before["record"], "manual": manual,
-                    "snippets": manual_claude_snippets(python, skill)}
+    before_record = before.get("record") if before["state"] == "present" else None
+    scope = str((before_record or {}).get("scope") or "")
+    if scope and "user" not in scope:
         raise RuntimeError(
-            "A conflicting Claude MCP server is already registered; refusing to "
-            "overwrite it. Inspect with `claude mcp get abdullah-orchestrator`. "
-            "Existing record: " + json.dumps(before["record"], sort_keys=True))
+            "A conflicting Claude MCP server is already registered in scope "
+            f"{scope!r}; refusing to overwrite another scope. Inspect with "
+            "`claude mcp get abdullah-orchestrator` and remove only the entry "
+            "you own.")
+    store_existed = store_file.exists()
+    store_before = store_file.read_text(encoding="utf-8") if store_existed else None
+    settings_existed = settings_file.exists()
+    settings_before = (settings_file.read_text(encoding="utf-8")
+                       if settings_existed else None)
+    created = False
+    rolled_back = False
+    changed = False
+
+    def rollback(reason):
+        nonlocal rolled_back
+        returncode = None
+        if created:
+            try:
+                returncode = subprocess.run(
+                    [cli, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME],
+                    capture_output=True, text=True, timeout=30,
+                    check=False, env=env).returncode
+            except (OSError, subprocess.SubprocessError):
+                returncode = None
+        _restore_bytes(store_file, store_before, store_existed)
+        _restore_bytes(settings_file, settings_before, settings_existed)
+        rolled_back = True
+        return returncode, reason
+
     try:
-        added = subprocess.run([cli] + list(manual[1:]), capture_output=True, text=True,
-                               timeout=60, check=False, env=env)
+        state = "already_registered"
+        if before["state"] == "missing":
+            added = subprocess.run([cli] + list(manual[1:]), capture_output=True,
+                                   text=True, timeout=60, check=False, env=env)
+            if added.returncode != 0:
+                raise RuntimeError(
+                    "Claude MCP registration failed: "
+                    + (redact_diagnostic(
+                        (added.stderr or added.stdout or "").strip()[:600])
+                       or "no output")
+                    + ". Manual command: "
+                    + " ".join(shlex.quote(item) for item in manual))
+            created = True
+            changed = True
+            state = "registered"
+        elif before_record and not _registration_matches(
+                before_record, python, skill):
+            state = "repaired"
+
+        store_value = _read_json_object(store_file, "Claude user MCP store") or {}
+        settings_value = _read_json_object(settings_file, "Claude user settings") or {}
+        desired_store = _claude_store_with_entry(store_value, entry, required_env)
+        desired_settings = _claude_settings_with_foreground(settings_value)
+        if desired_store != store_value:
+            base["backup_store"] = _atomic_write_json(
+                store_file, desired_store, backup_dir)
+            changed = True
+        if desired_settings != settings_value:
+            base["backup_settings"] = _atomic_write_json(
+                settings_file, desired_settings, backup_dir)
+            changed = True
+        if changed and state == "already_registered":
+            state = "repaired"
+
+        problems = []
+        for _attempt in range(2):
+            problems = _claude_store_problems(
+                _read_json_object(store_file, "Claude user MCP store") or {},
+                entry, required_env)
+            problems += _claude_settings_problems(
+                _read_json_object(settings_file, "Claude user settings") or {})
+            inspected = inspect_claude_registration(cli, env=env)
+            if (inspected["state"] != "present"
+                    or not _registration_matches(
+                        inspected["record"], python, skill)):
+                problems.append(
+                    "claude mcp get does not report the expected user-scoped "
+                    "endpoint")
+            if problems:
+                break
+        if problems:
+            returncode, _reason = rollback("; ".join(problems))
+            raise RuntimeError(
+                "Claude MCP registration could not be verified; rollback of the "
+                "artifact created by this invocation was attempted "
+                f"(returncode={returncode}). Problems: " + "; ".join(problems)
+                + ". Inspect with `/mcp`. Manual command: "
+                + " ".join(shlex.quote(item) for item in manual)
+                + ". Or register with: " + snippets["timeout_command"])
     except (OSError, subprocess.SubprocessError) as exc:
+        if created and not rolled_back:
+            rollback(str(exc))
         raise RuntimeError(
-            f"Claude MCP registration failed before completion: {exc.__class__.__name__}. "
-            "Manual command: " + " ".join(shlex.quote(item) for item in manual))
-    if added.returncode != 0:
-        raise RuntimeError(
-            "Claude MCP registration failed: "
-            + (redact_diagnostic(
-                (added.stderr or added.stdout or "").strip()[:600]) or "no output")
-            + ". Manual command: " + " ".join(shlex.quote(item) for item in manual))
-    after = inspect_claude_registration(cli, env=env)
-    if after["state"] != "present" or not _registration_matches(after["record"], python, skill):
-        rollback = subprocess.run(
-            [cli, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME],
-            capture_output=True, text=True, timeout=30, check=False, env=env)
-        raise RuntimeError(
-            "Claude MCP registration could not be verified; rollback of the "
-            "artifact created by this invocation was attempted "
-            f"(returncode={rollback.returncode}). Inspect with `/mcp`. "
-            "Manual command: " + " ".join(shlex.quote(item) for item in manual))
-    return {"ok": True, "changed": True, "state": "registered",
-            "record": after["record"], "manual": manual,
-            "snippets": manual_claude_snippets(python, skill)}
+            "Claude MCP registration failed before completion: "
+            f"{exc.__class__.__name__}. Manual command: "
+            + " ".join(shlex.quote(item) for item in manual)) from exc
+    except RuntimeError:
+        if created and not rolled_back:
+            rollback("unexpected failure")
+        raise
+
+    record = _read_json_object(store_file, "Claude user MCP store")[
+        "mcpServers"][MCP_SERVER_NAME]
+    return {**base, "ok": True, "changed": changed, "state": state,
+            "record": record,
+            "backup_store": (str(base["backup_store"])
+                             if base["backup_store"] else None),
+            "backup_settings": (str(base["backup_settings"])
+                                if base["backup_settings"] else None)}
 
 
 def effective_config_path(config_path=None):
@@ -364,13 +562,16 @@ def antigravity_manual_snippets(python=None, skill=None, timeout_ms=None,
     return {
         "server_name": MCP_SERVER_NAME,
         "server_entry": {"command": entry["command"], "args": entry["args"],
-                         "timeout": entry["timeout"]},
+                         "timeout": entry["timeout"],
+                         "env": {"ABDULLAH_CONFIG": str(
+                             effective_config_path(config_path))}},
         "timeout_bound": entry["timeout_bound"],
         "settings_candidates": candidates,
         "manual_steps": [
             f"Confirm `agy --help` advertises a stdio MCP registration command; "
             f"this installer does not invent one. Register {MCP_SERVER_NAME} "
-            f"with command {entry['command']} and args {entry['args']}.",
+            f"with command {entry['command']}, args {entry['args']} and "
+            f"environment ABDULLAH_CONFIG={effective_config_path(config_path)}.",
             f"Ensure the server-scoped timeout is {entry['timeout']} ms "
             f"(>= {entry['timeout_bound']['required_ms']} ms); do not apply it "
             "globally and do not lower it below the whole-stage budget.",
@@ -418,25 +619,80 @@ def _entry_matches(record, entry):
             and [str(item) for item in args] == entry["args"])
 
 
-def _atomic_write_json(path, value, backup_dir=None):
+def _antigravity_entry_problems(record, entry):
+    """Validate command, args, timeout and required env of an effective entry."""
+    if not isinstance(record, dict):
+        return [f"{MCP_SERVER_NAME} is not registered in mcpServers"]
+    problems = []
+    if not _entry_matches(record, entry):
+        problems.append("command or args do not match the installed supervisor")
+    if record.get("timeout") != entry["timeout"]:
+        problems.append(
+            f"timeout {record.get('timeout')!r} does not match {entry['timeout']}")
+    env = record.get("env") if isinstance(record.get("env"), dict) else {}
+    for key, value in entry.get("env", {}).items():
+        if env.get(key) != value:
+            problems.append(f"env {key} does not match {value!r}")
+    return problems
+
+
+def antigravity_settings_selection(explicit=None):
+    """Pick an Antigravity settings target without guessing between matches.
+
+    An explicit path always wins.  Otherwise exactly one existing candidate is
+    required; zero or several candidates are a non-success with selection
+    guidance.  The first candidate is never auto-selected.
+    """
+    if explicit and str(explicit).strip():
+        return {"ok": True, "state": "explicit", "path": str(Path(explicit).expanduser())}
+    candidates = [Path(item).expanduser() for item in antigravity_settings_candidates()]
+    existing = [item for item in candidates if item.exists()]
+    guidance = (
+        "Pass --antigravity-settings PATH (or set ANTIGRAVITY_SETTINGS) with the "
+        "settings file used by the installed `agy` version, then re-run.")
+    if not existing:
+        return {"ok": False, "state": "missing",
+                "reason": "No Antigravity settings file was found; not guessing one.",
+                "candidates": [str(item) for item in candidates],
+                "guidance": guidance}
+    if len(existing) > 1:
+        return {"ok": False, "state": "ambiguous",
+                "reason": ("More than one Antigravity settings candidate exists; "
+                           "refusing to auto-select the first."),
+                "candidates": [str(item) for item in existing],
+                "guidance": guidance}
+    return {"ok": True, "state": "single", "path": str(existing[0]),
+            "candidates": [str(item) for item in existing]}
+
+
+def _private_backup(path, backup_dir=None):
+    """Copy an existing host file to a 0600 backup before an actual rewrite."""
     path = Path(path)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y%m%dT%H%M%S%fZ")
+    directory = Path(backup_dir) if backup_dir else path.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    backup = directory / f"{path.name}.{stamp}.bak"
+    backup.write_bytes(path.read_bytes())
+    os.chmod(backup, 0o600)
+    return backup
+
+
+def _atomic_write_text(path, text, backup_dir=None):
+    """Atomically replace a host file, backing up the old bytes at 0600."""
+    path = Path(path)
+    existed = path.exists()
+    mode = (os.stat(path).st_mode & 0o777) if existed else 0o600
     path.parent.mkdir(parents=True, exist_ok=True)
-    backup = None
-    if path.exists():
-        stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
-            "%Y%m%dT%H%M%S%fZ")
-        directory = Path(backup_dir) if backup_dir else path.parent
-        directory.mkdir(parents=True, exist_ok=True)
-        backup = directory / f"{path.name}.{stamp}.bak"
-        backup.write_bytes(path.read_bytes())
+    backup = _private_backup(path, backup_dir) if existed else None
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                     dir=path.parent, prefix=".mcp-",
+                                     dir=path.parent, prefix=f".{path.name}.",
                                      delete=False) as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2, sort_keys=True)
-        stream.write("\n")
+        stream.write(text)
         stream.flush()
         os.fsync(stream.fileno())
         temporary = Path(stream.name)
+    os.chmod(temporary, mode)
     os.replace(temporary, path)
     try:
         descriptor = os.open(path.parent, os.O_RDONLY)
@@ -450,16 +706,28 @@ def _atomic_write_json(path, value, backup_dir=None):
     return backup
 
 
+def _atomic_write_json(path, value, backup_dir=None):
+    text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    return _atomic_write_text(path, text, backup_dir)
+
+
 def register_antigravity(settings_path, python=None, skill=None,
-                         timeout_ms=None, config_path=None, write=None):
+                         timeout_ms=None, config_path=None, write=None,
+                         backup_dir=None):
     """Idempotently merge the supervisor into an Antigravity settings file.
 
     The path is mandatory: an absent file, invalid JSON or a different schema is
     reported instead of creating a guessed location.  Unrelated servers and
-    keys are preserved, conflicts are refused without modification, and an
-    existing file is backed up before an actual rewrite.
+    keys are preserved, a stale orchestrator entry is repaired with a private
+    backup, and the effective record is reloaded twice before success.  The
+    entry carries the executable, args, milliseconds timeout and required
+    ABDULLAH_CONFIG environment.
     """
     entry = supervisor_mcp_entry(python, skill, timeout_ms, config_path)
+    entry["env"] = {"ABDULLAH_CONFIG": str(effective_config_path(config_path))}
+    manual_entry = json.dumps(
+        {key: entry[key] for key in ("command", "args", "timeout", "env")},
+        sort_keys=True)
     state = inspect_antigravity_settings(settings_path)
     if state["state"] == "missing_file":
         raise RuntimeError(
@@ -475,30 +743,39 @@ def register_antigravity(settings_path, python=None, skill=None,
     if state["state"] == "unsupported":
         raise RuntimeError(
             f"Refusing to guess the Antigravity schema at {state['path']}: "
-            f"{state['reason']}. Register manually with the printed entry.")
+            f"{state['reason']}. Register manually with this entry: {manual_entry}")
     existing = state["record"]
     value = copy.deepcopy(state["value"])
     servers = value.setdefault("mcpServers", {})
-    if existing is not None and not _entry_matches(existing, entry):
-        raise RuntimeError(
-            "A conflicting MCP server is already registered as "
-            f"{MCP_SERVER_NAME}; refusing to overwrite it. Existing entry: "
-            + json.dumps(existing, sort_keys=True))
-    unchanged = (_entry_matches(existing, entry)
-                 and existing.get("timeout") == entry["timeout"])
-    if unchanged:
+    problems = _antigravity_entry_problems(existing, entry)
+    if not problems:
         return {"ok": True, "changed": False, "state": "already_registered",
                 "path": state["path"], "entry": existing, "backup": None,
                 "timeout_bound": entry["timeout_bound"]}
-    servers[MCP_SERVER_NAME] = {"command": entry["command"],
-                                "args": entry["args"],
-                                "timeout": entry["timeout"]}
+    repaired = isinstance(existing, dict)
+    servers[MCP_SERVER_NAME] = {key: copy.deepcopy(entry[key])
+                                for key in ("command", "args", "timeout", "env")}
     if write is False:
         return {"ok": True, "changed": True, "state": "preview",
                 "path": state["path"], "entry": value["mcpServers"][MCP_SERVER_NAME],
                 "backup": None, "timeout_bound": entry["timeout_bound"]}
-    backup = _atomic_write_json(settings_path, value)
-    return {"ok": True, "changed": True, "state": "registered",
+    backup = _atomic_write_json(settings_path, value, backup_dir)
+    for _attempt in range(2):
+        reloaded = inspect_antigravity_settings(settings_path)
+        if reloaded["state"] != "usable":
+            raise RuntimeError(
+                "Antigravity registration could not be verified; the reloaded "
+                f"settings are {reloaded['state']}: "
+                f"{reloaded.get('reason', 'unknown')}. Backup: {backup}. "
+                f"Register manually with this entry: {manual_entry}")
+        problems = _antigravity_entry_problems(reloaded.get("record"), entry)
+        if problems:
+            raise RuntimeError(
+                "Antigravity registration could not be verified twice: "
+                + "; ".join(problems) + f". Backup: {backup}. Register manually "
+                f"with this entry: {manual_entry}")
+    return {"ok": True, "changed": True,
+            "state": "repaired" if repaired else "registered",
             "path": state["path"],
             "entry": value["mcpServers"][MCP_SERVER_NAME],
             "backup": str(backup) if backup else None,
@@ -584,60 +861,317 @@ def desktop_setup(python=None, skill=None, config_path=None, distro=None,
     }
 
 
+CODEX_HOME_ENV = "CODEX_HOME"
+CODEX_CONFIG_NAME = "config.toml"
+_CODEX_HEADER_RE = re.compile(
+    r'(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*"?abdullah-orchestrator"?'
+    r'[ \t]*\][ \t]*(?:#.*)?$')
+_CODEX_ENV_HEADER_RE = re.compile(
+    r'(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*"?abdullah-orchestrator"?'
+    r'[ \t]*\.[ \t]*env[ \t]*\][ \t]*(?:#.*)?$')
+_TOML_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'')
+_TOML_VALUE_RE = re.compile(
+    r'"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^,\n}]+')
+
+
+def codex_config_path(path=None):
+    """The Codex CLI configuration file; CODEX_HOME is honoured when set."""
+    if path and str(path).strip():
+        return Path(path).expanduser()
+    configured = os.environ.get(CODEX_HOME_ENV)
+    root = (Path(configured).expanduser() if configured and configured.strip()
+            else Path.home() / ".codex")
+    return root / CODEX_CONFIG_NAME
+
+
+def _toml_string(value):
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _toml_unquote(token):
+    token = token.strip()
+    if token.startswith('"'):
+        try:
+            return json.loads(token)
+        except ValueError:
+            return token.strip('"')
+    if token.startswith("'"):
+        return token[1:-1]
+    return token
+
+
+def _toml_pairs(chunk):
+    pairs = {}
+    for match in re.finditer(
+            r'("(?:[^"\\]|\\.)*"|\'[^\']*\'|[A-Za-z0-9_-]+)[ \t]*=[ \t]*'
+            r'("(?:[^"\\]|\\.)*"|\'[^\']*\'|[^,\n}]+)', chunk):
+        pairs[_toml_unquote(match.group(1))] = _toml_unquote(match.group(2))
+    return pairs
+
+
+def _codex_section_body(text, header):
+    body_start = header.end()
+    rest = text[body_start:]
+    end = body_start + len(rest)
+    for candidate in re.finditer(r'(?m)^[ \t]*\[', rest):
+        start = body_start + candidate.start()
+        line_end = text.find("\n", start)
+        line = text[start:line_end if line_end != -1 else len(text)]
+        if _CODEX_ENV_HEADER_RE.match(line):
+            continue
+        end = start
+        break
+    return text[body_start:end]
+
+
+def parse_codex_server_text(text):
+    """Parse only the orchestrator's Codex server table from config.toml."""
+    header = _CODEX_HEADER_RE.search(text or "")
+    if not header:
+        return None
+    body = _codex_section_body(text, header)
+    record = {"command": None, "args": [], "tool_timeout_sec": None, "env": {}}
+    command = re.search(
+        r'(?m)^[ \t]*command[ \t]*=[ \t]*("(?:[^"\\]|\\.)*"|\'[^\']*\')', body)
+    if command:
+        record["command"] = _toml_unquote(command.group(1))
+    args = re.search(r'(?ms)^[ \t]*args[ \t]*=[ \t]*\[(.*?)\]', body)
+    if args:
+        record["args"] = [_toml_unquote(item)
+                          for item in _TOML_STRING_RE.findall(args.group(1))]
+    timeout = re.search(
+        r'(?m)^[ \t]*tool_timeout_sec[ \t]*=[ \t]*([0-9]+(?:\.[0-9]+)?)', body)
+    if timeout:
+        value = float(timeout.group(1))
+        record["tool_timeout_sec"] = int(value) if value == int(value) else value
+    env = re.search(r'(?ms)^[ \t]*env[ \t]*=[ \t]*\{(.*?)\}', body)
+    if env:
+        record["env"].update(_toml_pairs(env.group(1)))
+    env_header = _CODEX_ENV_HEADER_RE.search(text)
+    if env_header:
+        env_body = _codex_section_body(text, env_header)
+        record["env"].update(_toml_pairs(env_body))
+    return record
+
+
+def inspect_codex_config(path):
+    """Classify the Codex host file without writing or guessing it."""
+    path = Path(path)
+    if not path.exists():
+        return {"state": "missing_file", "path": str(path), "record": None}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {"state": "unreadable", "path": str(path),
+                "reason": exc.__class__.__name__, "record": None}
+    record = parse_codex_server_text(text)
+    if record is None:
+        return {"state": "missing_entry", "path": str(path), "record": None}
+    return {"state": "present", "path": str(path), "record": record}
+
+
+def codex_entry_problems(record, entry, required_env):
+    """Validate the effective Codex record: command, args, seconds timeout, env."""
+    if not isinstance(record, dict):
+        return [f"no [mcp_servers.{MCP_SERVER_NAME}] table"]
+    problems = []
+    command = record.get("command")
+    try:
+        same = Path(str(command)).expanduser().resolve() == Path(entry["command"])
+    except (OSError, ValueError):
+        same = str(command) == entry["command"]
+    if not same:
+        problems.append(f"command {command!r} does not match {entry['command']!r}")
+    if [str(item) for item in record.get("args") or []] != entry["args"]:
+        problems.append("args do not match the installed supervisor")
+    expected_seconds = int(math.ceil(entry["timeout"] / 1000.0))
+    if record.get("tool_timeout_sec") != expected_seconds:
+        problems.append(
+            f"tool_timeout_sec {record.get('tool_timeout_sec')!r} does not "
+            f"match {expected_seconds}")
+    env = record.get("env") if isinstance(record.get("env"), dict) else {}
+    for key, value in required_env.items():
+        if env.get(key) != value:
+            problems.append(f"env {key} does not match {value!r}")
+    return problems
+
+
+def _codex_section_text(entry, required_env):
+    seconds = int(math.ceil(entry["timeout"] / 1000.0))
+    lines = [
+        f"[mcp_servers.{MCP_SERVER_NAME}]",
+        f"command = {_toml_string(entry['command'])}",
+        "args = [" + ", ".join(_toml_string(item) for item in entry["args"]) + "]",
+        f"tool_timeout_sec = {seconds}",
+    ]
+    if required_env:
+        lines.append("env = { " + ", ".join(
+            f"{_toml_string(key)} = {_toml_string(value)}"
+            for key, value in required_env.items()) + " }")
+    return "\n".join(lines) + "\n"
+
+
+def write_codex_server(path, entry, required_env, backup_dir=None):
+    """Write only the orchestrator table, preserving unrelated TOML byte-for-byte."""
+    path = Path(path)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    block = _codex_section_text(entry, required_env)
+    header = _CODEX_HEADER_RE.search(text)
+    if header:
+        body = _codex_section_body(text, header)
+        end = header.end() + len(body)
+        prefix = text[:header.start()]
+        suffix = text[end:]
+        if prefix and not prefix.endswith("\n\n"):
+            prefix = prefix.rstrip("\n") + "\n\n"
+        if suffix and not suffix.startswith("\n"):
+            block += "\n"
+        updated = prefix + block + suffix
+    else:
+        updated = text
+        if updated and not updated.endswith("\n"):
+            updated += "\n"
+        if updated.strip():
+            updated += "\n"
+        updated += block
+    if updated == text:
+        return None
+    return _atomic_write_text(path, updated, backup_dir)
+
+
+def codex_manual_setup(config_path, entry, required_env):
+    block = _codex_section_text(entry, required_env).rstrip()
+    return {
+        "path": str(config_path),
+        "section": block,
+        "steps": [
+            f"Add or replace exactly this server-scoped table in {config_path}:",
+            block,
+            "Restart Codex; a running session keeps its old client configuration.",
+            "Keep every other [mcp_servers.*] table and unrelated key intact.",
+        ],
+    }
+
+
+def inspect_codex_cli(cli, env=None):
+    try:
+        proc = subprocess.run([cli, "mcp", "get", MCP_SERVER_NAME],
+                              capture_output=True, text=True, timeout=30,
+                              check=False, env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"state": "error",
+                "reason": f"CLI invocation failed: {exc.__class__.__name__}"}
+    output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    if proc.returncode != 0:
+        lowered = output.lower()
+        if any(marker in lowered for marker in (
+                "no mcp server", "not found", "no server", "does not exist",
+                "unknown server")):
+            return {"state": "missing", "output": output[:400]}
+        return {"state": "error",
+                "reason": "codex mcp get failed; this is not proof it is absent",
+                "returncode": proc.returncode, "output": output[:400]}
+    return {"state": "present", "output": output[:400]}
+
+
 def register_codex(cli=None, python=None, skill=None, timeout_ms=None,
-                   config_path=None, env=None):
-    """Register and verify the Codex stdio entry twice; never guess a target."""
+                   config_path=None, env=None, codex_config=None,
+                   backup_dir=None):
+    """Register and verify the effective Codex stdio record twice.
+
+    Codex's supported per-server settings live in `config.toml`, so this
+    installer writes the orchestrator table with the executable, args, a
+    seconds timeout and the required ABDULLAH_CONFIG environment, instead of
+    claiming success from a text substring.  A stale orchestrator table is
+    repaired with a private backup while unrelated tables are preserved.  A
+    missing CLI, unverifiable reload or failed add is a non-success that carries
+    the exact manual table.
+    """
     python = str(Path(python or sys.executable).resolve())
     skill = Path(skill or SKILL).resolve()
     supervisor = str((skill / "scripts/orchestrator.py").resolve())
-    cli = cli or shutil.which("codex")
-    bound = server_timeout_bound(requested_ms=timeout_ms, config_path=config_path)
+    entry = supervisor_mcp_entry(python, skill, timeout_ms, config_path)
+    codex_file = codex_config_path(codex_config)
     required_env = {"ABDULLAH_CONFIG": str(effective_config_path(config_path))}
     manual = ["codex", "mcp", "add", MCP_SERVER_NAME, "--", python,
               supervisor, "mcp"]
-    result = {"ok": False, "changed": False, "entry": None,
-              "timeout_bound": bound, "required_env": required_env,
-              "manual_command": " ".join(shlex.quote(item) for item in manual),
-              "timeout_remediation": (
-                  f"Set tool_timeout_sec in ~/.codex/config.toml to at least "
-                  f"{int(bound['required_ms'] / 1000)} seconds; the installer "
-                  "does not rewrite unrelated Codex settings.")}
-    if not cli:
-        result["reason"] = "codex CLI not found; use the manual command"
-        return result
     expected = [python, supervisor, "mcp"]
+    result = {"ok": False, "changed": False, "entry": None,
+              "timeout_bound": entry["timeout_bound"],
+              "required_env": required_env, "config_path": str(codex_file),
+              "backup": None,
+              "manual_command": " ".join(shlex.quote(item) for item in manual),
+              "manual_setup": codex_manual_setup(codex_file, entry, required_env),
+              "timeout_remediation": (
+                  f"tool_timeout_sec in {codex_file} must be at least "
+                  f"{int(math.ceil(entry['timeout'] / 1000.0))} seconds; the "
+                  "installer does not rewrite unrelated Codex settings.")}
+    if cli is None:
+        cli = shutil.which("codex", path=(env or os.environ).get("PATH"))
+    if not cli:
+        return {**result, "state": "missing_cli",
+                "reason": ("codex CLI not found; use the manual command and "
+                           "host table printed below")}
 
-    def inspect():
-        proc = subprocess.run([cli, "mcp", "get", MCP_SERVER_NAME],
-                              capture_output=True, text=True, check=False,
-                              env=env)
-        return proc, (proc.stdout or "") + (proc.stderr or "")
+    inspection = inspect_codex_cli(cli, env=env)
+    if inspection["state"] == "error":
+        return {**result, "state": "inspect_failed",
+                "reason": inspection["reason"], "observed": inspection["output"]}
+    state = inspect_codex_config(codex_file)
+    if state["state"] == "unreadable":
+        return {**result, "state": "config_unreadable",
+                "reason": (f"cannot read {codex_file}: {state['reason']}; refusing "
+                           "to rewrite or guess it")}
+    problems = codex_entry_problems(state.get("record"), entry, required_env)
+    changed = False
+    if problems:
+        if inspection["state"] == "present" and state["state"] != "present":
+            return {**result, "state": "unverified",
+                    "reason": ("codex mcp get reports an entry but the effective "
+                               f"table in {codex_file} is missing or different; "
+                               "inspect both before editing"),
+                    "observed": inspection["output"], "problems": problems}
+        if state["state"] == "present":
+            new_state = "repaired"
+        else:
+            added = subprocess.run(
+                [cli, "mcp", "add", MCP_SERVER_NAME, "--", *expected],
+                capture_output=True, text=True, check=False, env=env)
+            if added.returncode != 0:
+                return {**result, "state": "add_failed",
+                        "reason": (added.stderr or added.stdout
+                                   or "codex mcp add failed").strip()[:600]}
+            new_state = "registered"
+        try:
+            result["backup"] = write_codex_server(
+                codex_file, entry, required_env, backup_dir)
+        except OSError as exc:
+            return {**result, "state": "write_failed",
+                    "reason": exc.__class__.__name__}
+        changed = True
+    else:
+        new_state = "already_registered"
 
-    before, before_text = inspect()
-    if before.returncode == 0:
-        if all(token in before_text for token in expected):
-            return {**result, "ok": True, "state": "already_registered",
-                    "entry": before_text.strip()}
-        return {**result, "state": "conflict",
-                "reason": ("an existing Codex entry does not match this "
-                           "checkout; inspect and repair it manually"),
-                "observed": before_text.strip()}
-    added = subprocess.run([cli, "mcp", "add", MCP_SERVER_NAME, "--", *expected],
-                           capture_output=True, text=True, check=False, env=env)
-    if added.returncode != 0:
-        return {**result, "state": "add_failed",
-                "reason": (added.stderr or added.stdout or "codex mcp add failed").strip()}
-    first, first_text = inspect()
-    second, second_text = inspect()
-    if (first.returncode != 0 or second.returncode != 0
-            or not all(token in first_text for token in expected)
-            or not all(token in second_text for token in expected)):
-        return {**result, "state": "unverified",
-                "reason": ("registration could not be verified twice after "
-                           "adding it; inspect `codex mcp get`"),
-                "observed": first_text.strip()}
-    return {**result, "ok": True, "changed": True, "state": "registered",
-            "entry": second_text.strip()}
+    observed = None
+    for _attempt in range(2):
+        loaded = inspect_codex_config(codex_file)
+        problems = codex_entry_problems(loaded.get("record"), entry, required_env)
+        verified = inspect_codex_cli(cli, env=env)
+        if verified["state"] != "present" or not all(
+                token in (verified.get("output") or "") for token in expected):
+            problems.append("codex mcp get does not report the expected endpoint")
+        observed = verified.get("output") or observed
+        if problems:
+            return {**result, "changed": changed, "state": "unverified",
+                    "reason": ("registration could not be verified twice after "
+                               "writing it; inspect `codex mcp get` and the "
+                               "manual table"),
+                    "problems": problems, "observed": observed,
+                    "backup": str(result["backup"]) if result["backup"] else None}
+    record = inspect_codex_config(codex_file).get("record")
+    return {**result, "ok": True, "changed": changed, "state": new_state,
+            "entry": record, "observed": observed,
+            "backup": str(result["backup"]) if result["backup"] else None}
 
 
 def install(argv=None):
@@ -692,20 +1226,37 @@ def install(argv=None):
         if result["ok"]:
             print(("Registered" if result["changed"] else "Already registered")
                   + " Codex MCP server:", MCP_SERVER_NAME)
+            print("Codex host settings:", result["config_path"])
+            if result.get("backup"):
+                print("Codex settings backup:", result["backup"])
         else:
             print("Codex registration was not completed:",
                   redact_diagnostic(result.get("reason")), file=sys.stderr)
             print("Manual command:", result["manual_command"], file=sys.stderr)
+            print("Manual host table (", result["manual_setup"]["path"], "):",
+                  file=sys.stderr)
+            print(result["manual_setup"]["section"], file=sys.stderr)
             if result.get("observed"):
                 print("Observed entry:", redact_diagnostic(result["observed"]),
                       file=sys.stderr)
+            print("Codex timeout:", result["timeout_remediation"], file=sys.stderr)
+            print("Codex environment:", result["required_env"], file=sys.stderr)
+            raise RuntimeError(
+                "Codex MCP registration did not complete: "
+                + str(result.get("reason") or result.get("state")))
         print("Codex timeout:", result["timeout_remediation"])
         print("Codex environment:", result["required_env"])
     if opts.register_claude:
-        result = register_claude()
+        result = register_claude(timeout_ms=opts.timeout_ms)
         print(("Registered" if result["changed"] else "Already registered") +
               " Claude MCP server:", MCP_SERVER_NAME)
-        print("Manual command:", result["snippets"]["manual_command"])
+        print("Claude user MCP store:", result["store_path"])
+        print("Claude host settings:", result["settings_path"])
+        if result.get("backup_store"):
+            print("Claude MCP store backup:", result["backup_store"])
+        if result.get("backup_settings"):
+            print("Claude settings backup:", result["backup_settings"])
+        print("Manual command (fallback only):", result["snippets"]["manual_command"])
         print("Interactive host environment:", result["snippets"]["shell"])
         print("Foreground host settings snippet (destination "
               + result["snippets"]["settings"]["destination"] + "):")
@@ -713,7 +1264,7 @@ def install(argv=None):
         print("User MCP server snippet (destination "
               + result["snippets"]["mcp_server"]["destination"] + "):")
         print(json.dumps(result["snippets"]["mcp_server"]["content"], indent=2))
-        print("Manual step that installs the timeout:")
+        print("Manual step that installs the timeout and environment:")
         print("  " + result["snippets"]["timeout_command"])
         for item in result["snippets"]["merge_steps"]:
             print("Merge:", item)
@@ -723,19 +1274,18 @@ def install(argv=None):
         print("Windows Antigravity desktop -> WSL supervisor setup:")
         print(json.dumps(desktop_setup(), indent=2, ensure_ascii=False))
     if opts.register_antigravity:
-        settings = opts.antigravity_settings
-        if not settings:
-            existing = [item for item in antigravity_settings_candidates()
-                        if item.exists()]
-            settings = str(existing[0]) if existing else None
-        if not settings:
+        selection = antigravity_settings_selection(opts.antigravity_settings)
+        if not selection["ok"]:
             snippets = antigravity_manual_snippets(timeout_ms=opts.timeout_ms)
-            print("No Antigravity settings file was found; not guessing one.")
-            print(json.dumps(snippets, indent=2, ensure_ascii=False))
-            raise RuntimeError(
-                "Pass --antigravity-settings PATH for the installed CLI's "
-                "settings file, then re-run.")
-        merged = register_antigravity(settings, timeout_ms=opts.timeout_ms)
+            print("Antigravity registration was not completed:",
+                  selection["reason"], file=sys.stderr)
+            print("Selection guidance:", selection["guidance"], file=sys.stderr)
+            print("Candidates:", json.dumps(selection.get("candidates", [])),
+                  file=sys.stderr)
+            print(json.dumps(snippets, indent=2, ensure_ascii=False),
+                  file=sys.stderr)
+            raise RuntimeError(selection["reason"] + " " + selection["guidance"])
+        merged = register_antigravity(selection["path"], timeout_ms=opts.timeout_ms)
         print(("Registered" if merged["changed"] else "Already registered") +
               " Antigravity MCP server:", MCP_SERVER_NAME)
         print("Settings:", merged["path"])

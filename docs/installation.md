@@ -80,10 +80,11 @@ What the installer does, and does not do:
 | Action | Detail |
 |---|---|
 | Skill links | `~/.agents/skills/abdullah-orchestrator` and `~/.claude/skills/abdullah-orchestrator` symlink to this checkout. |
-| Config | Copies `scripts/config.example.json` to `~/.config/abdullah-orchestrator/config.json` **only if absent**, mode `0600`. |
-| Codex registration | With `--register-codex`, runs `codex mcp add` only when the server is not already registered. Restart Codex afterwards. |
-| Claude registration | `--register-claude` uses the official CLI, is idempotent, refuses conflicts and rolls back only its own partial artifact. |
-| Overwrites | Never overwrites an existing skill, unrelated symlink, config or conflicting MCP server. |
+| Config | Copies `scripts/config.example.json` to `$ABDULLAH_CONFIG` when set, otherwise `~/.config/abdullah-orchestrator/config.json`, **only if absent**, mode `0600`. |
+| Codex registration | With `--register-codex`, writes or repairs the `[mcp_servers.abdullah-orchestrator]` table in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) with the executable, args, `tool_timeout_sec` and `ABDULLAH_CONFIG`, then verifies it twice. Restart Codex afterwards. |
+| Claude registration | `--register-claude` uses the official CLI, then writes the documented millisecond `timeout` and foreground env into the user-scoped store/settings with a private backup. It is idempotent, repairs a stale user-scoped entry, refuses another scope, and rolls back only its own partial artifact. |
+| Antigravity registration | `--register-antigravity` requires an explicit settings path or exactly one existing candidate; several candidates are refused with selection guidance. |
+| Overwrites | Never overwrites an existing skill or unrelated symlink/settings. It repairs only the orchestrator's own stale registration, after a private backup, and never removes unrelated servers. |
 | Network / models | Makes no model call and performs no inference. |
 
 Common variants:
@@ -97,18 +98,27 @@ python3 scripts/install_wsl.py --no-claude --register-codex
 Where the skill lives is exactly the directory you cloned. Moving or deleting
 that checkout breaks the symlinks; re-run the installer from the new location.
 
-### Per-server MCP timeout (required for long stages)
+### Per-server MCP timeout (installed by the registration flags)
 
-Codex defaults to a 300-second tool timeout, which is shorter than a legitimate
-Architect or Implementer stage. Add a **server-scoped** timeout and restart
-Codex:
+`--register-codex`, `--register-claude` and `--register-antigravity` write the
+server-scoped timeout automatically; `--timeout-ms` overrides the shipped
+18,000,000 ms (18,000 s) bound and is rejected unless it is finite and at least
+the configured `limits.max_stage_seconds` plus a 60 s cleanup margin. Codex
+receives `tool_timeout_sec` in seconds; Claude receives `"timeout"` in
+milliseconds plus `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` in user settings. All
+registration is verified by reloading the effective host record twice.
+
+If automated registration is unavailable (missing CLI, ambiguous target or an
+unparsable host file), the installer exits non-zero and prints the exact manual
+table/command. For Codex, add and restart manually:
 
 ```toml
 # ~/.codex/config.toml
 [mcp_servers.abdullah-orchestrator]
-command = "python3"
+command = "/usr/bin/python3"
 args = ["/absolute/path/to/abdullah-orchestrator/scripts/orchestrator.py", "mcp"]
 tool_timeout_sec = 18000
+env = { "ABDULLAH_CONFIG" = "/home/you/.config/abdullah-orchestrator/config.json" }
 ```
 
 `18000` seconds (five hours) deliberately exceeds the default whole-stage cap
@@ -206,16 +216,22 @@ Backend/stdio cancellation evidence does not attest those UI controls.
 python3 scripts/install_wsl.py --register-claude
 ```
 
-Then merge the printed snippets yourself:
+Then the installer applies the two documented host settings itself:
 
 - `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` in user settings
   (`~/.claude/settings.json` or `$CLAUDE_CONFIG_DIR/settings.json`), so a
   foreground stage cannot be auto-backgrounded.
-- A `"timeout": 18000000` entry for `abdullah-orchestrator` in the user MCP store
-  (`~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json`). `claude mcp add` does
-  not install a per-server timeout.
+- A `"timeout": 18000000` entry (milliseconds) and the required
+  `ABDULLAH_CONFIG` environment for `abdullah-orchestrator` in the user MCP
+  store (`~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json`).
+  `claude mcp add` alone does not install a per-server timeout.
 
-The installer deliberately never rewrites host settings. Verify with
+Both files are backed up privately (mode `0600`) before a change, unrelated
+settings are preserved, and the effective record is reloaded twice. A stale
+user-scoped orchestrator entry is repaired; a server registered in another scope
+is refused. If the CLI is missing or the record cannot be verified, the
+installer rolls back its own artifact, exits non-zero and prints the exact
+manual `claude mcp add-json` command. Verify with
 `claude mcp get abdullah-orchestrator` and `/mcp` inside Claude Code.
 [Claude Code CLI validation evidence](release-evidence/v1.2.0/README.md#claude-code-cli-compatibility)
 
@@ -248,8 +264,13 @@ requires a structured terminal report with a matching session, not just exit 0.
    ```
 
    The writer only edits an existing parseable `mcpServers` object, preserves
-   unrelated servers, backs up first, is idempotent and refuses conflicts. It
-   does not create a guessed location or schema.
+   unrelated servers, backs up privately before rewriting, is idempotent and
+   repairs a stale orchestrator entry. Without an explicit path it requires
+   exactly one existing candidate; zero or several candidates exit non-zero with
+   explicit `--antigravity-settings` guidance instead of auto-selecting the
+   first. It does not create a guessed location or schema. The merged entry
+   carries the executable, args, millisecond timeout and `ABDULLAH_CONFIG`
+   environment, and is reloaded twice before success.
 4. Keep a server-scoped timeout above `max_stage_seconds` + margin (shipped
    18,000,000 ms vs 17,000 s). `install_wsl.py` rejects an insufficient or
    non-finite bound. Do not apply it globally. The installed `agy` version's

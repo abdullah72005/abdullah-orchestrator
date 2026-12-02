@@ -46,12 +46,15 @@ For Claude Code, `python3 scripts/install_wsl.py --register-claude` adds a
 user-scoped stdio server through the official CLI:
 `claude mcp add --scope user --transport stdio abdullah-orchestrator -- <python>
 <SKILL>/scripts/orchestrator.py mcp`. It is idempotent for an identical
-registration, reports conflicts instead of overwriting, distinguishes a missing
-server from a CLI/config failure, and rolls back only its own partial artifact.
-Verify with `claude mcp get abdullah-orchestrator` and `/mcp`. Merge the printed
-host snippet manually: `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` for the
-interactive host and per-server `"timeout": 18000000`. The installer never
-rewrites real host settings.
+registration, repairs a stale user-scoped entry, refuses an entry in another
+scope, distinguishes a missing server from a CLI/config failure, and rolls back
+only its own partial artifact.
+Verify with `claude mcp get abdullah-orchestrator` and `/mcp`. The installer
+writes the foreground setting and per-server `"timeout": 18000000` plus the
+`ABDULLAH_CONFIG` environment with a private `0600` backup, repairs a stale
+user-scoped entry and verifies the effective record twice. A missing CLI or an
+unverifiable write exits non-zero and prints the manual command. Do not set the
+timeout globally for every MCP server.
 
 Set the per-server tool timeout in `~/.codex/config.toml`; do not set it
 globally for every MCP server:

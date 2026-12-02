@@ -48,20 +48,29 @@ codex mcp list
 claude mcp get abdullah-orchestrator
 ```
 
-Remove only the conflicting entry you actually own, then re-run the installer.
-Never delete a skill or server you did not create.
+A stale **user-scoped** orchestrator entry is repaired automatically after a
+private backup, preserving unrelated servers and settings. A Claude entry in a
+different scope is refused rather than duplicated; remove only the entry you
+actually own, then re-run the installer. Never delete a skill or server you did
+not create.
 
 ### Codex appears to hang or times out at ~5 minutes
 
-The per-server `tool_timeout_sec` in `~/.codex/config.toml` is too low. Set it
-above your largest configured stage cap (default `18000`) and restart Codex. A
-running session keeps its old client configuration.
+The per-server `tool_timeout_sec` in `$CODEX_HOME/config.toml` (default
+`~/.codex/config.toml`) is too low. Re-run
+`python3 scripts/install_wsl.py --register-codex` or set it above your largest
+configured stage cap (default `18000`) and restart Codex. A running session
+keeps its old client configuration. `--timeout-ms` is rejected unless it is
+finite and exceeds the configured `limits.max_stage_seconds` plus the 60 s
+cleanup margin.
 
 ### Claude stage gets auto-backgrounded
 
-Set `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` in the user settings used by the
-interactive host, and add the per-server `"timeout"` to the user MCP store, not
-`settings.json`. See [Installation](installation.md#claude-code-host).
+Re-run `python3 scripts/install_wsl.py --register-claude`. It writes
+`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` to the user settings and adds the
+per-server `"timeout"` plus `ABDULLAH_CONFIG` environment to the user MCP store
+(not `settings.json`), with a private backup, then verifies by reloading twice.
+See [Installation](installation.md#claude-code-host).
 
 ### Antigravity: `agy` missing, unsupported help or wrong schema
 
@@ -69,9 +78,12 @@ interactive host, and add the per-server `"timeout"` to the user MCP store, not
 PATH, `agy --help` does not advertise `--print`/`--model`/`--output-format`
 (plus `--effort`/`--session` when used), or the configured model/effort is
 unsupported. Do not edit the adapter to guess flags. Install the CLI, verify the
-installed version/docs/catalogue, then retry. `--register-antigravity` only
-merges into an explicit existing settings file; a missing file, invalid JSON or
-conflicting `abdullah-orchestrator` entry is refused without writing.
+installed version/docs/catalogue, then retry. `--register-antigravity` merges
+into an explicit existing settings file; without one it requires exactly one
+existing candidate and refuses zero or several with `--antigravity-settings`
+guidance. A missing file, invalid JSON, a different schema or an unverifiable
+reload is a non-success; a stale orchestrator entry is repaired with a private
+backup and unrelated settings stay intact.
 
 ```bash
 agy --version && agy --help
