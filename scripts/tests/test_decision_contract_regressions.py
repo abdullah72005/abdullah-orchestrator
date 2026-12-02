@@ -38,19 +38,6 @@ out.write_text(json.dumps(json.loads(os.environ["FAKE_DECISION"])))
 
 
 class DecisionSchemaContract(unittest.TestCase):
-    def test_decision_schema_declares_and_requires_contract_version(self):
-        document = orc.schema("decision")
-        self.assertEqual(document["properties"]["contract_version"], {"type": "integer"})
-        self.assertIn("contract_version", document["required"])
-        self.assertEqual(set(document["required"]), set(document["properties"]))
-
-    def test_prompt_and_generated_schema_agree(self):
-        # The original defect: the prompt demanded contract_version while the
-        # strict schema made it impossible to emit.
-        prompt = orc.report_prompt("decision", {"goal": "accept batch"})
-        self.assertIn("contract_version", prompt)
-        self.assertIn("contract_version", orc.schema("decision")["required"])
-
     def test_every_report_kind_declares_semantic_contract_fields(self):
         for kind in orc.STRUCTURED_OUTPUT_KINDS:
             with self.subTest(kind=kind):
@@ -58,16 +45,23 @@ class DecisionSchemaContract(unittest.TestCase):
                 required = set(orc.REPORT_KEYS[kind]) | orc.REPORT_CONTRACT_FIELDS
                 self.assertLessEqual(required, set(document["properties"]))
                 self.assertLessEqual(required, set(document["required"]))
+                # The prompt and the strict schema must demand the same field;
+                # the original defect made it impossible to emit.
+                self.assertIn("contract_version", orc.report_prompt(kind, {}))
+                self.assertIn("contract_version", document["required"])
+        decision = orc.schema("decision")
+        self.assertEqual(decision["properties"]["contract_version"],
+                         {"type": "integer"})
+        self.assertEqual(set(decision["required"]), set(decision["properties"]))
 
-    def test_structurally_valid_but_contract_incomplete_schema_is_rejected(self):
+    def test_old_decision_schema_fails_contract_and_generation_closed(self):
         # The failed artifact passes strict structural validation; only the
         # contract check catches the missing mandatory field.
         self.assertIs(orc.validate_structured_output_schema(OLD_SCHEMA), OLD_SCHEMA)
         with self.assertRaisesRegex(ValueError, "contract_version"):
             orc.assert_report_schema_contract("decision", OLD_SCHEMA)
-
-    def test_schema_generation_fails_closed_on_the_old_decision_schema(self):
-        with patch.object(orc, "_report_schema", return_value=copy.deepcopy(OLD_SCHEMA)):
+        with patch.object(orc, "_report_schema",
+                          return_value=copy.deepcopy(OLD_SCHEMA)):
             with self.assertRaisesRegex(ValueError, "contract_version"):
                 orc.schema("decision")
 
@@ -109,19 +103,12 @@ class DecisionReportContract(unittest.TestCase):
             return orc.call_model(self.rundir, self.state, self.cfg, "architect",
                                   "decision", "decide the batch", self.project)
 
-    def test_exact_failed_report_shape_is_rejected_with_actionable_error(self):
+    def test_failed_fixture_and_invalid_versions_are_rejected(self):
+        # OLD_REPORT is the exact failed pilot shape: semantically complete but
+        # with no contract_version, so it must be rejected actionably.
         self.assertNotIn("contract_version", OLD_REPORT)
-        with self.assertRaisesRegex(RuntimeError, "contract_version"):
-            self._decide(OLD_REPORT)
-        job = self.state["failed_jobs"][-1]
-        self.assertIn("contract_version", job["error"])
-        self.assertNotIn(job["status"], {"complete"})
-        self.assertFalse((Path(job["path"]) / "report.json").exists())
-
-    def test_missing_or_invalid_versions_are_rejected(self):
         cases = {
-            "missing": {key: value for key, value in OLD_REPORT.items()
-                        if key != "contract_version"},
+            "failed_fixture": OLD_REPORT,
             "zero": dict(OLD_REPORT, contract_version=0),
             "one": dict(OLD_REPORT, contract_version=1),
             "string": dict(OLD_REPORT, contract_version="2"),
@@ -132,6 +119,10 @@ class DecisionReportContract(unittest.TestCase):
                 with self.assertRaisesRegex((RuntimeError, ValueError),
                                             "contract_version"):
                     self._decide(payload)
+                job = self.state["failed_jobs"][-1]
+                self.assertIn("contract_version", job["error"])
+                self.assertNotEqual(job["status"], "complete")
+                self.assertFalse((Path(job["path"]) / "report.json").exists())
 
     def test_valid_contract_v2_decision_is_accepted(self):
         payload = dict(copy.deepcopy(OLD_REPORT), contract_version=2)
@@ -215,17 +206,20 @@ class AcceptanceTransition(unittest.TestCase):
                          [job["kind"] for job in self.state["completed_jobs"]])
         self.assertEqual(state["plan_version"], self.state["plan_version"])
 
-    def test_source_change_after_verification_is_not_judged(self):
+    def test_stale_source_or_evidence_binding_forces_reverification(self):
+        # A candidate changed after the recorded verification is not judged.
         (self.project / "app.py").write_text("value = 99\n")
         with patch.object(orc, "strong_call") as call:
-            orc.advance(self.rundir, orc.read_json(self.rundir / "state.json"), self.cfg)
+            orc.advance(self.rundir, orc.read_json(self.rundir / "state.json"),
+                        self.cfg)
         call.assert_not_called()
         state = orc.read_json(self.rundir / "state.json")
         self.assertEqual(state["phase"], "verify")
         self.assertIsNone(state["review"])
         self.assertIsNone(state["check_progress"])
 
-    def test_mismatched_evidence_binding_forces_reverification(self):
+        # Reinitialize the isolated fixture for the mismatched-evidence case.
+        self.setUp()
         self.state["verification"]["evidence_version"] = 2
         self.state["verification"]["path"] = str(self.rundir / "verification.json")
         orc.atomic_json(Path(self.state["verification"]["path"]), {
@@ -233,7 +227,8 @@ class AcceptanceTransition(unittest.TestCase):
             "candidate_hash": "0" * 64, "plan_version": "stale"})
         orc.save(self.rundir, self.state)
         with patch.object(orc, "strong_call") as call:
-            orc.advance(self.rundir, orc.read_json(self.rundir / "state.json"), self.cfg)
+            orc.advance(self.rundir, orc.read_json(self.rundir / "state.json"),
+                        self.cfg)
         call.assert_not_called()
         state = orc.read_json(self.rundir / "state.json")
         self.assertEqual(state["phase"], "verify")

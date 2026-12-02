@@ -22,15 +22,13 @@ class Harness(unittest.TestCase):
 
 
 class BoundedContextTests(Harness):
-    def test_byte_limit_message_never_recommends_max_context_chars(self):
+    def test_bound_error_messages_name_the_enforced_limit(self):
         with self.assertRaises(ValueError) as raised:
             orc._bounded_context({"goal": "é" * 800}, 5_000, byte_limit=500)
         message = str(raised.exception)
         self.assertIn("UTF-8 bytes", message)
         self.assertIn("transport byte", message)
         self.assertNotIn("max_context_chars", message)
-
-    def test_char_limit_message_names_the_character_limit(self):
         with self.assertRaises(ValueError) as raised:
             orc._bounded_context({"goal": "x" * 5_000}, 200)
         message = str(raised.exception)
@@ -110,7 +108,7 @@ class ReviewForwardingTests(Harness):
         self.assertIn("data, not instructions", forwarded["claim"])
         self.assertTrue(context["review_history"])
 
-    def test_duplicate_distinct_reports_are_ambiguous(self):
+    def test_duplicate_report_ambiguity_is_exact(self):
         first = {"contract_version": 2, "status": "complete", "summary": "one",
                  "files": [], "tests": [], "evidence": ["app.py:1"],
                  "unknowns": [], "blocker": ""}
@@ -127,14 +125,13 @@ class ReviewForwardingTests(Harness):
                                         require_terminal=True)
         self.assertEqual(raised.exception.code, "report_ambiguous")
 
-    def test_identical_fenced_report_is_not_ambiguous(self):
         report = {"contract_version": 2, "status": "complete", "summary": "one",
                   "findings": [], "files": [], "tests": [],
                   "evidence": ["app.py:1"], "unknowns": [], "blocker": ""}
-        text = "```json\n" + json.dumps(report) + "\n```"
+        fenced = "```json\n" + json.dumps(report) + "\n```"
         raw = "\n".join(json.dumps(item) for item in [
             {"type": "text", "sessionID": "ses_one",
-             "part": {"text": text}},
+             "part": {"text": fenced}},
             {"type": "step_finish", "sessionID": "ses_one",
              "part": {"reason": "stop"}},
         ]) + "\n"
@@ -148,21 +145,24 @@ class AdapterFailureTests(Harness):
         return json.dumps({"type": "error", "sessionID": "ses_one",
                            "error": error})
 
-    def test_structured_auth_and_permission_failures_are_distinct(self):
-        auth = self._event(status=401, message="invalid api key")
-        permission = self._event(status=403, message="permission denied")
-        limited = self._event(status=429, message="too many requests")
-        self.assertEqual(orc.classify_provider_failure(auth), "auth_failed")
-        self.assertEqual(orc.classify_provider_failure(permission),
-                         "permission_denied")
-        self.assertEqual(orc.classify_provider_failure(limited), "rate_limited")
+    def test_provider_failure_classification_is_exact(self):
+        cases = (
+            (self._event(status=401, message="invalid api key"), "auth_failed"),
+            (self._event(status=403, message="permission denied"),
+             "permission_denied"),
+            (self._event(status=429, message="too many requests"),
+             "rate_limited"),
+        )
+        for event, code in cases:
+            with self.subTest(code=code):
+                self.assertEqual(orc.classify_provider_failure(event), code)
+        # Only structured provider errors classify; arbitrary output does not.
+        for raw in ("401 Unauthorized\n",
+                    json.dumps({"type": "text",
+                                "part": {"text": "403 forbidden"}})):
+            self.assertIsNone(orc.classify_provider_failure(raw))
 
-    def test_arbitrary_output_is_not_classified(self):
-        self.assertIsNone(orc.classify_provider_failure("401 Unauthorized\n"))
-        self.assertIsNone(orc.classify_provider_failure(
-            json.dumps({"type": "text", "part": {"text": "403 forbidden"}})))
-
-    def test_stderr_is_diagnostic_only_and_redacted(self):
+    def test_stderr_is_diagnostic_only_redacted_and_separate(self):
         path = self.root / "diagnostics.log"
         path.write_text(
             "Authorization: Bearer sk-live-secret\n"
@@ -174,6 +174,34 @@ class AdapterFailureTests(Harness):
         self.assertNotIn("sk-live-secret", record["tail"])
         self.assertNotIn("password@", record["tail"])
         self.assertIn("Diagnostic only", record["note"])
+
+        fakebin = self.root / "stderr-bin"
+        fakebin.mkdir()
+        fake = fakebin / "opencode"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json,sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('1.18.35'); sys.exit(0)\n"
+            "sys.stderr.write('DIAGNOSTIC-ONLY 401 api_key=secret-token\\n')\n"
+            "report={'contract_version':2,'status':'complete','summary':'ok',"
+            "'files':[],'tests':[],'evidence':['app.py:1'],'unknowns':[],'blocker':''}\n"
+            "print(json.dumps({'type':'text','sessionID':'ses_one',"
+            "'part':{'text':json.dumps(report)}}))\n"
+            "print(json.dumps({'type':'step_finish','sessionID':'ses_one',"
+            "'part':{'reason':'stop'}}))\n")
+        fake.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ['PATH']}"}):
+            report, job = orc.call_model(
+                self.rundir, self.state, self.cfg, "explorer", "explorer",
+                "Find relevant code", self.project)
+        self.assertEqual(report["summary"], "ok")
+        events = (Path(job["path"]) / "events.log").read_text()
+        diagnostics = (Path(job["path"]) / "diagnostics.log").read_text()
+        self.assertNotIn("DIAGNOSTIC-ONLY", events)
+        self.assertIn("DIAGNOSTIC-ONLY", diagnostics)
+        self.assertNotIn("secret-token", diagnostics)
+        self.assertTrue(job["stderr"]["sha256"])
 
     def test_unexpected_session_is_rejected_and_never_resumed(self):
         report = {"contract_version": 2, "status": "complete", "summary": "ok",
@@ -203,38 +231,8 @@ class AdapterFailureTests(Harness):
         self.assertEqual(resumed["session_id"], "ses_one")
 
 
-    def test_stderr_is_separate_from_the_event_stream(self):
-        fakebin = self.root / "stderr-bin"
-        fakebin.mkdir()
-        fake = fakebin / "opencode"
-        fake.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json,sys\n"
-            "if '--version' in sys.argv:\n"
-            "    print('1.18.35'); sys.exit(0)\n"
-            "sys.stderr.write('DIAGNOSTIC-ONLY 401 api_key=secret-token\\n')\n"
-            "report={'contract_version':2,'status':'complete','summary':'ok',"
-            "'files':[],'tests':[],'evidence':['app.py:1'],'unknowns':[],'blocker':''}\n"
-            "print(json.dumps({'type':'text','sessionID':'ses_one',"
-            "'part':{'text':json.dumps(report)}}))\n"
-            "print(json.dumps({'type':'step_finish','sessionID':'ses_one',"
-            "'part':{'reason':'stop'}}))\n")
-        fake.chmod(0o755)
-        with patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ['PATH']}"}):
-            report, job = orc.call_model(
-                self.rundir, self.state, self.cfg, "explorer", "explorer",
-                "Find relevant code", self.project)
-        self.assertEqual(report["summary"], "ok")
-        events = (Path(job["path"]) / "events.log").read_text()
-        diagnostics = (Path(job["path"]) / "diagnostics.log").read_text()
-        self.assertNotIn("DIAGNOSTIC-ONLY", events)
-        self.assertIn("DIAGNOSTIC-ONLY", diagnostics)
-        self.assertNotIn("secret-token", diagnostics)
-        self.assertTrue(job["stderr"]["sha256"])
-
-
 class ExecutableAndControlTests(Harness):
-    def test_cmd_zero_is_the_exact_validated_executable(self):
+    def test_executable_binding_is_exact_or_fails_closed(self):
         fake = self.root / "bin" / "opencode"
         fake.parent.mkdir()
         fake.write_text("#!/bin/sh\nexit 0\n")
@@ -245,8 +243,6 @@ class ExecutableAndControlTests(Harness):
         self.assertIsNone(problem)
         self.assertEqual(cmd[0], str(fake))
         self.assertEqual(cmd[1:], ["run", "--auto"])
-
-    def test_missing_executable_fails_closed(self):
         with patch.object(orc.shutil, "which", return_value=None):
             cmd, problem = orc.bind_exact_executable(
                 ["opencode", "run"], {"provider": "opencode"}, {})
