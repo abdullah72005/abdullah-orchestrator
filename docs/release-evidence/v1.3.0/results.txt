@@ -1,4 +1,4 @@
-v1.3.0 candidate — test-suite and verification evidence (finding 4 correction)
+v1.3.0 candidate — test-suite and verification evidence
 
 Baseline: 564ce71ac12c06b92cd2fd8f2b1d6ba1afb72cf7 (main)
 Branch:   v1.3-qa-remediation
@@ -6,27 +6,23 @@ Platform: Ubuntu 22.04 (WSL2), Python 3.10.12, git 2.34.1
 Host:     WSL2, 4 logical CPUs; the opt-in bounded-parallel runner is not
           claimed here (see LIMITS)
 
-TESTED SOURCE/TEST REVISION
-  commit: c70fe32fc1c8d0873c672a74504a051a3a9b283d
-  tree:   bed7ca4c0cf0eecf2ff1d292d0fa109869b47db9
+TESTED SOURCE/TEST REVISION (correction 03 integrated)
+  commit: 7daeb4d
+  tree:   bab0f2318017b9a948cd74b35dcbb353e51ce05e
   The evidence commit after this revision adds only
-  docs/release-evidence/v1.3.0/ files and documentation notes. Production code
-  (scripts/orchestrator.py and the scripts/tests modules) is byte-identical to
-  9960218.
-  The 21 preserved v1.2.x handoff files are not present in this isolated
-  worktree and are not part of the final tree.
+  docs/release-evidence/v1.3.0/ files and documentation notes; scripts/,
+  tests/ and .github/ are byte-identical to the tested tree.
+  The 21 preserved v1.2.x handoff files are on disk, untracked, and are not
+  part of the final tree. Their content remains in intermediate commit 6dd7dac
+  (21 files) and was untracked by b306907 without deletion.
 
 REQUIRED GATE 1 — deterministic discovery
   command: python3 -m unittest discover -s scripts/tests -v
-  result:  Ran 540 tests in 949.525s
+  result:  Ran 571 tests in 1044.333s
   status:  OK (skipped=7)
   exit:    0
-  wall:    951.52s
+  wall:    1046.32s
   raw log: logs/deterministic.log
-  note: this is the clean run on the byte-identical scripts/tests tree at
-  9960218. A fresh rerun on the shared host was discarded because concurrent
-  worktree suites reuse the fixed test-run00 fixture id and observed each
-  other's marked processes; no deterministic module changed in this correction.
 
 REQUIRED GATE 2 — restored correction/reconnect/evidence-reuse/interrupt coverage
   command: PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
@@ -40,104 +36,57 @@ REQUIRED GATE 2 — restored correction/reconnect/evidence-reuse/interrupt cover
              test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action \
              test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
              test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
-  result:  Ran 24 tests in 250.472s
+  result:  Ran 24 tests in 450.787s
   status:  OK (skipped=0)
   exit:    0
-  wall:    250.62s
+  wall:    451.63s
   raw log: logs/restored.log
-  Selector count: 14 evidence-reuse tests, 6 prior lifecycle/quiet tests and 4
-  interrupted/recovered-dispatch methods.
-
-  Hermetic repeat (same selectors, exported overrides):
-    env: ABDULLAH_STATE_DIR / ABDULLAH_CHECKOUT_REGISTRY /
-         ABDULLAH_CONFIG pointed at disposable paths
-    result: Ran 24 tests in 253.992s, OK, skipped=0, exit 0, wall 254.14s
-    raw log: logs/hermetic-restored.log
+  Hermetic repeat under exported overrides: 24 tests in 453.826s, OK, exit 0
+  raw log: logs/hermetic-restored.log
 
 REQUIRED GATE 3 — paid-route fallback authority (hermetic)
-  command: PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
+  command: PYTHONPATH=scripts:scripts/tests:scripts:tests_archive \
              python3 -m unittest -v test_v125_fallback_authority
   env:     ABDULLAH_STATE_DIR / ABDULLAH_CHECKOUT_REGISTRY /
            ABDULLAH_CONFIG exported to disposable paths
-  result:  Ran 15 tests in 161.826s
+  result:  Ran 15 tests in 446.668s
   status:  OK (skipped=0)
   exit:    0
-  wall:    162.00s
+  wall:    447.35s
   raw log: logs/fallback.log
-  This run is the CI job's exported-override pass. The same 15-test module is
-  invoked twice by the workflow; the second invocation is not separately
-  claimed here.
 
-FOCUSED CHECKS
-  test_v121_parallel_writers + ProgressOrderingTests + all seven
-  correction-02 fallback cases:
-    command: PYTHONPATH=scripts:scripts/tests python3 -m unittest -v \
-               test_v121_parallel_writers \
-               test_v13_ws5_mcp_release.ProgressOrderingTests \
-               test_b02_r01_fallback_authority
-    result: 33 tests in 83.513s, OK, skipped=0, exit 0, wall 83.65s
-    raw log: logs/focused.log
-  compileall -q scripts: exit 0
-    raw log: logs/compile.log
+HERMETIC DETERMINISTIC CHECKS
+  export ABDULLAH_STATE_DIR / ABDULLAH_CHECKOUT_REGISTRY / ABDULLAH_CONFIG
+  python3 -m unittest discover -s scripts/tests -p test_orchestrator.py
+    14 tests in 31.349s, OK, skipped=0, exit 0
+  python3 -m unittest discover -s scripts/tests -p test_batch1_corrections.py
+    16 tests in 15.223s, OK, skipped=0, exit 0
+  raw logs: logs/hermetic-orchestrator.log, logs/hermetic-batch1.log
 
-COVERAGE MAPPING FOR THE REDUCED ASSERTIONS
-  Evidence reuse (previously archive-only; test_v121_evidence_reuse.py:313 is
-  the original-record revalidation at
-  test_derived_reuse_record_revalidates_its_original_records):
-    required restored job: test_v121_evidence_reuse.EvidenceReuseTests (14
-    methods: single_batch_accept_reuses_verified_source_once,
-    source_change_after_verify_is_never_silently_accepted,
-    tampered_command_log_forces_a_fresh_execution,
-    repeat_requirement_forces_another_execution,
-    tampered_record_bytes_rewinds_to_verification,
-    correction_cycle_reuses_the_latest_verified_record,
-    integration_reuses_per_batch_records,
-    integration_extra_check_not_covered_executes_all_checks,
-    log_change_during_strong_decision_cannot_complete,
-    removed_log_is_detected_and_forces_one_fresh_execution,
-    changed_formal_log_is_refused_before_reviewer_admission,
-    repeat_log_change_during_final_decision_cannot_complete,
-    derived_reuse_record_revalidates_its_original_records,
-    multi_batch_repeat_requirement_executes_at_integration).
-  Interrupted/recovered dispatch (previously archive-only):
-    required restored job:
-    test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate,
-    test_recap_after_interruption_reports_partial_work_and_next_action,
-    test_repeated_interrupt_and_resume_never_duplicates_a_dispatch,
-    test_new_session_recovers_run_state_and_next_action.
-  Correction-02 fallback authority (seven status-independent cases):
-    deterministic: scripts/tests/test_b02_r01_fallback_authority.py
-    (exact method names in scripts/tests/README.md).
-  v1.2.5 paid-route fallback contract:
-    required fallback-authority job: test_v125_fallback_authority (15 tests).
-  Parallel-writer interruption/resume assertions:
-    deterministic: test_v121_parallel_writers.py full 25-test set.
+COMPILATION / WHITESPACE
+  python3 -m compileall -q scripts: exit 0
+  git diff --check 564ce71..HEAD: clean, exit 0
+  raw logs: logs/compile.log, logs/diff-check.log
 
-FINAL EXACT-TREE CHECKS
-  Clean archive of this evidence commit's subtree:
-    tmp=$(mktemp -d)
-    git archive --format=tar HEAD:docs/release-evidence/v1.3.0 \
-      | tar -x -C "$tmp"
-    (cd "$tmp" && sha256sum -c SHA256SUMS.txt)
-    result: all 14 listed files OK, exit 0 (verified against the files
-    actually present in the archive, not the working directory)
-  Ignore check:
-    git check-ignore -v docs/release-evidence/v1.3.0/logs/fallback.log
-    result: .gitignore reports the scoped negation
-      (!docs/release-evidence/**/*.log); no evidence log is ignored.
-    git check-ignore -v some-other.log
-    result: still matched by *.log (ordinary logs stay ignored).
-  Whitespace:
-    command: git diff --check 564ce71..HEAD
-    result: clean, exit 0
-    raw log: logs/diff-check.log
+RETAINED DIAGNOSTIC LOGS
+  logs/focused.log, logs/restored-modules.log and logs/parallel-attempt.log
+  were captured on the byte-identical scripts/tests tree at 9960218 before the
+  correction-03 production changes. Their modules are all included in the
+  571-test gate above on the final tree. The parallel attempt requested 2
+  workers and was admitted 1 (Windows host-memory headroom unavailable under
+  WSL); it is recorded as a serial fallback, not a parallel result.
+
+CHECKSUM REPRODUCIBILITY
+  The evidence bundle is verified from a clean archive of the commit:
+    git archive --format=tar HEAD:docs/release-evidence/v1.3.0 | tar -x -C <tmp>
+    (cd <tmp> && sha256sum -c SHA256SUMS.txt)
+  Result: 14/14 files OK, exit 0. `logs/fallback.log` is tracked; the scoped
+  `.gitignore` exception (`!docs/release-evidence/**/*.log`) keeps sanitized
+  evidence logs in the tree while other `*.log` stay ignored.
 
 LIMITS
-  GitHub-hosted CI was not executed here; the workflow commands were run on the
-  WSL host. The bounded-parallel runner was not rerun for this correction: the
-  earlier serial-fallback diagnostic (workers: 1, admitted because Windows
-  host-memory headroom is unprovable under WSL) is retained as
-  logs/parallel-attempt.log and is not a two-worker result. Live paid routes,
-  deployment, real Docker pulls, live host binaries (Codex, Claude Code,
-  Antigravity), Windows desktop, DrvFs journal semantics and host-mediated MCP
-  elicitation were not run. Docker and installer results remain fixture-level.
+  GitHub-hosted CI was not executed here; the workflow commands above were run
+  on the WSL host. Live paid routes, deployment, real Docker pulls, live host
+  binaries (Codex, Claude Code, Antigravity), Windows desktop, DrvFs journal
+  semantics and host-mediated MCP elicitation were not run. Codex registration
+  merge/rollback and Docker exec translation are fixture-tested only.

@@ -99,7 +99,7 @@ verification evidence `2`.
   Docker image pulls or host-mediated MCP elicitation (unsupported).
 - Windows desktop, live Codex/Claude/Antigravity binaries and DrvFs journal
   semantics are documented release-evidence limits, not claims from this batch.
-- The default deterministic suite is **540 tests (~16m serial)** after the
+- The default deterministic suite is **571 tests (~17m serial)** after the
   mandatory-coverage corrections. Release-era, audit-probe and superseded TDD
   modules still live in `scripts/tests_archive/`, but the full pre-reduction
   `test_v121_parallel_writers.py` (25 tests), the parallel runner (34) and the

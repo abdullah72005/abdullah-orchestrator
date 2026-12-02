@@ -91,11 +91,11 @@ coverage map is
 serial runner in CI; the opt-in parallel helper is a developer diagnostic, not
 the gate.
 
-On the tested candidate `c70fe32` (tree `bed7ca4c0cf0eecf2ff1d292d0fa109869b47db9`),
-Python 3.10.12 ran the deterministic suite as **540 tests in 949.5 s** (7 skips,
-exit 0), the restored job as **24 tests in 250.5 s** (exit 0) and the required
-fallback-authority module as **15 tests in 161.8 s** (exit 0). The
-exported-override checks ran the same 24 restored tests in 254.0 s and the
+On the tested candidate `7daeb4d` (tree `bab0f2318017b9a948cd74b35dcbb353e51ce05e`),
+Python 3.10.12 ran the deterministic suite as **571 tests in 1044.3 s** (7 skips,
+exit 0), the restored job as **24 tests in 450.8 s** (exit 0) and the required
+fallback-authority module as **15 tests in 446.7 s** (exit 0). The
+exported-override checks ran the same 24 restored tests in 453.8 s and the
 fallback module again, all passing. Every checksum in `SHA256SUMS.txt` also
 verified from a `git archive` of the evidence commit. Exact commands, raw logs,
 counts and the serial-fallback record are in

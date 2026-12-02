@@ -15,8 +15,7 @@ test_stale_or_mismatched_approval_blocks_without_offering_the_grant (test_v125_f
 test_worker_consent_without_a_configured_slot_blocks_before_primary (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 15 tests in 161.826s
+Ran 15 tests in 446.668s
 
 OK
-wall=162.00
-EXIT=0
+wall=447.35

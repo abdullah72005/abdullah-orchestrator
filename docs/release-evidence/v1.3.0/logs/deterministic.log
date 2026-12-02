@@ -127,6 +127,40 @@ test_projection_root_and_contents_are_private (test_b02_r01_projection_boundary.
 test_review_evidence_is_present_and_digest_bound (test_b02_r01_projection_boundary.GitSelectionTests) ... ok
 test_safe_walk_applies_ignore_rules_and_keeps_allowed_source (test_b02_r01_projection_boundary.GitUnavailableFallbackTests) ... ok
 test_unreadable_ignore_rules_fail_closed (test_b02_r01_projection_boundary.GitUnavailableFallbackTests) ... ok
+test_a_contender_stage_call_never_receives_the_owned_cancel (test_b03_r01_cancel_lock.HeldLockCancelDeliveryTests) ... ok
+test_a_later_attempt_never_inherits_the_stop_request (test_b03_r01_cancel_lock.HeldLockCancelDeliveryTests) ... ok
+test_attempt_stop_publishes_without_waiting_for_the_run_lock (test_b03_r01_cancel_lock.HeldLockCancelDeliveryTests) ... ok
+test_batch_framed_stage_call_is_admitted_and_cancellable (test_b03_r01_cancel_lock.HeldLockCancelDeliveryTests) ... ok
+test_cancel_during_admission_binds_the_admitted_attempt (test_b03_r01_cancel_lock.HeldLockCancelDeliveryTests) ... ok
+test_cancel_is_delivered_while_the_stage_holds_the_run_lock (test_b03_r01_cancel_lock.HeldLockCancelDeliveryTests) ... ok
+test_eof_cleans_up_without_waiting_on_the_held_lock (test_b03_r01_cancel_lock.HeldLockCancelDeliveryTests) ... ok
+test_explicit_run_wide_interrupt_is_never_overwritten (test_b03_r01_cancel_lock.HeldLockCancelDeliveryTests) ... ok
+test_admitted_exec_flags_are_mapped_exactly (test_b03_r01_docker_exec.ExecTranslationTests) ... ok
+test_indexed_exec_becomes_exact_container_id_exec (test_b03_r01_docker_exec.ExecTranslationTests) ... checked
+ok
+test_observation_and_execution_share_binary_and_context (test_b03_r01_docker_exec.ExecTranslationTests) ... ok
+test_selection_change_after_discovery_still_runs_the_admitted_container (test_b03_r01_docker_exec.ExecTranslationTests) ... checked
+ok
+test_untranslatable_exec_options_are_refused_before_spawn (test_b03_r01_docker_exec.ExecTranslationTests) ... ok
+test_run_checks_spawns_the_admitted_exec_argv_and_context (test_b03_r01_docker_exec.GuardedSpawnBoundaryTests) ... ok
+test_compose_run_rm_is_still_refused_before_spawn (test_b03_r01_docker_exec.RunAndReuseTests) ... ok
+test_exec_reuse_requires_the_admitted_container_id (test_b03_r01_docker_exec.RunAndReuseTests) ... ok
+test_ordinary_labelled_run_uses_the_resolved_binary (test_b03_r01_docker_exec.RunAndReuseTests) ... ran
+ok
+test_reuse_requires_the_admitted_execution_record (test_b03_r01_docker_exec.RunAndReuseTests) ... ok
+test_a_corrupt_state_packet_is_never_copied (test_b03_r01_projection_content.EvidencePacketBoundaryTests) ... ok
+test_a_packet_from_another_attempt_is_refused (test_b03_r01_projection_content.EvidencePacketBoundaryTests) ... ok
+test_ambiguous_packets_are_not_auto_projected (test_b03_r01_projection_content.EvidencePacketBoundaryTests) ... ok
+test_evidence_is_refused_for_a_non_reviewer_role (test_b03_r01_projection_content.EvidencePacketBoundaryTests) ... ok
+test_only_the_named_packet_is_projected (test_b03_r01_projection_content.EvidencePacketBoundaryTests) ... ok
+test_state_supplies_the_current_packet_for_the_reviewer_only (test_b03_r01_projection_content.EvidencePacketBoundaryTests) ... ok
+test_tampered_evidence_is_refused_not_manifested (test_b03_r01_projection_content.EvidencePacketBoundaryTests) ... ok
+test_a_leaf_swapped_to_a_link_is_not_followed (test_b03_r01_projection_content.LinkSelectionBoundaryTests) ... ok
+test_a_link_retargeted_after_the_scan_is_refused (test_b03_r01_projection_content.LinkSelectionBoundaryTests) ... ok
+test_a_parent_swapped_to_a_link_after_the_scan_refuses_the_copy (test_b03_r01_projection_content.LinkSelectionBoundaryTests) ... ok
+test_eligible_internal_source_is_projected_exactly (test_b03_r01_projection_content.LinkSelectionBoundaryTests) ... ok
+test_ignored_content_is_not_reachable_through_an_allowed_link (test_b03_r01_projection_content.LinkSelectionBoundaryTests) ... ok
+test_ordinary_read_only_worker_sees_only_the_authorized_view (test_b03_r01_projection_content.ReadOnlyWorkerSmokeTests) ... ok
 test_checkout_conflict_refused_across_entry_points (test_batch1_corrections.Batch1Corrections) ... ok
 test_checkout_recover_refusals (test_batch1_corrections.Batch1Corrections) ... ok
 test_checkout_recover_releases_final_owner_and_orphan (test_batch1_corrections.Batch1Corrections) ... ok
@@ -543,10 +577,10 @@ test_route_observation_and_config_drift_are_detected (test_v31_worker_routes.Wor
 test_subscription_grant_is_one_shot_even_when_the_attempt_fails (test_v31_worker_routes.WorkerRouteTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 540 tests in 949.525s
+Ran 571 tests in 1044.333s
 
 OK (skipped=7)
 Explorer reconciled incomplete; inspect its log and descendants before a new request
 Explorer reconciled incomplete; inspect its log and descendants before a new request
 Explorer reconciled incomplete; inspect its log and descendants before a new request
-wall=951.52
+wall=1046.32

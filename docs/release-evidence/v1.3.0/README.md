@@ -15,13 +15,12 @@ does not claim live production acceptance.
 
 ## The working gate
 
-Tested source/test revision: `c70fe32` (tree `bed7ca4c0cf0eecf2ff1d292d0fa109869b47db9`),
-Python 3.10.12 on WSL2. The 540-test deterministic suite ran in 949.5 s, the
-24-test restored job in 250.5 s (254.0 s under
-exported overrides) and the required 15-test fallback-authority module in
-161.8 s, all exit 0. This evidence commit adds only release-evidence files,
-their logs and documentation notes; the production code is unchanged from that
-revision.
+Tested source/test revision: `7daeb4d` (tree `bab0f2318017b9a948cd74b35dcbb353e51ce05e`),
+Python 3.10.12 on WSL2. The 571-test deterministic suite ran in 1044.3 s, the
+24-test restored job in 450.8 s (453.8 s under exported overrides) and the
+required 15-test fallback-authority module in 446.7 s, all exit 0. This
+evidence commit adds only release-evidence files, their logs and documentation
+notes; the production code is unchanged from that revision.
 
 CI has three required jobs:
 
