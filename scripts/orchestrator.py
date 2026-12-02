@@ -13013,10 +13013,37 @@ def control(run_dir):
     return read_json(cfile).get("action", "run") if cfile.exists() else "run"
 
 
-def _run_cancel_requested(run_dir):
-    """Authoritative operator pause/cancel signal for the owning run."""
+def _control_record(run_dir):
+    """Raw control document; an absent or non-object record is empty."""
+    cfile = Path(run_dir) / "control.json"
+    if not cfile.exists():
+        return {}
+    data = read_json(cfile)
+    return data if isinstance(data, dict) else {}
+
+
+def _run_cancel_action(run_dir, attempt_id=None):
+    """Effective control action for one attempt.
+
+    A control record that names an attempt is authoritative only for that
+    attempt.  Run-wide controls (explicit user interrupt, amendment or
+    permission pause) keep their existing force.
+    """
+    record = _control_record(run_dir)
+    action = record.get("action", "run")
+    if action not in {"pause", "cancel"}:
+        return "run"
+    bound = record.get("attempt")
+    if bound is None:
+        return action
+    current = attempt_id if attempt_id is not None else _current_attempt()
+    return action if current and current == bound else "run"
+
+
+def _run_cancel_requested(run_dir, attempt_id=None):
+    """Authoritative operator pause/cancel signal for the owning attempt."""
     try:
-        return control(Path(run_dir)) in {"pause", "cancel"}
+        return _run_cancel_action(Path(run_dir), attempt_id) in {"pause", "cancel"}
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -14769,7 +14796,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 _record_stage_activity(run_dir, state, "worker_launched",
                                        job_id=job_id, role=role)
             while proc.poll() is None:
-                action = control(control_dir) if state is not None else "run"
+                action = _run_cancel_action(control_dir) if state is not None else "run"
                 if action in {"pause", "cancel"}:
                     terminate_identity(job, grace=8)
                     try:
@@ -14815,7 +14842,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         job["stderr"] = stderr_record
         atomic_json(jpath / "execution.json", result_record)
         if proc.returncode != 0:
-            action = control(control_dir) if state is not None else "run"
+            action = _run_cancel_action(control_dir) if state is not None else "run"
             if action in {"pause", "cancel"}:
                 raise InterruptedError(f"Run {action} requested")
             error = (classify_provider_failure(output)
@@ -15969,7 +15996,7 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                     "process": identity, "launch": launch})
                 save(run_dir, state)
                 while proc.poll() is None:
-                    action = control(run_dir)
+                    action = _run_cancel_action(run_dir)
                     if action in {"pause", "cancel"}:
                         termination = terminate_identity(state["active_check"], grace=5)
                         try:
@@ -26377,7 +26404,7 @@ def serve(run_id):
                               "checkout_conflict": exc.__dict__}, ensure_ascii=False))
             return
         while state["status"] == "running":
-            request = control(run_dir)
+            request = _run_cancel_action(run_dir)
             if request in {"pause", "cancel"}:
                 pause_with(run_dir, state, f"User requested {request}", "cancelled" if request == "cancel" else "paused")
                 return
@@ -26392,7 +26419,7 @@ def serve(run_id):
             except InterruptedError as exc:
                 pause_with(run_dir, state, str(exc),
                            "uncertain" if state.get("active_job") or state.get("active_check")
-                           else ("paused" if control(run_dir) != "cancel" else "cancelled"))
+                           else ("paused" if _run_cancel_action(run_dir) != "cancel" else "cancelled"))
             except (TimeoutError, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                 reason = str(exc)
                 status = "uncertain" if state.get("active_job") or state.get("active_check") else ("rate_limited" if "rate_limited" in reason else "blocked")
@@ -33790,6 +33817,12 @@ def _terminate_state_identities(state, grace=6):
     return results
 
 
+def _stale_attempt_result(run_id, state, expected_attempt, message):
+    return {"ok": False, "run_id": run_id, "status": state.get("status"),
+            "ignored": "attempt_not_owned", "attempt_id": expected_attempt,
+            "next_action": "orchestrator_status", "message": message}
+
+
 def interrupt_run(run_id, reason="User requested interruption", *,
                   expected_attempt=None):
     """Persist, propagate and verify an interruption; return only verified state."""
@@ -33798,12 +33831,10 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         snapshot = stage_snapshot(folder, state)
         if (snapshot.get("attempt_id") != expected_attempt
                 or not snapshot.get("active")):
-            return {"ok": False, "run_id": run_id, "status": state.get("status"),
-                    "ignored": "attempt_not_owned",
-                    "attempt_id": expected_attempt,
-                    "next_action": "orchestrator_status",
-                    "message": ("The admitted attempt is no longer current; no "
-                                "unrelated execution was interrupted.")}
+            return _stale_attempt_result(
+                run_id, state, expected_attempt,
+                "The admitted attempt is no longer current; no unrelated "
+                "execution was interrupted.")
     if state.get("status") in FINAL_STATES and not state.get("active_job") and not state.get("active_check"):
         live = _state_containment_survivors(state, run_id)
         if live:
@@ -33815,12 +33846,14 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         return {"ok": True, "run_id": run_id, "status": state.get("status"),
                 "termination": {"stopped": True, "details": [], "method": "already_final"},
                 "next_action": "none", "message": "Run already reached a final state."}
-    atomic_json(folder / "control.json", {"action": "pause",
-                                           "interrupt": {"reason": reason, "at": now()}})
-    journal_event(folder, state, "interrupt_requested", reason=reason)
-    # Signal before taking the run lock so a live stage can observe control and
-    # release the lock without waiting for a full timeout.
-    pre = _terminate_state_identities(state, grace=5)
+    if expected_attempt is None:
+        # A user-issued run-wide interrupt signals before taking the run lock
+        # so a live stage can observe control and release the lock without
+        # waiting for a full timeout.
+        atomic_json(folder / "control.json", {"action": "pause",
+                                              "interrupt": {"reason": reason, "at": now()}})
+        journal_event(folder, state, "interrupt_requested", reason=reason)
+        pre = _terminate_state_identities(state, grace=5)
     stream = _acquire_lock_file(folder, timeout=30)
     if stream is None:
         return {"ok": False, "run_id": run_id, "status": "uncertain",
@@ -33833,14 +33866,19 @@ def interrupt_run(run_id, reason="User requested interruption", *,
             snapshot = stage_snapshot(folder, state)
             if (snapshot.get("attempt_id") != expected_attempt
                     or not snapshot.get("active")):
-                return {"ok": False, "run_id": run_id,
-                        "status": state.get("status"),
-                        "ignored": "attempt_not_owned",
-                        "attempt_id": expected_attempt,
-                        "next_action": "orchestrator_status",
-                        "message": ("The admitted attempt changed before the "
-                                    "interruption could be verified; no further "
-                                    "execution was signalled.")}
+                return _stale_attempt_result(
+                    run_id, state, expected_attempt,
+                    "The admitted attempt changed before the interruption "
+                    "could be verified; no further execution was signalled.")
+            # Write only after the ownership recheck under the run lock and
+            # bind the pause to this attempt, so a replacement attempt can
+            # never inherit the cancellation.
+            atomic_json(folder / "control.json",
+                        {"action": "pause", "attempt": expected_attempt,
+                         "interrupt": {"reason": reason, "at": now()}})
+            journal_event(folder, state, "interrupt_requested", reason=reason,
+                          attempt=expected_attempt)
+            pre = _terminate_state_identities(state, grace=5)
         _usage_state(state)["human_interventions"] += 1
         terminations = _terminate_state_identities(state, grace=6)
         by_target = {item.get("target"): item for item in terminations}
@@ -36158,6 +36196,28 @@ def mcp_handle(request):
     return _mcp_error(request_id, -32601, f"Unsupported method {method}")
 
 
+def mcp_handle_batch(requests):
+    """Answer a nonempty JSON-RPC batch element by element.
+
+    Each element goes through the same single-message contract, so a malformed
+    or unknown sibling can never suppress another element's reply.  An empty
+    batch is itself invalid and returns a single error object.  Batch elements
+    are answered inline; hosts that need progress notifications or an
+    in-flight cancellation for ``tools/call`` should keep individual framing.
+    """
+    if not isinstance(requests, list) or not requests:
+        return _mcp_error(None, -32600, "Empty batch")
+    replies = []
+    for item in requests:
+        if not isinstance(item, dict):
+            replies.append(_mcp_error(None, -32600, "Invalid Request"))
+            continue
+        response = mcp_handle(item)
+        if response is not None:
+            replies.append(response)
+    return replies
+
+
 def _mcp_configure_utf8(instream, outstream):
     """Force UTF-8 stdio independent of the host locale (best effort)."""
     for stream in (instream, outstream):
@@ -36322,6 +36382,23 @@ def _emergency_stop(run_id, expected_attempt=None):
             if (snapshot.get("attempt_id") != expected_attempt
                     or not snapshot.get("active")):
                 return
+            # Recheck ownership under the run lock before writing: an attempt
+            # that replaced the checked one must never consume this stop.
+            stream = _acquire_lock_file(folder, timeout=5)
+            if stream is None:
+                return
+            try:
+                folder, state = load(run_id)
+                snapshot = stage_snapshot(folder, state)
+                if (snapshot.get("attempt_id") != expected_attempt
+                        or not snapshot.get("active")):
+                    return
+                atomic_json(folder / "control.json",
+                            {"action": "pause", "attempt": expected_attempt})
+                _terminate_state_identities(state, grace=2)
+            finally:
+                _release_lock_file(stream)
+            return
         atomic_json(folder / "control.json", {"action": "pause"})
         _terminate_state_identities(state, grace=2)
     except (OSError, ValueError, RuntimeError):
@@ -36485,12 +36562,18 @@ def mcp_serve(instream=None, outstream=None):
                 _mcp_send(outstream, _mcp_error(None, -32700, "Parse error"), write_lock)
                 continue
             if isinstance(request, list):
-                # Retained revisions negotiate individual messages only. An
-                # empty array is invalid; a nonempty batch is unsupported.
-                _mcp_send(outstream, _mcp_error(
-                    None, -32600,
-                    "Empty batch" if not request else "JSON-RPC batches are not supported"),
-                    write_lock)
+                # 2025-03-26 advertises JSON-RPC batching, so a nonempty batch
+                # is answered with a batch response.  Individual messages keep
+                # the asynchronous path used by 2025-06-18 hosts.
+                for item in request:
+                    if (isinstance(item, dict)
+                            and item.get("jsonrpc") == "2.0"
+                            and item.get("method") == "notifications/cancelled"
+                            and "id" not in item):
+                        handle_cancellation(item.get("params"))
+                replies = mcp_handle_batch(request)
+                if replies:
+                    _mcp_send(outstream, replies, write_lock)
                 continue
             if not isinstance(request, dict):
                 _mcp_send(outstream, _mcp_error(None, -32600, "Invalid Request"),
