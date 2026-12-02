@@ -28,9 +28,10 @@ python3 scripts/run_tests_parallel.py --workers 2
 ## Required restored coverage
 
 The v1.3 test reduction moved historical modules to `scripts/tests_archive/`,
-but two behaviors have no complete replacement in `scripts/tests/`: the
-correction/reconnect lifecycle and the quiet Implementer. The required CI job
-`restored` runs them on every pull request and push:
+but three behaviors have no complete replacement in `scripts/tests/`: the
+correction/reconnect lifecycle, the quiet Implementer, and the paid-route
+fallback authority contract. The required CI job `restored` runs the first two
+on every pull request and push:
 
 ```bash
 PYTHONPATH=scripts:scripts/tests:scripts/tests_archive python3 -m unittest -v \
@@ -39,6 +40,18 @@ PYTHONPATH=scripts:scripts/tests:scripts/tests_archive python3 -m unittest -v \
   test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
   test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
 ```
+
+The required `fallback-authority` job runs the archived v1.2.5 fallback module
+on every pull request and push, including a second hermetic pass under exported
+`ABDULLAH_*` overrides:
+
+```bash
+PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
+  python3 -m unittest -v test_v125_fallback_authority
+```
+
+`scripts/tests/test_b02_r01_fallback_authority.py` keeps the same contract in
+default discovery with status-independent, unit-level assertions.
 
 The parallel-writer module also carries its full pre-reduction test set again
 (25 tests, including cancellation/resume, blocked-sibling reuse, integration
@@ -54,6 +67,8 @@ identity recovery and the combined-candidate lifecycle).
 | `test_v121_combined_lifecycle.CombinedLifecycleTests` | one disposable lifecycle across all five v1.2.1 corrections: worktrees, patches, supervisor checks, canonical checkout, fresh review, evidence reuse | required `restored` job |
 | `test_v124_controlling_chat.ControllingChatLifecycleTests` | plan → implement → local check → review → one correction → fresh review → acceptance; scripted reattachment needs no user continuation message | required `restored` job |
 | `test_interactive_recovery.InteractiveWorkflowTests` quiet cases | a quiet Implementer finishes the same attempt once; the coordinator leaves a quiet attempt running instead of redispatching | required `restored` job |
+| `scripts/tests/test_b02_r01_fallback_authority.py` (7 tests) | `test_a_paused_run_still_selects_its_exact_saved_fallback`, `test_a_recorded_host_approval_is_selected_at_the_same_paused_boundary`, `test_an_earlier_fallback_binding_is_rejected_by_generation`, `test_a_recorded_approval_satisfies_the_old_prerequisite`, `test_the_next_prerequisite_is_the_exact_fallback_grant`, `test_an_unused_explorer_approval_adds_no_blocking_role`, `test_a_reviewer_approval_without_a_saved_slot_still_blocks` | deterministic |
+| `test_v125_fallback_authority.FallbackAuthorityTests` (15 tests) | `test_return_to_the_same_fallback_bytes_keeps_old_authority_retired` (byte-identical A→B→A never revives old consent), `test_approval_recorder_advances_the_continuation_to_the_fallback_grant` (approval advances to the fallback grant, then one guarded Resume), `test_retired_fallback_grant_is_not_offered_again_after_a_refresh`, `test_go_fallback_advances_to_resume_without_a_paid_grant`, `test_stale_or_mismatched_approval_blocks_without_offering_the_grant`, `test_stale_host_consent_wins_resume_and_dispatch`, `test_saved_worker_fallback_beats_stale_caller_material` (approved fallback resumes the same slot), `test_same_material_primary_grant_cannot_satisfy_the_fallback_slot` (exact grant slot custody) | required `fallback-authority` job |
 | other `scripts/tests_archive/` modules | historical release-era, audit-probe and superseded version-specific records | manual `archive` job |
 
 Several other reduced files were consolidated rather than deleted: assertions were
