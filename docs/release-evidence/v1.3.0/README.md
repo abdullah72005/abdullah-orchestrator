@@ -15,13 +15,13 @@ does not claim live production acceptance.
 
 ## The working gate
 
-Tested revision: `82fda2e` (tree `f791f8f6d05822bbc7317b5b19ab9acfe14ba681`),
-Python 3.10.12 on WSL2. The 475-test deterministic suite ran in 896.3 s and the
-6-test restored job in 235.0 s, both exit 0. This evidence commit adds only
-release-evidence files, their logs and documentation notes; the code/test tree
-is unchanged.
+Tested revision: `46d9528` (tree `76165a911a6874c3c31f3cde77ed99c562168f74`),
+Python 3.10.12 on WSL2. The 540-test deterministic suite ran in 949.5 s, the
+6-test restored job in 253.5 s and the required 15-test fallback-authority
+module in 407.0 s, all exit 0. This evidence commit adds only release-evidence
+files, their logs and documentation notes; the code/test tree is unchanged.
 
-CI has two required jobs:
+CI has three required jobs:
 
 1. `deterministic` — `python3 -m unittest discover -s scripts/tests` on Python
    3.10, 3.12 and 3.13, followed by repeated hermetic checks with exported
@@ -30,6 +30,8 @@ CI has two required jobs:
 2. `restored` — the archived correction/reconnect lifecycle and quiet
    Implementer cases that the v1.3 reduction removed from discovery. This job
    also repeats the run under the same exported overrides.
+3. `fallback-authority` — the v1.2.5 paid-route fallback contract, run normally
+   and again under the same exported overrides.
 
 The `archive` job remains manual. It covers historical release-era, audit-probe
 and superseded version-specific modules; see the coverage map in

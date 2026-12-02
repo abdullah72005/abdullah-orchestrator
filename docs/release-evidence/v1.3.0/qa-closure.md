@@ -37,3 +37,16 @@ Status values: **Fixed** (code plus a regression or mock fixture),
 | P3 legacy evidence acknowledgement | Fixed | Historical audit meaning with `certifies_current_evidence=false` |
 | P3 single-batch short circuit | Already satisfied | Fast path still requires passed verification, completed review, per-batch reference and final evidence; recovered decisions without preceding final checks pause |
 | Stale host-fallback regression | Fixed | Cosmetic route equivalence and stale display regressions in `test_v13_ws4_transport`/existing route suites |
+
+## Correction 02
+
+| Finding | Disposition | Evidence / remaining limit |
+|---|---|---|
+| 1. Identity stable through the signal | Fixed | `pidfd_open` + `pidfd_send_signal`; PID+start-time revalidated through the handle before delivery; descendant identities captured in one scan; `PermissionError` ≠ vanished; guard/escaped cleanup and `_terminate_pids` use the same boundary; `test_b02_r01_pidfd` (11 tests) |
+| 2. Corrupt lease recovery proof | Fixed | Checkout-scoped custody scan across registry/audit/run history; every plausible owner must be provably inactive; unknown ownership blocks; 0600 backup fsynced and digest-verified before unlink; `test_b02_r01_lease_recovery` (6 tests) |
+| 3. Projection ignore rules and containment | Fixed | Selection from `git ls-files --cached --others --exclude-standard` with ignore-aware fail-closed fallback; 0700 root/0400 files created privately; digest-bound evidence by role; compacted launch keeps projection PWD; non-confined read-only adapters refuse preflight; `test_b02_r01_projection_boundary` (11 tests) |
+| 4. Docker attempt/container binding | Fixed | Pre-spawn refusal of `--rm`/`--detach`; injected unique attempt label; exact labelled container for `run`; `exec` honours `--index` and holds the target; observation uses the admitted binary/context/env; docs updated; `test_b02_r01_docker_binding` (15 tests) |
+| 5. MCP cancellation | Fixed | Control records carry the admitted attempt id; stale records cannot pause a new attempt; explicit run-wide interrupt preserved; nonempty JSON-RPC batches handled for every advertised revision; `test_b02_r01_cancel_control` (7 tests) |
+| 6. Codex registration merge | Fixed (fixture-level) | Only installer-owned keys/env entries change; other table keys and other servers preserved; failed write/reload restores prior bytes unless concurrently changed; unverifiable representation returns manual fallback; `test_b02_r01_codex_merge` (6 tests). Live Codex CLI acceptance remains unverified |
+| 7. Fallback authority in required CI | Fixed | Lifecycle-status gate removed from `_pending_fallback_route` and equivalent decisions; archived 15-test module green and required in `fallback-authority` CI; 7 status-independent cases in default discovery; coverage map names assertions; `test_v125_fallback_authority` (15) + `test_b02_r01_fallback_authority` (7) |
+| 8. Resume on exhausted boundary | Fixed | `retry_boundary_blocker` reused under the resume lock; refusal returns `ok: false` with reason/next action and leaves state/reason intact; CLI exits 2; approved resolution or material boundary change continues with remaining budget; `test_b01_r01_retry` (10 tests) |

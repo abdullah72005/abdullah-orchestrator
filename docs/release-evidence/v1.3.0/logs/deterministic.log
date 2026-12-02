@@ -51,7 +51,9 @@ test_abrupt_exit_without_completion_is_reconciled_then_one_retry (test_b01_r01_r
 test_deterministic_refusal_does_not_become_a_resume_loop (test_b01_r01_retry.RetryRecoveryTests) ... ok
 test_existing_correction_budget_is_not_reset (test_b01_r01_retry.RetryRecoveryTests) ... ok
 test_lost_result_with_durable_completion_is_recovered_without_call (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_material_boundary_change_permits_resume_with_remaining_budget (test_b01_r01_retry.RetryRecoveryTests) ... ok
 test_no_active_job_pending_record_is_unresolved_not_stranded (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_resume_refusal_agrees_with_status_and_sets_cli_exit (test_b01_r01_retry.RetryRecoveryTests) ... ok
 test_stage_dispatches_once_and_closes_the_reservation (test_b01_r01_retry.RetryRecoveryTests) ... ok
 test_status_uses_typed_source_evidence_not_pause_prose (test_b01_r01_retry.RetryRecoveryTests) ... ok
 test_two_attempt_ceiling_and_real_operator_resolution (test_b01_r01_retry.RetryRecoveryTests) ... ok
@@ -62,6 +64,69 @@ test_automatic_routine_proposal_is_not_authority (test_b01_r01_verification.Poli
 test_hard_denied_categories_survive_every_relaxation (test_b01_r01_verification.PolicyAdmissionTests) ... ok
 test_legacy_acknowledgement_and_wide_config_regex_cannot_admit (test_b01_r01_verification.PolicyAdmissionTests) ... ok
 test_valid_exact_operator_exception_allows_and_stale_ones_do_not (test_b01_r01_verification.PolicyAdmissionTests) ... ok
+test_attempt_bound_record_is_consumed_only_by_its_owner (test_b02_r01_cancel_control.AttemptBoundCancelControlTests) ... ok
+test_emergency_stop_rechecks_under_the_run_lock (test_b02_r01_cancel_control.AttemptBoundCancelControlTests) ... ok
+test_explicit_run_wide_interrupt_still_pauses_every_attempt (test_b02_r01_cancel_control.AttemptBoundCancelControlTests) ... ok
+test_replacement_attempt_never_consumes_the_old_cancellation (test_b02_r01_cancel_control.AttemptBoundCancelControlTests) ... ok
+test_batch_framing_under_every_advertised_revision (test_b02_r01_cancel_control.McpBatchFramingTests) ... ok
+test_empty_batch_is_invalid_and_all_notification_batch_is_silent (test_b02_r01_cancel_control.McpBatchFramingTests) ... ok
+test_malformed_batch_elements_do_not_contaminate_valid_siblings (test_b02_r01_cancel_control.McpBatchFramingTests) ... ok
+test_concurrent_edit_is_not_clobbered_by_rollback (test_b02_r01_codex_merge.CodexMergeTests) ... ok
+test_env_subtable_and_multiline_args_are_merged_not_replaced (test_b02_r01_codex_merge.CodexMergeTests) ... ok
+test_failed_reload_restores_prior_bytes_and_keeps_backup (test_b02_r01_codex_merge.CodexMergeTests) ... ok
+test_failed_write_after_add_removes_the_added_table (test_b02_r01_codex_merge.CodexMergeTests) ... ok
+test_repair_preserves_tool_policy_extra_env_and_other_servers (test_b02_r01_codex_merge.CodexMergeTests) ... ok
+test_unverifiable_representation_returns_manual_without_claiming_success (test_b02_r01_codex_merge.CodexMergeTests) ... ok
+test_exec_binds_the_indexed_container_and_its_mount (test_b02_r01_docker_binding.ComposeExecBindingTests) ... ok
+test_exec_container_is_reverified_after_the_check (test_b02_r01_docker_binding.ComposeExecBindingTests) ... ok
+test_exec_ignores_leftover_one_off_containers (test_b02_r01_docker_binding.ComposeExecBindingTests) ... ok
+test_exec_index_equals_form_and_default (test_b02_r01_docker_binding.ComposeExecBindingTests) ... ok
+test_exec_refuses_when_the_index_cannot_be_resolved (test_b02_r01_docker_binding.ComposeExecBindingTests) ... ok
+test_exec_without_container_number_labels_is_refused_when_ambiguous (test_b02_r01_docker_binding.ComposeExecBindingTests) ... ok
+test_mismatched_project_context_is_refused_before_spawn (test_b02_r01_docker_binding.ComposeRunBindingTests) ... ok
+test_observation_uses_execution_binary_not_ambient_docker (test_b02_r01_docker_binding.ComposeRunBindingTests) ... ok
+test_single_new_unrelated_container_is_refused_without_attempt_label (test_b02_r01_docker_binding.ComposeRunBindingTests) ... ok
+test_source_mount_of_another_checkout_is_refused (test_b02_r01_docker_binding.ComposeRunBindingTests) ... ok
+test_unattestable_run_options_are_refused_before_any_docker_probe (test_b02_r01_docker_binding.ComposeRunBindingTests) ... ok
+test_valid_run_is_bound_to_attempt_label_image_and_mounts (test_b02_r01_docker_binding.ComposeRunBindingTests) ... ok
+test_accepted_proof_requires_the_executed_argv_and_attempt_binding (test_b02_r01_docker_binding.DockerAcceptanceBindingTests) ... ok
+test_execution_bound_proof_is_accepted (test_b02_r01_docker_binding.DockerAcceptanceBindingTests) ... ok
+test_compose_run_rm_is_refused_before_the_check_is_started (test_b02_r01_docker_binding.RunChecksBeforeSpawnTests) ... ok
+test_a_reviewer_approval_without_a_saved_slot_still_blocks (test_b02_r01_fallback_authority.LeftoverApprovalDoesNotCreateANewRole) ... ok
+test_an_unused_explorer_approval_adds_no_blocking_role (test_b02_r01_fallback_authority.LeftoverApprovalDoesNotCreateANewRole) ... ok
+test_a_recorded_approval_satisfies_the_old_prerequisite (test_b02_r01_fallback_authority.RecordedRequirementIsReevaluatedFromAuthority) ... ok
+test_the_next_prerequisite_is_the_exact_fallback_grant (test_b02_r01_fallback_authority.RecordedRequirementIsReevaluatedFromAuthority) ... ok
+test_a_paused_run_still_selects_its_exact_saved_fallback (test_b02_r01_fallback_authority.SavedWorkerFallbackSelection) ... ok
+test_a_recorded_host_approval_is_selected_at_the_same_paused_boundary (test_b02_r01_fallback_authority.SavedWorkerFallbackSelection) ... ok
+test_an_earlier_fallback_binding_is_rejected_by_generation (test_b02_r01_fallback_authority.SavedWorkerFallbackSelection) ... ok
+test_changed_registry_generation_refuses_and_keeps_bytes (test_b02_r01_lease_recovery.CorruptLeaseRecoveryProof) ... ok
+test_competing_live_owner_refuses_and_preserves_bytes (test_b02_r01_lease_recovery.CorruptLeaseRecoveryProof) ... ok
+test_corrupt_registry_without_independent_owner_proof_refuses (test_b02_r01_lease_recovery.CorruptLeaseRecoveryProof) ... ok
+test_dead_identity_from_durable_history_proves_absent_state (test_b02_r01_lease_recovery.CorruptLeaseRecoveryProof) ... ok
+test_known_inactive_owner_on_the_checkout_can_recover (test_b02_r01_lease_recovery.CorruptLeaseRecoveryProof) ... ok
+test_unreadable_sibling_owner_state_is_not_treated_as_absent (test_b02_r01_lease_recovery.CorruptLeaseRecoveryProof) ... ok
+test_denied_signal_keeps_run_uncertain_and_process_reachable (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_descendant_identity_is_captured_with_its_start_time (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_missing_pidfd_allows_only_retained_child_custody (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_missing_pidfd_and_unproven_custody_refuses_to_signal (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_owned_child_is_signalled_through_a_pidfd_handle (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_permission_error_is_not_proof_the_target_vanished (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_reassignment_between_handle_open_and_send_is_refused (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_reassignment_between_signal_rounds_is_never_signalled (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_reassignment_during_descendant_capture_is_never_signalled (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_signal_is_delivered_through_the_handle_not_the_numeric_pid (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_terminate_pids_routes_through_the_custody_boundary (test_b02_r01_pidfd.PidfdSignalCustody) ... ok
+test_only_a_confined_adapter_is_allowed_for_read_only_roles (test_b02_r01_projection_boundary.AdapterConfinementTests) ... ok
+test_compacted_launch_keeps_the_projection_context (test_b02_r01_projection_boundary.CompactedDispatchBoundaryTests) ... ok
+test_ordinary_launch_uses_the_projection_context (test_b02_r01_projection_boundary.CompactedDispatchBoundaryTests) ... ok
+test_dispatch_context_helpers_read_back_the_projection (test_b02_r01_projection_boundary.FallbackRefusalTests) ... ok
+test_dispatch_refuses_before_launch_or_projection (test_b02_r01_projection_boundary.FallbackRefusalTests) ... ok
+test_preflight_blocks_an_unconfined_read_only_fallback (test_b02_r01_projection_boundary.FallbackRefusalTests) ... ok
+test_ignored_content_is_excluded_and_allowed_source_survives (test_b02_r01_projection_boundary.GitSelectionTests) ... ok
+test_projection_root_and_contents_are_private (test_b02_r01_projection_boundary.GitSelectionTests) ... ok
+test_review_evidence_is_present_and_digest_bound (test_b02_r01_projection_boundary.GitSelectionTests) ... ok
+test_safe_walk_applies_ignore_rules_and_keeps_allowed_source (test_b02_r01_projection_boundary.GitUnavailableFallbackTests) ... ok
+test_unreadable_ignore_rules_fail_closed (test_b02_r01_projection_boundary.GitUnavailableFallbackTests) ... ok
 test_checkout_conflict_refused_across_entry_points (test_batch1_corrections.Batch1Corrections) ... ok
 test_checkout_recover_refusals (test_batch1_corrections.Batch1Corrections) ... ok
 test_checkout_recover_releases_final_owner_and_orphan (test_batch1_corrections.Batch1Corrections) ... ok
@@ -478,10 +543,10 @@ test_route_observation_and_config_drift_are_detected (test_v31_worker_routes.Wor
 test_subscription_grant_is_one_shot_even_when_the_attempt_fails (test_v31_worker_routes.WorkerRouteTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 475 tests in 896.313s
+Ran 540 tests in 949.525s
 
 OK (skipped=7)
 Explorer reconciled incomplete; inspect its log and descendants before a new request
 Explorer reconciled incomplete; inspect its log and descendants before a new request
 Explorer reconciled incomplete; inspect its log and descendants before a new request
-wall=901.91
+wall=951.52

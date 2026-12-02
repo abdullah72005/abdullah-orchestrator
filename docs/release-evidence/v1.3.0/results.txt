@@ -5,21 +5,21 @@ Branch:   v1.3-qa-remediation
 Platform: Ubuntu 22.04 (WSL2), Python 3.10.12, git 2.34.1
 Host:     WSL2, 4 logical CPUs; bounded-parallel request fell back to serial
 
-TESTED REVISION (final integrated correction)
-  commit: 82fda2e2d051cdf80724fbe0d5972126657ead2b
-  tree:   f791f8f6d05822bbc7317b5b19ab9acfe14ba681
+TESTED REVISION (correction 02 integrated)
+  commit: 46d9528
+  tree:   76165a911a6874c3c31f3cde77ed99c562168f74
   state:  clean tracked worktree; the 21 pre-existing v1.2.x handoff files are
-          present untracked, and this batch's untracked fix-b01-r01.md remains
+          present untracked, and both batch correction briefs remain untracked
   The evidence commit after this one adds only docs/release-evidence files and
   documentation notes; scripts/, tests/ and .github/ at final HEAD are
   byte-identical to the tested tree above.
 
 REQUIRED GATE 1 — deterministic discovery
   command: python3 -m unittest discover -s scripts/tests -v
-  result:  Ran 475 tests in 896.313s
+  result:  Ran 540 tests in 949.525s
   status:  OK (skipped=7)
   exit:    0
-  wall:    901.91s
+  wall:    951.52s
   raw log: logs/deterministic.log
 
 REQUIRED GATE 2 — restored correction/reconnect/quiet coverage
@@ -29,30 +29,42 @@ REQUIRED GATE 2 — restored correction/reconnect/quiet coverage
              test_v124_controlling_chat.ControllingChatLifecycleTests \
              test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
              test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
-  result:  Ran 6 tests in 235.014s
+  result:  Ran 6 tests in 253.504s
   status:  OK (skipped=0)
   exit:    0
-  wall:    235.61s
+  wall:    254.18s
   raw log: logs/restored.log
+
+REQUIRED GATE 3 — paid-route fallback authority (hermetic)
+  command: PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
+             python3 -m unittest -v test_v125_fallback_authority
+  env:     ABDULLAH_STATE_DIR / ABDULLAH_CHECKOUT_REGISTRY /
+           ABDULLAH_CONFIG exported to disposable paths
+  result:  Ran 15 tests in 407.000s
+  status:  OK (skipped=0)
+  exit:    0
+  wall:    407.57s
+  raw log: logs/fallback.log
+  An earlier non-hermetic run on this correction was also green
+  (15 tests, 420.0 s); the CI job runs the module twice.
 
 FOCUSED CHECKS
   test_v121_parallel_writers + ProgressOrderingTests (restored full set):
-    26 tests in 104.415s, OK, exit 0, wall 104.86s
+    26 tests in 106.662s, OK, exit 0, wall 107.15s
     raw log: logs/focused.log
   test_parallel_test_runner + test_structured_output_schemas (restored full sets):
-    55 tests in 7.821s, OK, exit 0
+    55 tests in 7.227s, OK, exit 0
     raw log: logs/restored-modules.log
   compileall -q scripts: exit 0
     raw log: logs/compile.log
 
 HERMETIC CHECKS WITH EXPORTED OVERRIDES
-  export ABDULLAH_STATE_DIR=... ABDULLAH_CHECKOUT_REGISTRY=... ABDULLAH_CONFIG=...
   deterministic: python3 -m unittest discover -s scripts/tests -p test_orchestrator.py
-    14 tests in 28.765s, OK, skipped=0, exit 0
+    14 tests in 28.733s, OK, skipped=0, exit 0
   deterministic: python3 -m unittest discover -s scripts/tests -p test_batch1_corrections.py
-    16 tests in 13.551s, OK, skipped=0, exit 0
+    16 tests in 13.122s, OK, skipped=0, exit 0
   restored: same four selectors as gate 2
-    6 tests in 265.532s, OK, skipped=0, exit 0, wall 266.11s
+    6 tests in 252.993s, OK, skipped=0, exit 0, wall 253.60s
   raw logs: logs/hermetic-orchestrator.log, logs/hermetic-batch1.log,
             logs/hermetic-restored.log
 
@@ -62,11 +74,11 @@ BOUNDED-PARALLEL RUN (recorded separately, honestly serial)
   requested workers: 2
   admitted workers:  1
   reason: serial fallback — Windows host-memory headroom is unavailable under WSL
-  result: 25 unique tests (475 discovery entries), ran=25, failures=0,
+  result: 25 unique tests (540 discovery entries), ran=25, failures=0,
           errors=0, skipped=0, exit 0
-  wall: 117.93s
-  evidence: local diagnostics (checkout dirty from the retained untracked
-            handoff files); not reusable release evidence
+  wall: 105.80s
+  evidence: local diagnostics (checkout dirty from retained untracked handoffs);
+            not reusable release evidence
   raw log: logs/parallel-attempt.log
   A true two-worker run was not admitted on this host and is an open limit.
   A separate, genuinely serial run of the same module is part of gate 1.
@@ -75,30 +87,29 @@ WHITESPACE / BASELINE DIFF
   command: git diff --check 564ce71..HEAD
   result: clean, exit 0
   raw log: logs/diff-check.log
-  The pre-correction failure at .github/workflows/tests.yml:75 was the
-  trailing blank line at EOF; it is removed.
 
 HANDOFF SCOPE
-  The 21 pre-existing v1.2.2/v1.2.4/v1.2.5 handoff files staged by 6dd7dac are
-  untracked from the release change (git rm --cached, no history rewrite) and
-  remain on disk as user work. Proof: all 21 files were restored to the
-  worktree and re-hashed against their e9682c4 blobs (21/21 matched), and
-  `git ls-files` returns none of them. This batch's own brief,
-  v1.3-qa-remediation/batch-01.md, stays tracked.
+  The 21 pre-existing v1.2.2/v1.2.4/v1.2.5 handoff files remain on disk as user
+  work and untracked (`git ls-files` returns 0). Their content is preserved in
+  the candidate branch's intermediate commits: `6dd7dac` tracks all 21 and
+  `b306907` untracks them without deleting content. This batch's own brief
+  stays tracked; both correction briefs remain untracked review artifacts.
 
-FAILURES TRACED DURING THIS CORRECTION
-  An earlier full run on the integrated tree (475 tests) failed three cases:
-  the smoke source-mutation probe was no longer admitted (the exact run-scoped
-  grant list did not recognize its `from pathlib import Path` probe), and two
-  escaped-child stage-invariant cases inherited the prior case's unresolved
-  dispatched retry attempt. Both were fixture assumptions, not production
-  behavior: the production classifier is unchanged, and an unresolved
-  ownership attempt correctly blocks the next dispatch until reconciliation.
-  The fixtures were corrected (exact probe grant; clear the retry ledger when a
-  subtest models a fresh run). The 475-test run above is the clean confirmation.
+FAILURES TRACED DURING CORRECTION 02
+  Three integration seams surfaced only in the final combined tree and were
+  fixture expectations, not production regressions:
+  1. The required fallback module and two grant-contention cases dispatch a
+     Codex read-only reviewer/explorer. Finding 3 now refuses that adapter
+     before dispatch; those fixtures isolate the grant/ledger assertion and
+     admit the route explicitly. Confinement keeps its own required tests.
+  2. The crash-before-identity test patched the old `control()` helper; the
+     check poll now uses the attempt-bound `_run_cancel_action`. The patch
+     target was retargeted; behaviour is unchanged.
+  The 540-test run above is the clean confirmation.
 
 LIMITS
   GitHub-hosted CI was not executed here; the workflow commands above were run
   on the WSL host. Live paid routes, deployment, real Docker pulls, live host
   binaries (Codex, Claude Code, Antigravity), Windows desktop, DrvFs journal
-  semantics and host-mediated MCP elicitation were not run.
+  semantics and host-mediated MCP elicitation were not run. Codex registration
+  merge/rollback is fixture-tested only; live client acceptance is unverified.
