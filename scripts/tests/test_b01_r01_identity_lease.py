@@ -64,11 +64,16 @@ class SignalIdentityCustody(unittest.TestCase):
                 table.pop(5004, None)
             # 5002 is a replacement: it must never be signalled.
 
+        def fake_signal(identity, sig, **_kwargs):
+            fake_kill(identity["pid"], sig)
+            return "signalled"
+
         job = {"pid": 5001, "pid_start": 100, "pgid": 5001, "sid": 5001,
                "boot_id": orc._boot_identity()}
         with patch.object(orc, "_all_process_stats", side_effect=fake_all), \
                 patch.object(orc, "process_stat", side_effect=fake_stat), \
-                patch.object(orc.os, "kill", side_effect=fake_kill):
+                patch.object(orc, "_deliver_verified_signal",
+                             side_effect=fake_signal):
             result = orc.terminate_identity(job, grace=0.2)
 
         self.assertNotIn((5002, signal.SIGTERM), calls)

@@ -6929,34 +6929,185 @@ def _tracked_liveness(identities):
     return live, replaced, vanished
 
 
+def _verify_process_identity(pid, expected_start):
+    """Re-read /proc and compare the exact (pid, starttime) identity."""
+    stat = process_stat(pid)
+    if not stat:
+        return None, "vanished"
+    if expected_start is not None:
+        try:
+            if int(stat.get("starttime")) != int(expected_start):
+                return stat, "replaced"
+        except (TypeError, ValueError):
+            return stat, "invalid_identity"
+    if stat.get("state") in {"Z", "X", "x"}:
+        return stat, "vanished"
+    return stat, None
+
+
+def _pidfd_capability():
+    """Return the pidfd open/send callables, or (None, None) if unavailable."""
+    opener = getattr(os, "pidfd_open", None)
+    sender = getattr(signal, "pidfd_send_signal", None)
+    if not callable(opener) or not callable(sender):
+        return None, None
+    return opener, sender
+
+
+def _open_process_handle(pid):
+    """Open a pidfd that pins this exact process, or return a typed reason.
+
+    A pidfd is bound to the process it was opened for, so the PID can be
+    reused after it exists without redirecting a later signal.  ``unavailable``
+    means the kernel/API cannot provide that guarantee; callers must not treat
+    it as proof the process vanished.
+    """
+    opener, _sender = _pidfd_capability()
+    if opener is None:
+        return None, "unavailable"
+    try:
+        return int(opener(int(pid), 0)), None
+    except ProcessLookupError:
+        return None, "vanished"
+    except PermissionError:
+        # The process exists but this caller may not open a handle for it.
+        return None, "denied"
+    except OSError as exc:
+        if exc.errno in {errno.ENOSYS, errno.EINVAL}:
+            return None, "unavailable"
+        if exc.errno == errno.ESRCH:
+            return None, "vanished"
+        return None, "uncertain"
+
+
+def _close_process_handle(fd):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _send_signal_handle(pid, sig, fd):
+    """Deliver one signal through an already-open, identity-pinned handle."""
+    _opener, sender = _pidfd_capability()
+    if sender is None:
+        raise OSError(errno.ENOSYS, "pidfd_send_signal unavailable")
+    sender(fd, int(sig))
+
+
+def _deliver_verified_signal(identity, sig, *, custody="enumerated"):
+    """Validate an identity against a held handle, then signal through it.
+
+    Returns one of ``signalled``, ``vanished``, ``replaced``, ``denied`` or
+    ``identity_uncertain``.  A signal is never sent on an unproven target; the
+    only PID-based fallback is a process whose custody is already established
+    by an unreaped ``Popen`` child, for kernels without pidfd support.
+    """
+    try:
+        pid = int(identity["pid"])
+        expected = identity.get("pid_start", identity.get("starttime"))
+        if expected is not None:
+            expected = int(expected)
+    except (KeyError, TypeError, ValueError):
+        return "invalid_identity"
+    if expected is None and custody != "retained_child":
+        return "invalid_identity"
+    fd, open_status = _open_process_handle(pid)
+    if fd is not None:
+        try:
+            # The fd pins the process that existed at open time.  Re-read the
+            # identity after opening: a PID already reassigned is refused even
+            # though the fd is valid, and delivery still targets the pinned
+            # process so it cannot reach a replacement.
+            _stat, status = _verify_process_identity(pid, expected)
+            if status:
+                return status
+            try:
+                _send_signal_handle(pid, sig, fd)
+            except ProcessLookupError:
+                return "vanished"
+            except PermissionError:
+                # Still present; the signal was refused.  Never "vanished".
+                return "denied"
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    return "vanished"
+                if exc.errno in {errno.EPERM, errno.EACCES}:
+                    return "denied"
+                return "identity_uncertain"
+            return "signalled"
+        finally:
+            _close_process_handle(fd)
+    if open_status == "vanished":
+        # os.pidfd_open says ESRCH.  Re-read once: a still-matching /proc entry
+        # is contradictory (or synthetic) and must fail closed, not be signalled.
+        _stat, status = _verify_process_identity(pid, expected)
+        if status in {"vanished", "replaced"}:
+            return status
+        return "identity_uncertain"
+    if open_status == "denied":
+        return "denied"
+    if open_status == "unavailable" and custody == "retained_child":
+        # Popen keeps the child unreaped, so its PID cannot be reused while
+        # poll() is None.  This is the only alternate path whose custody is
+        # already proven by the caller.
+        _stat, status = _verify_process_identity(pid, expected)
+        if status:
+            return status
+        try:
+            os.kill(pid, int(sig))
+        except ProcessLookupError:
+            return "vanished"
+        except PermissionError:
+            return "denied"
+        except OSError:
+            return "identity_uncertain"
+        return "signalled"
+    return "identity_uncertain"
+
+
 def _signal_identities(identities, sig):
     """Signal only identities still matching their captured start time.
 
-    The start time is re-read immediately before every ``os.kill`` so a PID
-    reassigned after enumeration (between signal rounds or between the final
-    stop proof and the signal) is reported replaced and left untouched.
+    Each candidate is validated twice: once at enumeration re-check and once
+    against a pidfd opened for that same process.  Delivery only happens
+    through the handle, so a PID reassigned between validation and sending
+    cannot receive the signal.  A permission denial is reported as ``denied``
+    and never as proof that the target vanished.
     """
-    signalled, replaced, vanished = [], [], []
+    signalled, replaced, vanished, denied, uncertain = [], [], [], [], []
     for identity in identities:
-        stat = process_stat(identity["pid"])
-        if not stat:
-            vanished.append(identity["pid"])
-            continue
-        if stat.get("starttime") != identity["pid_start"]:
+        stat, status = _verify_process_identity(
+            identity["pid"], identity.get("pid_start"))
+        if status == "replaced":
             replaced.append({"pid": identity["pid"],
                              "expected_start": identity["pid_start"],
-                             "observed_start": stat.get("starttime")})
+                             "observed_start": (stat or {}).get("starttime")})
             continue
-        if stat.get("state") in {"Z", "X", "x"}:
+        if status == "vanished":
             vanished.append(identity["pid"])
             continue
-        try:
-            os.kill(identity["pid"], sig)
+        if status:
+            uncertain.append({"pid": identity["pid"], "reason": status})
+            continue
+        result = _deliver_verified_signal(identity, sig)
+        if result == "signalled":
             signalled.append(identity["pid"])
-        except OSError:
+        elif result == "replaced":
+            _stat, _status = _verify_process_identity(
+                identity["pid"], identity["pid_start"])
+            replaced.append({"pid": identity["pid"],
+                             "expected_start": identity["pid_start"],
+                             "observed_start": (_stat or {}).get("starttime")})
+        elif result == "vanished":
             vanished.append(identity["pid"])
+        elif result == "denied":
+            denied.append(identity["pid"])
+        else:
+            uncertain.append({"pid": identity["pid"], "reason": result})
     return {"signalled": signalled, "replaced": replaced,
-            "vanished": vanished}
+            "vanished": vanished, "denied": denied,
+            "uncertain": uncertain}
 
 
 def _kill_owned_process(proc, record=None, sig=signal.SIGKILL):
@@ -6983,29 +7134,48 @@ def _kill_owned_process(proc, record=None, sig=signal.SIGKILL):
         return {"sent": False, "reason": "process_missing"}
     if start is not None and stat.get("starttime") != start:
         return {"sent": False, "reason": "identity_uncertain"}
-    try:
-        os.kill(proc.pid, sig)
-    except OSError as exc:
-        return {"sent": False, "reason": exc.__class__.__name__}
-    return {"sent": True, "reason": "sigkill", "pid": proc.pid}
+    status = _deliver_verified_signal(
+        {"pid": proc.pid, "pid_start": start}, sig, custody="retained_child")
+    if status == "signalled":
+        return {"sent": True, "reason": "sigkill", "pid": proc.pid}
+    if status == "denied":
+        return {"sent": False, "reason": "permission_denied"}
+    if status in {"vanished"}:
+        return {"sent": False, "reason": "process_missing"}
+    return {"sent": False, "reason": "identity_uncertain"}
 
 
-def _descendant_pids(pid):
-    """Record descendants before killing the parent (catches setsid escapees)."""
+def _descendant_identities(pid):
+    """Capture (pid, starttime) for descendants in one coherent /proc scan.
+
+    The ownership chain and each target's start time come from the same
+    snapshot, so a descendant cannot be recorded as a bare PID and later
+    signalled after that PID is recycled.
+    """
     if not pid:
-        return set()
-    children = {}
-    for stat in _all_process_stats():
+        return []
+    stats = _all_process_stats()
+    children, by_pid = {}, {}
+    for stat in stats:
+        by_pid[stat["pid"]] = stat
         children.setdefault(stat["ppid"], []).append(stat["pid"])
-    found = set()
+    found = {}
     stack = [int(pid)]
     while stack:
         current = stack.pop()
         for child in children.get(current, []):
-            if child not in found:
-                found.add(child)
-                stack.append(child)
-    return found
+            if child in found:
+                continue
+            stat = by_pid.get(child)
+            if stat and stat.get("state") not in {"Z", "X", "x"}:
+                found[child] = {"pid": child, "pid_start": stat["starttime"]}
+            stack.append(child)
+    return [found[item] for item in sorted(found)]
+
+
+def _descendant_pids(pid):
+    """Record descendants before killing the parent (catches setsid escapees)."""
+    return {item["pid"] for item in _descendant_identities(pid)}
 
 
 def _live_extra(pids):
@@ -7099,24 +7269,37 @@ def terminate_identity(job, grace=8):
     # a PID reused by an unrelated process is never signalled or reported as an
     # owned survivor.
     tracked = _capture_identities(
-        list(_owner_members(owner)) + _live_extra(_descendant_pids(owner["pid"])))
+        list(_owner_members(owner)) + _descendant_identities(owner["pid"]))
     rounds = []
     replaced = {}
+    denied = {}
+    uncertain = {}
+
+    def capture_members():
+        known = {item["pid"] for item in tracked}
+        # Descendants are captured with their start times in one scan; owner
+        # members are re-enumerated so newly forked children are also tracked.
+        for identity in _capture_identities(
+                list(_owner_members(owner))
+                + _descendant_identities(owner["pid"])):
+            if identity["pid"] not in known:
+                tracked.append(identity)
+                known.add(identity["pid"])
 
     def refresh_tracked():
         if not _owner_alive(owner_identity):
             return
-        known = {item["pid"] for item in tracked}
-        for identity in _capture_identities(_owner_members(owner)):
-            if identity["pid"] not in known:
-                tracked.append(identity)
-                known.add(identity["pid"])
+        capture_members()
 
     def signal_round(sig):
         refresh_tracked()
         result = _signal_identities(tracked, sig)
         for item in result["replaced"]:
             replaced[item["pid"]] = item
+        for pid in result.get("denied", []):
+            denied[pid] = {"pid": pid, "reason": "signal_denied"}
+        for item in result.get("uncertain", []):
+            uncertain[item["pid"]] = item
         rounds.append({"signal": int(sig), **result})
         return result
 
@@ -7151,9 +7334,12 @@ def terminate_identity(job, grace=8):
     remaining_pids = [stat["pid"] for stat in final_live]
     signalled = sorted({pid for item in rounds for pid in item["signalled"]})
     replaced_pids = sorted(replaced)
+    denied_pids = sorted(denied)
+    uncertain_pids = sorted(uncertain)
     # A reused PID proves the original process exited, but it also makes the
     # stop proof ambiguous.  Fail closed with a typed uncertain result rather
-    # than claiming a live owned execution was stopped.
+    # than claiming a live owned execution was stopped.  A permission denial
+    # is not evidence of vanishing; only the final liveness proof may clear it.
     stopped = (not _owner_alive(owner_identity) and not final_live
                and not replaced_pids)
     method = "sigterm_sigkill"
@@ -7161,10 +7347,18 @@ def terminate_identity(job, grace=8):
     if replaced_pids:
         method = "identity_uncertain"
         reason = "target_replaced"
+    elif not stopped and denied_pids:
+        method = "identity_uncertain"
+        reason = "signal_denied"
+    elif not stopped and uncertain_pids:
+        method = "identity_uncertain"
+        reason = "identity_unproven"
     return {"stopped": stopped,
             "remaining": remaining_pids,
             "replaced": replaced_pids,
             "replaced_detail": [replaced[pid] for pid in replaced_pids],
+            "denied": denied_pids,
+            "uncertain": [uncertain[pid] for pid in uncertain_pids],
             "zombies": [stat["pid"] for stat in _all_process_stats()
                         if stat["pid"] in {item["pid"] for item in tracked}
                         and stat["state"] in {"Z", "X", "x"}],
@@ -7190,6 +7384,8 @@ def _terminate_session_children(leader_pid, grace=2):
     tracked = _capture_identities(snapshot())
     rounds = []
     replaced = {}
+    denied = {}
+    uncertain = {}
 
     def signal_round(sig):
         known = {item["pid"] for item in tracked}
@@ -7200,6 +7396,10 @@ def _terminate_session_children(leader_pid, grace=2):
         result = _signal_identities(tracked, sig)
         for item in result["replaced"]:
             replaced[item["pid"]] = item
+        for pid in result.get("denied", []):
+            denied[pid] = {"pid": pid, "reason": "signal_denied"}
+        for item in result.get("uncertain", []):
+            uncertain[item["pid"]] = item
         rounds.append({"signal": int(sig), **result})
 
     signal_round(signal.SIGTERM)
@@ -7230,7 +7430,10 @@ def _terminate_session_children(leader_pid, grace=2):
     return {"clean": not final_live and not replaced,
             "tracked": sorted(item["pid"] for item in tracked),
             "remaining": [stat["pid"] for stat in final_live],
-            "replaced": sorted(replaced), "rounds": rounds,
+            "replaced": sorted(replaced),
+            "denied": sorted(denied),
+            "uncertain": [uncertain[pid] for pid in sorted(uncertain)],
+            "rounds": rounds,
             "scope": "guard session"}
 
 
@@ -15771,30 +15974,41 @@ def _check_token_processes(token):
 
 
 def _terminate_pids(stats, grace=2):
-    """Signal already-corroborated process records; never used on markers alone."""
+    """Signal already-corroborated process records; never used on markers alone.
+
+    Every delivery goes through the pidfd custody boundary, so a PID reused
+    after corroboration is not signalled.  A permission denial is reported,
+    never counted as a stop.
+    """
     tracked = [{"pid": item["pid"], "pid_start": item.get("starttime") or item.get("pid_start")}
                for item in stats]
-    for identity in tracked:
-        if not _identity_alive(identity):
-            continue
-        try:
-            os.kill(identity["pid"], signal.SIGTERM)
-        except OSError:
-            pass
+    denied, uncertain = {}, {}
+
+    def signal_round(sig):
+        for identity in tracked:
+            if not _identity_alive(identity):
+                continue
+            status = _deliver_verified_signal(identity, sig)
+            if status == "denied":
+                denied[identity["pid"]] = {"pid": identity["pid"],
+                                           "reason": "signal_denied"}
+            elif status not in {"signalled", "vanished", "replaced"}:
+                uncertain[identity["pid"]] = {"pid": identity["pid"],
+                                              "reason": status}
+
+    signal_round(signal.SIGTERM)
     deadline = time.monotonic() + max(0.1, grace)
     while time.monotonic() < deadline:
         if not any(_identity_alive(identity) for identity in tracked):
             break
         time.sleep(0.05)
-    for identity in tracked:
-        if _identity_alive(identity):
-            try:
-                os.kill(identity["pid"], signal.SIGKILL)
-            except OSError:
-                pass
+    signal_round(signal.SIGKILL)
     remaining = [identity for identity in tracked if _identity_alive(identity)]
     return {"tracked": tracked, "remaining": remaining,
-            "clean": not remaining, "scope": "same-user PID scan"}
+            "clean": not remaining,
+            "denied": [denied[pid] for pid in sorted(denied)],
+            "uncertain": [uncertain[pid] for pid in sorted(uncertain)],
+            "scope": "same-user PID scan"}
 
 
 def _corroborated_processes(stats, *, owner=None, evidence=None):
