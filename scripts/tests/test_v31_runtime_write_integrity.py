@@ -1,10 +1,12 @@
 """AOR31-02: ignored runtime inputs and symlinks are part of write detection."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -64,11 +66,16 @@ else:
 
 
 class RuntimeWriteIntegrityTests(unittest.TestCase):
-    setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
     def setUp(self):
         baseline.ControlTests.setUp(self)
+        self.pristine = copy.deepcopy(self.state)
+        # Model launch and guard polling use fixed intervals; the fake CLI is
+        # finite, so removing the sleeps only shortens the wait.
+        sleeper = patch.object(time, "sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
         bin_dir = self.root / "write-bin"
         bin_dir.mkdir()
         script = bin_dir / "fake_cli.py"
@@ -84,6 +91,10 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
         for name in ("FAKE_WRITE_MODE", "FAKE_WRITE_PATH", "FAKE_WRITE_TARGET"):
             os.environ.pop(name, None)
             self.addCleanup(lambda name=name: os.environ.pop(name, None))
+
+    def next_scenario(self):
+        self.state = copy.deepcopy(self.pristine)
+        orc.save(self.rundir, self.state)
 
     def dispatch(self, kind="plan"):
         return orc.call_model(
@@ -107,7 +118,8 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
             item.get("source", "") for item in job["source_mutation"]["paths"]))
         self.assertEqual((self.project / path).read_text(), expected_text)
 
-    def test_ignored_python_write_in_a_read_only_stage_is_refused(self):
+    def test_ignored_python_and_config_writes_are_refused(self):
+        # An ignored Python module is still a runtime input.
         self.ignored("ignored_helper.py")
         self.write("ignored_helper.py", "value = 7\n")
         before = orc.source_snapshot(self.project)
@@ -117,7 +129,8 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
         self.assert_refused_and_preserved("ignored_helper.py",
                                           "mutated by read-only stage\n")
 
-    def test_ignored_config_write_is_refused(self):
+        # So is an ignored ad-hoc config file.
+        self.next_scenario()
         self.ignored("runtime-settings.json")
         self.write("runtime-settings.json", '{"enabled": true}\n')
         os.environ.update({"FAKE_WRITE_MODE": "write",
@@ -125,7 +138,8 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
         self.assert_refused_and_preserved("runtime-settings.json",
                                           "mutated by read-only stage\n")
 
-    def test_in_project_symlink_target_only_edit_is_refused(self):
+    def test_symlinked_runtime_input_edits_are_refused(self):
+        # Editing the target of an in-project file symlink is a write.
         self.ignored("linked.py", "target.py")
         self.write("target.py", "value = 1\n")
         (self.project / "linked.py").symlink_to("target.py")
@@ -133,6 +147,15 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
                            "FAKE_WRITE_PATH": "target.py"})
         self.assert_refused_and_preserved("target.py",
                                           "mutated by read-only stage\n")
+
+        # Editing a file reached through a directory symlink is the same write.
+        self.next_scenario()
+        self.write("real_lib/mod.py", "value = 1\n")
+        (self.project / "lib").symlink_to("real_lib")
+        os.environ.update({"FAKE_WRITE_MODE": "write",
+                           "FAKE_WRITE_PATH": "real_lib/mod.py"})
+        with self.assertRaises(orc.SourceMutationError):
+            self.dispatch("plan")
 
     def test_symlink_retargeting_is_refused(self):
         self.ignored("linked.py", "one.py", "two.py")
@@ -145,14 +168,6 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
         with self.assertRaises(orc.SourceMutationError):
             self.dispatch("plan")
         self.assertEqual(os.readlink(self.project / "linked.py"), "two.py")
-
-    def test_directory_link_target_edit_is_refused(self):
-        self.write("real_lib/mod.py", "value = 1\n")
-        (self.project / "lib").symlink_to("real_lib")
-        os.environ.update({"FAKE_WRITE_MODE": "write",
-                           "FAKE_WRITE_PATH": "real_lib/mod.py"})
-        with self.assertRaises(orc.SourceMutationError):
-            self.dispatch("plan")
 
     def test_dangling_and_outside_links_are_unprovable_not_certified(self):
         (self.project / "dangling.py").symlink_to("missing-target.py")
@@ -184,7 +199,8 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
         polluted["configuration"] = {"changed": True}
         self.assertFalse(orc.source_mutation(before, polluted)["mutated"])
 
-    def test_old_projection_binding_is_invalidated_not_trusted(self):
+    def test_cached_and_legacy_bindings_are_revalidated(self):
+        # A binding recorded by the pre-projection formula is not trusted.
         snapshot = orc.source_snapshot(self.project)
         job_dir = self.rundir / "jobs" / "plan-old-binding"
         job_dir.mkdir(parents=True)
@@ -203,12 +219,12 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
         self.assertIn("recorded_binding_mismatch",
                       violation.diagnostics.get("reasons", []))
 
-    def test_cached_recovered_completion_replays_runtime_integrity(self):
+        # A recovered completion reruns runtime-write integrity before replay.
         self.ignored("ignored_helper.py")
         self.write("ignored_helper.py", "value = 7\n")
         before = orc.source_snapshot(self.project)
-        job_dir = self.rundir / "jobs" / "plan-cached"
-        job_dir.mkdir(parents=True)
+        cached_dir = self.rundir / "jobs" / "plan-cached"
+        cached_dir.mkdir(parents=True)
         (self.project / "ignored_helper.py").write_text("mutated\n")
         after = orc.source_snapshot(self.project)
         report = {"contract_version": 2, "status": "complete", "summary": "plan",
@@ -216,14 +232,14 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
                   "batches": [{"title": "b", "goal": "g", "acceptance": ["a"],
                                "checks": [[sys.executable, "-c", "pass"]],
                                "risk": "ordinary"}]}
-        orc.atomic_json(job_dir / "dispatch.json", {"kind": "plan",
-                                                    "source": before})
-        orc.atomic_json(job_dir / "completion.json",
+        orc.atomic_json(cached_dir / "dispatch.json", {"kind": "plan",
+                                                       "source": before})
+        orc.atomic_json(cached_dir / "completion.json",
                         {"final_snapshot": after})
-        orc.atomic_json(job_dir / "report.json", report)
+        orc.atomic_json(cached_dir / "report.json", report)
         self.state["completed_jobs"] = [{
             "id": "cached", "kind": "plan", "role": "architect",
-            "status": "complete", "path": str(job_dir),
+            "status": "complete", "path": str(cached_dir),
             "amendment_epoch": 0,
             "source_integrity": {
                 "dispatch_sha256": orc.source_write_sha(before),
@@ -232,7 +248,7 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
         with self.assertRaises(orc.SourceMutationError):
             orc.cached_job_report(self.rundir, self.state, "plan")
 
-    def test_acceptance_binding_sees_ignored_input_drift(self):
+    def test_acceptance_and_verification_boundaries_see_ignored_input_drift(self):
         self.ignored("ignored_helper.py")
         self.write("ignored_helper.py", "value = 7\n")
         snapshot = orc.source_snapshot(self.project)
@@ -254,10 +270,10 @@ class RuntimeWriteIntegrityTests(unittest.TestCase):
         (self.project / "ignored_helper.py").write_text("mutated\n")
         drift = orc.decision_binding_drift(binding, self.state, self.project)
         self.assertTrue(any("candidate source" in reason for reason in drift), drift)
+        # Restore the input so the check below is the only mutation it sees.
+        (self.project / "ignored_helper.py").write_text("value = 7\n")
 
-    def test_verification_boundary_detects_ignored_input_change(self):
-        self.ignored("ignored_helper.py")
-        self.write("ignored_helper.py", "value = 7\n")
+        # A check that mutates an ignored runtime input fails the boundary.
         batch = {"title": "b", "risk": "ordinary",
                  "checks": [[sys.executable, "-c",
                              "import pathlib; pathlib.Path('ignored_helper.py')"
