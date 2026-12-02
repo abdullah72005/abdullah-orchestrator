@@ -54,7 +54,9 @@ python3 docs/release-evidence/coordinator-desktop-v1.3.1/desktop_trial.py \
 The script prints a JSON summary. It writes `summary.json`, `env.sh`,
 `launch-mcp.sh`, `prompt-a.md`/`prompt-b.md`, the run ID and (Scenario B) the
 live Implementer attempt ID. For Scenario B it auto-releases the worker after
-`--release-after` seconds so repeated 20-second waits are observable.
+`--release-after` seconds so repeated 20-second waits are observable; if the
+transcript ends up with fewer than two pending waits, rerun with a larger
+value (for example `--release-after 140`).
 
 ## Step 2 — register the disposable MCP server (temporary)
 
@@ -171,6 +173,6 @@ Both scenarios were run at `898d2c1` through `codex exec` (Codex CLI
   `implementer-d4ed002b547f`.
 
 `check_trial.py` reported PASS (18 checks for Scenario A, 21 for Scenario B)
-for the CLI fixture runs. The supervisor file at `898d2c1` is identical to the
-current `deeec30` HEAD (test-only change afterwards). These confirm the fixture
-and verifier; they are **not** Desktop evidence.
+for the CLI fixture runs. `scripts/orchestrator.py` is unchanged from `898d2c1`
+through the final documentation commit (only tests and docs changed afterwards).
+These confirm the fixture and verifier; they are **not** Desktop evidence.
