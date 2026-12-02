@@ -87,6 +87,14 @@ coverage map is
 serial runner in CI; the opt-in parallel helper is a developer diagnostic, not
 the gate.
 
+On the tested candidate `0e0cfca9a2d510fbba8fff4e2d6ad9992fd0ec52` (tree
+`764f7944ddff5312ddbd5768063a675d765dd995`), Python 3.10.12 ran the
+deterministic suite as **409 tests in 512.7 s** (7 skips, exit 0) and the
+restored job as **6 tests in 134.3 s** (exit 0). The exported-override checks
+ran 14 orchestrator tests, 16 correction tests and the same 6 restored tests,
+all passing. Exact commands, raw logs and the serial-fallback record are in
+[release-evidence/v1.3.0/results.txt](release-evidence/v1.3.0/results.txt).
+
 **Reviewer packet proof (v1.2.2 repair).** `test_v122_reviewer_packet_proof.py`
 builds a disposable linked worktree, records a real writer delta, runs a
 representative three-check verification record, and exercises the effective

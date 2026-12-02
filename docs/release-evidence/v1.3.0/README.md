@@ -13,32 +13,45 @@
 This directory records the sanitized, durable evidence produced by the batch. It
 does not claim live production acceptance.
 
-## Evidence limits
+## The working gate
 
-The following were **not** run and are not implied by any result here:
+Tested revision: `0e0cfca9a2d510fbba8fff4e2d6ad9992fd0ec52` (tree
+`764f7944ddff5312ddbd5768063a675d765dd995`), Python 3.10.12 on WSL2. The
+409-test deterministic suite ran in 512.7 s and the 6-test restored job in
+134.3 s, both exit 0. This evidence commit adds only release-evidence files,
+their logs and a validation note; the code/test tree is unchanged.
 
-- paid provider routes, deployment or external mutation;
-- real Docker image pulls or a live Compose image identity check;
-- live Codex, Claude Code or Antigravity binary registration/smoke on this host;
-- Windows desktop acceptance;
-- DrvFs/9p journal-semantics testing;
-- host-mediated MCP elicitation (unsupported; the interactive terminal is the
-  only supported consent path).
+CI has two required jobs:
+
+1. `deterministic` — `python3 -m unittest discover -s scripts/tests` on Python
+   3.10, 3.12 and 3.13, followed by repeated hermetic checks with exported
+   `ABDULLAH_STATE_DIR`, `ABDULLAH_CHECKOUT_REGISTRY` and `ABDULLAH_CONFIG`
+   overrides.
+2. `restored` — the archived correction/reconnect lifecycle and quiet
+   Implementer cases that the v1.3 reduction removed from discovery. This job
+   also repeats the run under the same exported overrides.
+
+The `archive` job remains manual. It covers historical release-era, audit-probe
+and superseded version-specific modules; see the coverage map in
+[`scripts/tests/README.md`](../../../scripts/tests/README.md).
+
+The reduction restored the full pre-reduction test set for
+`test_v121_parallel_writers.py` (25 tests) and the complete
+`test_parallel_test_runner.py` (34 tests) and
+`test_structured_output_schemas.py` (21 tests) modules. The load-bearing
+archived exceptions run in the required `restored` job rather than only on
+manual dispatch.
 
 ## Required commands
 
 ```bash
 python3 -m compileall -q scripts
 python3 -m unittest discover -s scripts/tests -v
-python3 scripts/run_tests_parallel.py --parallel --timeout 3600
-```
-
-The default suite is 366 tests (~13 minutes serial). Historical modules live in
-`scripts/tests_archive/` and run only on demand:
-
-```bash
-PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
-  python3 -m unittest discover -s scripts/tests_archive -v
+PYTHONPATH=scripts:scripts/tests:scripts/tests_archive python3 -m unittest -v \
+  test_v121_combined_lifecycle.CombinedLifecycleTests \
+  test_v124_controlling_chat.ControllingChatLifecycleTests \
+  test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
+  test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
 ```
 
 Focused modules for the changed boundaries:
@@ -50,8 +63,43 @@ PYTHONPATH=scripts:scripts/tests python3 -m unittest \
   test_v13_ws5_mcp_release
 ```
 
-Results and raw log digests are recorded in `results.txt` and `SHA256SUMS.txt`
-when the final candidate is verified.
+The opt-in bounded parallel runner is a developer diagnostic, not the gate:
+
+```bash
+python3 scripts/run_tests_parallel.py --parallel --timeout 3600
+```
+
+On the maintainer WSL host the runner admits only a serial run because Windows
+host-memory headroom is unprovable. That serial result is reported as serial;
+no two-worker result is claimed.
+
+Results, exact tested revisions, commands, counts, exits, durations and skips
+are in [`results.txt`](results.txt). Sanitized raw logs are retained under
+[`logs/`](logs/). [`SHA256SUMS.txt`](SHA256SUMS.txt) covers the retained
+summary documents and logs.
+
+## Change scope
+
+The pre-existing v1.2.2, v1.2.4 and v1.2.5 handoff archives that were
+accidentally staged by `6dd7dac` are **not** part of this release change. They
+remain on disk as untracked user work; this batch's own brief under
+`docs/agent-handoffs/v1.3-qa-remediation/` is retained. The Architect review
+artifact supplied separately is also not committed here.
+
+## Evidence limits
+
+The following were **not** run and are not implied by any result here:
+
+- a GitHub-hosted CI run of the workflow (the same commands were executed on
+  the maintainer WSL host);
+- a true two-worker bounded-parallel run (the runner fell back to serial);
+- paid provider routes, deployment or external mutation;
+- real Docker image pulls or a live Compose image identity check;
+- live Codex, Claude Code or Antigravity binary registration/smoke on this host;
+- Windows desktop acceptance;
+- DrvFs/9p journal-semantics testing;
+- host-mediated MCP elicitation (unsupported; the interactive terminal is the
+  only supported consent path).
 
 ## Historical manifest check
 

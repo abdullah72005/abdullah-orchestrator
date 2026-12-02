@@ -1,0 +1,12 @@
+................
+----------------------------------------------------------------------
+Ran 16 tests in 10.451s
+
+OK
+Explorer reconciled incomplete; inspect its log and descendants before a new request
+Explorer reconciled incomplete; inspect its log and descendants before a new request
+
+real	0m10.576s
+user	0m2.242s
+sys	0m0.946s
+EXIT:0

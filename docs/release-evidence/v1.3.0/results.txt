@@ -1,33 +1,99 @@
-v1.3.0 candidate — test-suite and verification summary
+v1.3.0 candidate — test-suite and verification evidence
 
-Baseline: 564ce71ac12c06b92cd2fd8f2b1d6ba1afb72cf7
-Branch: v1.3-qa-remediation
+Baseline: 564ce71ac12c06b92cd2fd8f2b1d6ba1afb72cf7 (main)
+Branch:   v1.3-qa-remediation
 Platform: Ubuntu 22.04 (WSL2), Python 3.10.12, git 2.34.1
+Host:     WSL2, 4 logical CPUs; bounded-parallel request fell back to serial
 
-DEFAULT DETERMINISTIC SUITE (after reduction)
-  command: python3 -m unittest discover -s scripts/tests
-  result:  Ran 366 tests in 798.153s
+TESTED REVISION
+  commit: 0e0cfca9a2d510fbba8fff4e2d6ad9992fd0ec52
+  tree:   764f7944ddff5312ddbd5768063a675d765dd995
+  state:  clean tracked worktree (only the pre-existing untracked v1.2.x
+          handoff files were present)
+  The evidence commit after this one adds only docs/release-evidence files
+  (including these logs) and a docs/validation.md result note; scripts/,
+  tests/ and .github/ at final HEAD are byte-identical to the tested tree
+  above (verified with git diff 0e0cfca..HEAD).
+
+REQUIRED GATE 1 — deterministic discovery
+  command: python3 -m unittest discover -s scripts/tests -v
+  result:  Ran 409 tests in 512.720s
   status:  OK (skipped=7)
-  wall:    802.48s
+  exit:    0
+  wall:    8m32.960s
+  raw log: logs/deterministic.log
 
-BEFORE REDUCTION (same tree, pre-pruning)
-  result:  Ran 1634 tests in 6399.426s
-  status:  FAILED (failures=2, errors=3, skipped=10) — the five failures were
-           fixed before the final clean run; this row is the pre-fix baseline.
+REQUIRED GATE 2 — restored correction/reconnect/quiet coverage
+  command: PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
+             python3 -m unittest -v \
+             test_v121_combined_lifecycle.CombinedLifecycleTests \
+             test_v124_controlling_chat.ControllingChatLifecycleTests \
+             test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
+             test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
+  result:  Ran 6 tests in 134.336s
+  status:  OK (skipped=0)
+  exit:    0
+  raw log: logs/restored.log
 
-ARCHIVED SUITES
-  location: scripts/tests_archive/
-  run on demand:
-    PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
-      python3 -m unittest discover -s scripts/tests_archive -v
-  These are historical release-era, audit-probe and duplicated TDD modules.
-  They are not part of the default gate.
+FOCUSED CHECKS
+  test_v121_parallel_writers + ProgressOrderingTests (restored full set):
+    26 tests in 83.062s, OK, exit 0
+    raw log: logs/focused.log
+  test_parallel_test_runner + test_structured_output_schemas (restored full sets):
+    55 tests in 3.856s, OK, exit 0
+    raw log: logs/restored-modules.log
+  compileall -q scripts: exit 0 (0.044s)
+    raw log: logs/compile.log
 
-FOCUSED CHECKS RUN DURING THIS BATCH
-  test_v13_ws1_authority .. test_v13_ws5_mcp_release: 94 tests, OK
-  compileall -q scripts: exit 0
-  git diff --check: clean
+HERMETIC CHECKS WITH EXPORTED OVERRIDES
+  export ABDULLAH_STATE_DIR=... ABDULLAH_CHECKOUT_REGISTRY=... ABDULLAH_CONFIG=...
+  deterministic: python3 -m unittest discover -s scripts/tests -p test_orchestrator.py
+    14 tests in 23.294s, OK, skipped=0, exit 0
+  deterministic: python3 -m unittest discover -s scripts/tests -p test_batch1_corrections.py
+    16 tests in 10.451s, OK, skipped=0, exit 0
+  restored: same four selectors as gate 2
+    6 tests in 131.781s, OK, skipped=0, exit 0
+  raw logs: logs/hermetic-orchestrator.log, logs/hermetic-batch1.log,
+            logs/hermetic-restored.log
+
+BOUNDED-PARALLEL RUN (recorded separately, honestly serial)
+  command: python3 scripts/run_tests_parallel.py --parallel \
+             --module test_v121_parallel_writers --timeout 900
+  requested workers: 2
+  admitted workers:  1
+  reason: serial fallback — Windows host-memory headroom is unavailable under WSL
+  result: 25 unique tests (409 discovery entries), ran=25, failures=0,
+          errors=0, skipped=0, exit 0
+  wall: 1m20.688s
+  evidence: local diagnostics (checkout was dirty from untracked handoff files);
+            not reusable release evidence
+  raw log: logs/parallel-attempt.log
+  A true two-worker run was not admitted on this host and is an open limit.
+  A separate, genuinely serial run of the same module is part of gate 1.
+
+WHITESPACE / BASELINE DIFF
+  command: git diff --check 564ce71..HEAD
+  result: clean, exit 0
+  raw log: logs/diff-check.log
+  The pre-correction failure at .github/workflows/tests.yml:75 was the
+  trailing blank line at EOF; it is removed.
+
+HANDOFF SCOPE
+  The 21 pre-existing v1.2.2/v1.2.4/v1.2.5 handoff files staged by 6dd7dac are
+  untracked from the release change (git rm --cached, no history rewrite) and
+  remain on disk as user work. Proof: the 21 files re-hashed to the recorded
+  pre-removal SHA-256 values and `git ls-files` returns none of them. This
+  batch's own brief, v1.3-qa-remediation/batch-01.md, stays tracked.
+
+FAILURES TRACED DURING THIS CORRECTION
+  An earlier full run (383 tests, before the restored modules) failed 4 cases
+  with "marked process(es) still alive". Each passed in isolation. The cause
+  was containment fixtures leaving deliberate survivor processes alive into
+  later modules; test_checkpoint_a_containment and test_batch1_corrections now
+  kill their marked run identities in tearDown. The 409-test run above is the
+  clean confirmation.
 
 LIMITS
-  Live paid routes, deployment, real Docker pulls, Windows desktop and
-  host-mediated MCP elicitation were not run.
+  GitHub-hosted CI was not executed here; the workflow commands above were run
+  on the WSL host. Live paid routes, deployment, real Docker pulls, live host
+  binaries, Windows desktop and host-mediated MCP elicitation were not run.
