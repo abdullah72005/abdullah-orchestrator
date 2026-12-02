@@ -13233,6 +13233,120 @@ def _control_record(run_dir):
     return data if isinstance(data, dict) else {}
 
 
+CONTROL_LOCK_FILE = "control.lock"
+CONTROL_STOP_ACTIONS = frozenset({"pause", "cancel"})
+CONTROL_LOCK_WAIT_SECONDS = 5.0
+
+
+@contextlib.contextmanager
+def _control_write_lock(folder, timeout=CONTROL_LOCK_WAIT_SECONDS):
+    """Serialize a ``control.json`` read-modify-write without the run lock.
+
+    A stop request must be publishable while a stage owns ``supervisor.lock``
+    for its whole attempt, so the control document has its own short lock.
+    Callers keep the critical section to one read and one atomic replace.
+    """
+    folder = Path(folder)
+    _secure_dir(folder)
+    path = folder / CONTROL_LOCK_FILE
+    wait = max(0.05, float(timeout))
+    with _held_lock_scope("control", str(path.absolute())):
+        with path.open("a+") as stream:
+            try:
+                _bounded_flock(stream, wait)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"control lock stayed busy for {wait:.2f}s") from exc
+            try:
+                _secure_file(path)
+                yield
+            finally:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def _run_wide_control(record):
+    """True when a control document is an operator/run-wide stop."""
+    if not isinstance(record, dict):
+        return False
+    return (record.get("action") in CONTROL_STOP_ACTIONS
+            and record.get("attempt") is None)
+
+
+def _atomic_control_json(folder, payload):
+    """Write one run-wide control document, serialized when the lock permits.
+
+    The bare atomic replace is the established fallback: a contended short lock
+    must never lose the operator's run-wide stop.
+    """
+    path = Path(folder) / "control.json"
+    try:
+        with _control_write_lock(folder):
+            atomic_json(path, payload)
+    except (OSError, ValueError, RuntimeError):
+        atomic_json(path, payload)
+
+
+def publish_attempt_cancel(folder, attempt, reason, source="mcp_cancel"):
+    """Publish an attempt-scoped stop request without taking the run lock.
+
+    The write is atomic (tmp + replace) and serialized only by the short
+    control lock.  An existing run-wide operator control is authoritative and
+    is never overwritten or removed by an attempt-scoped request.
+    """
+    result = {"ok": True, "accepted": False, "ignored": None,
+              "attempt_id": attempt, "action": "pause",
+              "control": str(Path(folder) / "control.json")}
+    if not attempt:
+        result.update(ok=False, ignored="attempt_required")
+        return result
+    try:
+        with _control_write_lock(folder):
+            current = _control_record(folder)
+            if _run_wide_control(current):
+                result.update(ignored="run_wide_control")
+                return result
+            atomic_json(Path(folder) / "control.json",
+                        {"action": "pause", "attempt": attempt,
+                         "reason": reason,
+                         "source": source,
+                         "interrupt": {"reason": reason, "at": now()}})
+        result["accepted"] = True
+        return result
+    except (OSError, ValueError, RuntimeError) as exc:
+        result.update(ok=False, ignored="publish_failed", error=str(exc))
+        return result
+
+
+def consume_attempt_control(folder, attempt):
+    """Clear only this exact attempt's stop record; never a run-wide control."""
+    if not attempt:
+        return False
+    folder = Path(folder)
+    try:
+        # Cheap unlocked probe first: a run without any stop record must not
+        # grow a control lock artifact merely because a stage ended.
+        if _control_record(folder).get("attempt") != attempt:
+            return False
+    except (OSError, ValueError):
+        return False
+    cleared = False
+    try:
+        with _control_write_lock(folder):
+            record = _control_record(folder)
+            if record.get("attempt") != attempt:
+                return False
+            try:
+                (folder / "control.json").unlink()
+            except FileNotFoundError:
+                pass
+            cleared = True
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if cleared:
+        _fsync_directory(folder)
+    return cleared
+
+
 def _run_cancel_action(run_dir, attempt_id=None):
     """Effective control action for one attempt.
 
@@ -26393,9 +26507,9 @@ def _prompt_signal_from_file(path, route=None):
 def _request_execution_pause(control_dir, reason):
     """Ask siblings to stop without inventing a second control channel."""
     try:
-        atomic_json(Path(control_dir) / "control.json",
-                    {"action": "pause", "requested_at": now(),
-                     "reason": _safe_progress_text(reason, 120)})
+        _atomic_control_json(control_dir,
+                             {"action": "pause", "requested_at": now(),
+                              "reason": _safe_progress_text(reason, 120)})
     except OSError:
         pass
 
@@ -29901,7 +30015,9 @@ def modify(run_id, action, role=None, retry_verification=False,
     if action in {"resume", "approve-plan", "approve-fallback"}:
         assert_state_compatible(state)
     if action in {"pause", "cancel"}:
-        atomic_json(folder / "control.json", {"action": action, "requested_at": now()})
+        # Run-wide by construction: no attempt is named, so every attempt keeps
+        # observing it and an attempt-scoped MCP request can never replace it.
+        _atomic_control_json(folder, {"action": action, "requested_at": now()})
         print(f"{action} requested for {run_id}; status will update when running command stops")
         return
     with exclusive(folder):
@@ -34475,6 +34591,10 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             raise
         finally:
             _STAGE_CONTEXT.attempt = None
+            # Consume only this attempt's own stop record under the run lock;
+            # an operator's run-wide control and a replacement attempt's record
+            # are never touched.  A later attempt can never inherit the stop.
+            consume_attempt_control(folder, attempt_id)
             # Exactly one matching end record, including an early return after
             # admission, so a real in-flight attempt can never look abandoned.
             elapsed = time.monotonic() - started_monotonic
@@ -35114,10 +35234,38 @@ def _stale_attempt_result(run_id, state, expected_attempt, message):
             "next_action": "orchestrator_status", "message": message}
 
 
+# A stop request is published before any lock wait; finalizing durable custody
+# happens either inline when the owner has already yielded or in a bounded
+# background finalizer.  Neither path may make the publisher wait for a stage
+# that owns the run lock for its whole attempt.
+ATTEMPT_STOP_PROBE_SECONDS = 0.25
+ATTEMPT_FINALIZE_LOCK_WAIT = 30.0
+MCP_EOF_CANCEL_REASON = "Host connection closed"
+
+
+def _finalize_stopped_attempt(run_id, attempt_id, reason):
+    """Background custody finalizer after a lock-free attempt stop publish."""
+    try:
+        interrupt_run(run_id, reason, expected_attempt=attempt_id,
+                      _lock_wait=ATTEMPT_FINALIZE_LOCK_WAIT,
+                      _spawn_finalizer=False)
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError,
+            subprocess.SubprocessError):
+        pass
+
+
 def interrupt_run(run_id, reason="User requested interruption", *,
-                  expected_attempt=None):
-    """Persist, propagate and verify an interruption; return only verified state."""
+                  expected_attempt=None, _lock_wait=None,
+                  _spawn_finalizer=True):
+    """Persist, propagate and verify an interruption; return only verified state.
+
+    An attempt-scoped request is published atomically before any run-lock wait,
+    so a stage that owns the lock for its whole attempt can observe it and
+    finish naturally.  An explicit operator interrupt (no ``expected_attempt``)
+    stays run-wide and keeps its existing lock-ordered semantics.
+    """
     folder, state = load(run_id)
+    published = None
     if expected_attempt is not None:
         snapshot = stage_snapshot(folder, state)
         if (snapshot.get("attempt_id") != expected_attempt
@@ -35141,12 +35289,53 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         # A user-issued run-wide interrupt signals before taking the run lock
         # so a live stage can observe control and release the lock without
         # waiting for a full timeout.
-        atomic_json(folder / "control.json", {"action": "pause",
-                                              "interrupt": {"reason": reason, "at": now()}})
+        _atomic_control_json(folder, {"action": "pause",
+                                      "interrupt": {"reason": reason, "at": now()}})
         journal_event(folder, state, "interrupt_requested", reason=reason)
         pre = _terminate_state_identities(state, grace=5)
-    stream = _acquire_lock_file(folder, timeout=30)
+    else:
+        published = publish_attempt_cancel(folder, expected_attempt, reason,
+                                           source="mcp_cancel")
+        if published.get("ignored") == "run_wide_control":
+            # The operator's run-wide stop already covers this attempt; never
+            # overwrite or downgrade it.
+            return {"ok": True, "run_id": run_id, "status": state.get("status"),
+                    "accepted": True, "ignored": "run_wide_control",
+                    "attempt_id": expected_attempt,
+                    "termination": {"stopped": True, "details": [],
+                                    "method": "run_wide_control"},
+                    "next_action": next_action_for(state),
+                    "message": ("An explicit run-wide control already stops every "
+                                "attempt; the attempt-scoped request was not "
+                                "written.")}
+        if not published.get("accepted"):
+            return {"ok": False, "run_id": run_id, "status": state.get("status"),
+                    "accepted": False, "ignored": published.get("ignored"),
+                    "attempt_id": expected_attempt,
+                    "error": published.get("error"),
+                    "next_action": "orchestrator_status",
+                    "message": "The stop request could not be published; retry status."}
+    if expected_attempt is None:
+        lock_wait = 30.0
+    elif _lock_wait is not None:
+        lock_wait = max(0.05, float(_lock_wait))
+    else:
+        lock_wait = ATTEMPT_STOP_PROBE_SECONDS
+    stream = _acquire_lock_file(folder, timeout=lock_wait)
     if stream is None:
+        if published is not None and published.get("accepted"):
+            if _spawn_finalizer:
+                threading.Thread(target=_finalize_stopped_attempt,
+                                 args=(run_id, expected_attempt, reason),
+                                 daemon=True).start()
+            return {"ok": True, "run_id": run_id, "status": state.get("status"),
+                    "accepted": True, "attempt_id": expected_attempt,
+                    "pending_finalize": True,
+                    "termination": {"stopped": False, "details": [],
+                                    "method": "request_published"},
+                    "next_action": "orchestrator_status",
+                    "message": ("Stop request published to the owning attempt; "
+                                "custody finalizes when it yields the run lock.")}
         return {"ok": False, "run_id": run_id, "status": "uncertain",
                 "termination": {"stopped": False, "remaining": [], "method": "lock_timeout"},
                 "next_action": "orchestrator_status",
@@ -35157,19 +35346,30 @@ def interrupt_run(run_id, reason="User requested interruption", *,
             snapshot = stage_snapshot(folder, state)
             if (snapshot.get("attempt_id") != expected_attempt
                     or not snapshot.get("active")):
+                # A replacement attempt must never inherit this stop record.
+                consume_attempt_control(folder, expected_attempt)
                 return _stale_attempt_result(
                     run_id, state, expected_attempt,
                     "The admitted attempt changed before the interruption "
                     "could be verified; no further execution was signalled.")
-            # Write only after the ownership recheck under the run lock and
-            # bind the pause to this attempt, so a replacement attempt can
-            # never inherit the cancellation.
-            atomic_json(folder / "control.json",
-                        {"action": "pause", "attempt": expected_attempt,
-                         "interrupt": {"reason": reason, "at": now()}})
-            journal_event(folder, state, "interrupt_requested", reason=reason,
-                          attempt=expected_attempt)
+            record = _control_record(folder)
+            if _run_wide_control(record):
+                # An operator's run-wide stop won the race; leave it in force.
+                published = {"accepted": True, "ignored": "run_wide_control"}
+            elif record.get("attempt") == expected_attempt:
+                journal_event(folder, state, "interrupt_requested", reason=reason,
+                              attempt=expected_attempt, source="mcp_cancel")
+            else:
+                # The published request was cleared while we waited; republish
+                # for this exact attempt now that ownership is re-proven.
+                atomic_json(folder / "control.json",
+                            {"action": "pause", "attempt": expected_attempt,
+                             "reason": reason, "source": "mcp_cancel",
+                             "interrupt": {"reason": reason, "at": now()}})
+                journal_event(folder, state, "interrupt_requested", reason=reason,
+                              attempt=expected_attempt, source="mcp_cancel")
             pre = _terminate_state_identities(state, grace=5)
+
         _usage_state(state)["human_interventions"] += 1
         terminations = _terminate_state_identities(state, grace=6)
         by_target = {item.get("target"): item for item in terminations}
@@ -35189,6 +35389,8 @@ def interrupt_run(run_id, reason="User requested interruption", *,
                 save(folder, state)
                 journal_event(folder, state, "interrupted", reason=reason, stopped=False,
                               survivors=[item["pid"] for item in survivors])
+                if expected_attempt is not None:
+                    consume_attempt_control(folder, expected_attempt)
                 return {"ok": False, "run_id": run_id, "status": "uncertain",
                         "termination": {"stopped": False,
                                         "remaining": [item["pid"] for item in survivors],
@@ -35292,6 +35494,10 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         save(folder, state)
         journal_event(folder, state, "interrupted", reason=reason, stopped=stopped,
                       termination=terminations)
+        if expected_attempt is not None:
+            # The attempt is finalized under the run lock; its scoped request is
+            # consumed so no later attempt can inherit it.
+            consume_attempt_control(folder, expected_attempt)
         return {"ok": True, "run_id": run_id, "status": state["status"],
                 "termination": {"stopped": stopped, "details": terminations},
                 "pause_reason": state.get("pause_reason"),
@@ -37540,9 +37746,10 @@ def mcp_handle_batch(requests):
 
     Each element goes through the same single-message contract, so a malformed
     or unknown sibling can never suppress another element's reply.  An empty
-    batch is itself invalid and returns a single error object.  Batch elements
-    are answered inline; hosts that need progress notifications or an
-    in-flight cancellation for ``tools/call`` should keep individual framing.
+    batch is itself invalid and returns a single error object.  A batch that
+    carries an ``orchestrator_stage`` call is registered and admitted through
+    the same tracked lifecycle as an individual call; its reply is assembled
+    by a waiter so the reader stays free for cancellation and EOF.
     """
     if not isinstance(requests, list) or not requests:
         return _mcp_error(None, -32600, "Empty batch")
@@ -37555,6 +37762,29 @@ def mcp_handle_batch(requests):
         if response is not None:
             replies.append(response)
     return replies
+
+
+def _mcp_stage_call(item):
+    """Return ``(request_id, arguments)`` for a well-formed stage tools/call."""
+    if not isinstance(item, dict):
+        return None
+    if item.get("jsonrpc") != "2.0" or item.get("method") != "tools/call":
+        return None
+    request_id = item.get("id")
+    if not _valid_jsonrpc_id(request_id):
+        return None
+    params = item.get("params")
+    if not isinstance(params, dict) or params.get("name") != "orchestrator_stage":
+        return None
+    arguments = params.get("arguments")
+    if arguments is not None and not isinstance(arguments, dict):
+        return None
+    return request_id, (arguments or {})
+
+
+def _mcp_batch_tracks_stage(requests):
+    """True when a batch element must use the tracked admitted-call lifecycle."""
+    return any(_mcp_stage_call(item) is not None for item in requests)
 
 
 def _mcp_configure_utf8(instream, outstream):
@@ -37714,6 +37944,13 @@ def _emit_stage_progress(send, token, run_id, attempt_state, stop, *,
 
 
 def _emergency_stop(run_id, expected_attempt=None):
+    """Signal an exact admitted attempt when the host connection ends.
+
+    The attempt-scoped request is published lock-free first, so a stage that
+    owns the run lock observes it and finishes naturally.  Only a short probe
+    of the run lock runs here; durable custody is finalized by the owner or a
+    bounded background finalizer, keeping the reader responsive.
+    """
     try:
         folder, state = load(run_id)
         if expected_attempt is not None:
@@ -37721,24 +37958,32 @@ def _emergency_stop(run_id, expected_attempt=None):
             if (snapshot.get("attempt_id") != expected_attempt
                     or not snapshot.get("active")):
                 return
-            # Recheck ownership under the run lock before writing: an attempt
+            published = publish_attempt_cancel(
+                folder, expected_attempt, MCP_EOF_CANCEL_REASON,
+                source="mcp_eof")
+            if not published.get("accepted"):
+                return
+            # Recheck ownership under the run lock when it is free: an attempt
             # that replaced the checked one must never consume this stop.
-            stream = _acquire_lock_file(folder, timeout=5)
+            stream = _acquire_lock_file(folder, timeout=ATTEMPT_STOP_PROBE_SECONDS)
             if stream is None:
+                threading.Thread(target=_finalize_stopped_attempt,
+                                 args=(run_id, expected_attempt,
+                                       MCP_EOF_CANCEL_REASON),
+                                 daemon=True).start()
                 return
             try:
                 folder, state = load(run_id)
                 snapshot = stage_snapshot(folder, state)
                 if (snapshot.get("attempt_id") != expected_attempt
                         or not snapshot.get("active")):
+                    consume_attempt_control(folder, expected_attempt)
                     return
-                atomic_json(folder / "control.json",
-                            {"action": "pause", "attempt": expected_attempt})
                 _terminate_state_identities(state, grace=2)
             finally:
                 _release_lock_file(stream)
             return
-        atomic_json(folder / "control.json", {"action": "pause"})
+        _atomic_control_json(folder, {"action": "pause"})
         _terminate_state_identities(state, grace=2)
     except (OSError, ValueError, RuntimeError):
         pass
@@ -37765,7 +38010,7 @@ def mcp_serve(instream=None, outstream=None):
     closing = {"value": False}
     cancel_reason = "Host cancelled the foreground tool call"
 
-    def worker(request_id, name, arguments, admit=None):
+    def worker(request_id, name, arguments, admit=None, deliver=None):
         payload = None
         error = None
         try:
@@ -37810,7 +38055,12 @@ def mcp_serve(instream=None, outstream=None):
                         "result": mcp_result({"ok": False, "error": error}, is_error=True)}
         else:
             response = {"jsonrpc": "2.0", "id": request_id, "result": mcp_result(payload)}
-        _mcp_send(outstream, response, write_lock)
+        if deliver is None:
+            _mcp_send(outstream, response, write_lock)
+        else:
+            # A batch waiter owns the single batch response; never write an
+            # element reply inline.
+            deliver(response)
 
     def handle_cancellation(params):
         if not isinstance(params, dict):
@@ -37889,6 +38139,34 @@ def mcp_serve(instream=None, outstream=None):
                     args=(target[0], target[1], cancel_reason),
                     daemon=True).start()
 
+    def launch(request_id, name, arguments, token=None, deliver=None):
+        """Register and start one tracked tool call (individual or batch).
+
+        Registration happens synchronously before the worker thread starts, so
+        cancellation and EOF can target the request from the moment it is
+        accepted, even while admission is still in progress.
+        """
+        run_id = arguments.get("run_id")
+        entry = {"attempt_id": None, "admitted": False,
+                 "cancelled": False, "cancel_sent": False,
+                 "run_id": None, "progress_token": (
+                     token if (name == "orchestrator_stage" and run_id
+                               and _valid_progress_token(token)) else None),
+                 "progress_started": False, "progress_stop": None,
+                 "progress_close": None, "progress_thread": None}
+        with active_lock:
+            if request_id in active:
+                return False
+            active[request_id] = entry
+        admit_callback = None
+        if name == "orchestrator_stage" and run_id:
+            def admit_callback(info, record=entry):
+                admit(info, record)
+        threading.Thread(target=worker, daemon=True,
+                         args=(request_id, name, arguments, admit_callback,
+                               deliver)).start()
+        return True
+
     try:
         for raw in instream:
             line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
@@ -37910,9 +38188,55 @@ def mcp_serve(instream=None, outstream=None):
                             and item.get("method") == "notifications/cancelled"
                             and "id" not in item):
                         handle_cancellation(item.get("params"))
-                replies = mcp_handle_batch(request)
-                if replies:
-                    _mcp_send(outstream, replies, write_lock)
+                if not _mcp_batch_tracks_stage(request):
+                    replies = mcp_handle_batch(request)
+                    if replies:
+                        _mcp_send(outstream, replies, write_lock)
+                    continue
+                # A stage call inside a batch uses the same admitted-call
+                # lifecycle as an individual call.  Its entry is registered
+                # here, in the reader thread, before the reply is deferred, so
+                # cancellation and EOF always see it.
+                slots = []
+                pending = []
+                for item in request:
+                    stage_call = _mcp_stage_call(item)
+                    if stage_call is None:
+                        slots.append(("sync", mcp_handle(item)))
+                        continue
+                    call_id, arguments = stage_call
+                    meta = item.get("params", {}).get("_meta")
+                    token = (meta.get("progressToken")
+                             if isinstance(meta, dict) else None)
+                    holder = {}
+                    done = threading.Event()
+
+                    def deliver(response, holder=holder, done=done):
+                        holder["response"] = response
+                        done.set()
+
+                    if not launch(call_id, "orchestrator_stage", arguments,
+                                  token, deliver):
+                        slots.append(("sync", _mcp_error(
+                            call_id, -32600,
+                            "Duplicate in-flight request id")))
+                        continue
+                    slots.append(("pending", holder))
+                    pending.append(done)
+
+                def finish_batch(slots=slots, pending=pending):
+                    for done in pending:
+                        done.wait()
+                    replies = []
+                    for kind, value in slots:
+                        reply = (value.get("response") if kind == "pending"
+                                 else value)
+                        if reply is not None:
+                            replies.append(reply)
+                    if replies:
+                        _mcp_send(outstream, replies, write_lock)
+
+                threading.Thread(target=finish_batch, daemon=True).start()
                 continue
             if not isinstance(request, dict):
                 _mcp_send(outstream, _mcp_error(None, -32600, "Invalid Request"),
@@ -37961,36 +38285,13 @@ def mcp_serve(instream=None, outstream=None):
                     _mcp_send(outstream, _mcp_error(
                         request_id, -32602, f"Unknown tool {name}"), write_lock)
                     continue
-                run_id = arguments.get("run_id")
                 meta = params.get("_meta")
                 token = meta.get("progressToken") if isinstance(meta, dict) else None
-                # The caller's run id is never tracked or cancelled. This is a
-                # server-assigned request attempt, bound only by on_admit().
-                entry = {"attempt_id": None, "admitted": False,
-                         "cancelled": False, "cancel_sent": False,
-                         "run_id": None, "progress_token": (
-                             token if (name == "orchestrator_stage" and run_id
-                                       and _valid_progress_token(token)) else None),
-                         "progress_started": False, "progress_stop": None,
-                         "progress_close": None, "progress_thread": None}
-                with active_lock:
-                    if request_id in active:
-                        duplicate = True
-                    else:
-                        duplicate = False
-                        active[request_id] = entry
-                if duplicate:
+                if not launch(request_id, name, arguments, token):
                     _mcp_send(outstream, _mcp_error(
                         request_id, -32600,
                         "Duplicate in-flight request id"), write_lock)
                     continue
-                admit_callback = None
-                if name == "orchestrator_stage" and run_id:
-                    def admit_callback(info, record=entry):
-                        admit(info, record)
-                threading.Thread(target=worker, daemon=True,
-                                 args=(request_id, name, arguments,
-                                       admit_callback)).start()
                 continue
             response = mcp_handle(request)
             if response is not None:
