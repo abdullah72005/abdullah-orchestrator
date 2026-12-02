@@ -3243,6 +3243,31 @@ class InspectionContainmentError(InspectionOwnershipUnproven):
     """The inspector process tree could not be proven stopped."""
 
 
+class RouteMigrationRefused(RuntimeError):
+    """A recorded route cannot be proven in the current supervisor environment.
+
+    Migration must not save a pin that dispatch cannot reproduce.  The report
+    names the exact role and primary/fallback slot so the operator can fix the
+    environment or stop for a route-selection/billing decision.
+    """
+
+    def __init__(self, message, *, run_id, role, slot, reason, reason_code,
+                 classification, retry):
+        super().__init__(message)
+        self.report = {
+            "ok": False,
+            "run_id": run_id,
+            "role": role,
+            "slot": slot,
+            "reason": reason,
+            "reason_code": reason_code,
+            "classification": classification,
+            "retry": retry,
+            "state_changed": False,
+            "billing_authority_consumed": False,
+        }
+
+
 def _opencode_track_descendants(pid, tracked):
     """Record descendant identities before a fast-exiting leader can reparent."""
     for child in _descendant_pids(pid):
@@ -5013,6 +5038,97 @@ def route_material_binding_error(route, cfg, project, role, *, deadline=None):
     return None
 
 
+def _opencode_observation_refusal(observation):
+    """Classify an observation that dispatch would not prove, or return None.
+
+    Shared by dispatch preflight and migration so an operator cannot pin a
+    route that an otherwise unchanged environment would refuse.
+    """
+    observation = observation or {}
+    containment = observation.get("inspection_containment")
+    if containment:
+        return {
+            "classification": "inspection_containment_unproven",
+            "reason_code": "inspection_containment_unproven",
+            "reason": ("OpenCode routing inspection ownership is unproven; "
+                       "reconcile the exact inspection process identity before "
+                       "any dispatch"),
+            "inspection_containment": containment,
+        }
+    if observation.get("error"):
+        return {
+            "classification": "unprovable_routing",
+            "reason_code": "unprovable_routing",
+            "reason": str(observation["error"]),
+        }
+    return None
+
+
+def _opencode_go_refusal(route, observation):
+    """Classify an inspectable Go route that cannot keep legacy Go consent."""
+    if (route or {}).get("billing") != "go":
+        return None
+    qualification = (observation or {}).get("go_route") or {
+        "qualified": True, "reasons": []}
+    if not qualification.get("qualified", True):
+        return {
+            "classification": "unqualified_go_route",
+            "reason_code": "unqualified_go_route",
+            "reason": ("Go route has an inspectable routing override that cannot "
+                       "qualify for legacy Go consent ("
+                       + "; ".join(qualification.get("reasons") or [])
+                       + "); use explicit api/subscription billing with "
+                       "`authorize-route`"),
+        }
+    if (observation or {}).get("endpoint_sha256"):
+        return {
+            "classification": "go_subscription",
+            "reason_code": "unattestable_go_route",
+            "reason": ("Go route points at a custom provider endpoint; "
+                       "subscription billing cannot be attested"),
+        }
+    return None
+
+
+def _migration_route_pin(route, cfg, project, role, slot, run_id):
+    """Observe one recorded worker slot exactly as dispatch would.
+
+    Returns the redacted binding and fingerprint derived from the same
+    successful observation.  Never evaluates or consumes billing authority.
+    """
+    retry = f"orchestrator.py migrate-run {run_id}"
+    try:
+        observation = opencode_provider_observation(
+            route, project=project, cfg=cfg, role=role)
+    except InspectionOwnershipUnproven as exc:
+        refusal = {
+            "classification": "inspection_containment_unproven",
+            "reason_code": "inspection_containment_unproven",
+            "reason": str(exc),
+        }
+    else:
+        refusal = (_opencode_observation_refusal(observation)
+                   or _opencode_go_refusal(route, observation))
+    if refusal:
+        reason = refusal["reason"]
+        raise RouteMigrationRefused(
+            "Migration cannot prove the recorded "
+            f"{role} {slot} route in this environment, so the run was not "
+            f"changed: {reason}. Retry `{retry}` from the intended supervisor "
+            "environment after making the exact OpenCode executable and "
+            "configuration inspectable. If the blocker requires changing the "
+            "route selection or billing, stop and resolve that operator "
+            "decision before retrying.",
+            run_id=run_id, role=role, slot=slot, reason=reason,
+            reason_code=refusal["reason_code"],
+            classification=refusal["classification"], retry=retry)
+    binding = routing_binding(
+        route, cfg, project=project, observation=observation, role=role)
+    fingerprint = routing_fingerprint(
+        route, cfg, project=project, observation=observation, role=role)
+    return binding, fingerprint
+
+
 def route_authorization_sha(route):
     """Exact route identity a human grant authorizes.
 
@@ -5660,20 +5776,15 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
     result["routing_binding"] = semantic_binding
     result["routing_diff"] = routing_binding_diff(previous_binding, semantic_binding)
     route["routing_binding"] = semantic_binding
-    if observation.get("inspection_containment"):
-        # Cleaning up an owned preflight/inspection is not a route property.
-        # Refuse as uncertain ownership so the caller keeps the exact owner.
-        result["reasons"].append(
-            "OpenCode routing inspection ownership is unproven; reconcile the "
-            "exact inspection process identity before any dispatch")
-        result["classification"] = "inspection_containment_unproven"
-        result["inspection_containment"] = observation["inspection_containment"]
-        return result
-    if observation.get("error"):
-        # Unreadable or uninspectable effective routing is never a warning: it
-        # would silently grant a Go/subscription bypass.
-        result["reasons"].append(observation["error"])
-        result["classification"] = "unprovable_routing"
+    observation_refusal = _opencode_observation_refusal(observation)
+    if observation_refusal:
+        result["classification"] = observation_refusal["classification"]
+        result["reasons"].append(observation_refusal["reason"])
+        containment = observation_refusal.get("inspection_containment")
+        if containment:
+            # Cleaning up an owned preflight/inspection is not a route property.
+            # Refuse as uncertain ownership so the caller keeps the exact owner.
+            result["inspection_containment"] = containment
         return result
     if observation.get("inspection") == "source_adapter":
         result["warnings"].append(
@@ -5728,22 +5839,12 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
         result["current_routing_fingerprint"] = routing_fingerprint(
             route, cfg, project=project, observation=observation, role=role)
     if billing == "go":
-        qualification = observation.get("go_route") or {
-            "qualified": True, "reasons": []}
-        if not qualification.get("qualified", True):
-            result["classification"] = "unqualified_go_route"
-            result["reasons"].append(
-                "Go route has an inspectable routing override that cannot qualify "
-                "for legacy Go consent ("
-                + "; ".join(qualification.get("reasons") or [])
-                + "); use explicit api/subscription billing with `authorize-route`")
+        go_refusal = _opencode_go_refusal(route, observation)
+        if go_refusal:
+            result["classification"] = go_refusal["classification"]
+            result["reasons"].append(go_refusal["reason"])
             return result
         result["classification"] = "go_subscription"
-        if observation.get("endpoint_sha256"):
-            result["reasons"].append(
-                "Go route points at a custom provider endpoint; subscription billing "
-                "cannot be attested")
-            return result
         result["ok"] = True
         result["warnings"].append(
             "OpenCode Go entitlement is attested by configuration only; no inference request was made.")
@@ -30054,22 +30155,29 @@ def migrate_run(run_id, backup_dir=None, route_map=None):
         routes, route_source = _reconstruct_migrated_routes(state, route_map)
         # Initialize reviewed routing pins during this explicit migration.  The
         # previous fingerprint is preserved for audit; dispatch never repins an
-        # existing run silently.
+        # existing run silently.  Each slot is observed exactly as dispatch
+        # would observe it, and an unprovable slot refuses the whole migration
+        # before any backup or state write so the original run stays intact.
         project = Path(state["project"])
+        cfg = config()
         pin_records = {}
         for role in ("explorer", "implementer", "reviewer"):
             route = routes[role]
             previous_pin = route.get("routing_fingerprint")
-            route["routing_fingerprint"] = routing_fingerprint(
-                route, project=project, role=role)
+            binding, fingerprint = _migration_route_pin(
+                route, cfg, project, role, "primary", run_id)
+            route["routing_binding"] = binding
+            route["routing_fingerprint"] = fingerprint
             route["routing_pin_source"] = "migration_observation"
             pin_records[role] = {"previous": previous_pin,
                                  "current": route["routing_fingerprint"]}
             fallback = route.get("fallback_route")
             if isinstance(fallback, dict):
                 previous_fallback = fallback.get("routing_fingerprint")
-                fallback["routing_fingerprint"] = routing_fingerprint(
-                    fallback, project=project, role=role)
+                fallback_binding, fallback_fingerprint = _migration_route_pin(
+                    fallback, cfg, project, role, "fallback", run_id)
+                fallback["routing_binding"] = fallback_binding
+                fallback["routing_fingerprint"] = fallback_fingerprint
                 fallback["routing_pin_source"] = "migration_observation"
                 pin_records[f"{role}.fallback"] = {
                     "previous": previous_fallback,

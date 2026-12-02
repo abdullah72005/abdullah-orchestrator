@@ -262,5 +262,133 @@ class RouteMigrationTests(unittest.TestCase):
 
 
 
+    def test_unprovable_slot_refuses_whole_migration_atomically(self):
+        routes = recorded_routes()
+        routes["implementer"]["fallback_route"] = {
+            "provider": "opencode-zen", "model": "opencode-zen/fallback",
+            "effort": "low", "billing": "api"}
+        self.legacy_state(model_routes=routes)
+        fallback = routes["implementer"]["fallback_route"]
+        # The pre-fix migration hashed whatever observation existed, including
+        # an error observation.  A returned hash alone therefore cannot prove
+        # that the route is dispatchable.
+        hashed = orc.routing_fingerprint(
+            fallback, project=self.project, role="implementer",
+            observation={"provider": "opencode", "available": False,
+                         "error": "OpenCode executable is unavailable"})
+        self.assertRegex(hashed, r"^[0-9a-f]{64}$")
+        before = (self.rundir / "state.json").read_bytes()
+        journal = self.rundir / orc.JOURNAL_FILE
+        journal_before = journal.read_bytes() if journal.exists() else None
+        backups = self.root / "unprovable-backups"
+        real_observe = orc.opencode_provider_observation
+        observed_models = []
+
+        def observe(route, **kwargs):
+            observed_models.append(route.get("model"))
+            if route.get("model") == "opencode-zen/fallback":
+                return {"provider": "opencode", "available": False,
+                        "error": "OpenCode executable is unavailable",
+                        "inspection": "source_adapter", "dialect": "v1"}
+            return real_observe(route, **kwargs)
+
+        with patch.object(orc, "opencode_provider_observation",
+                          side_effect=observe):
+            with self.assertRaises(orc.RouteMigrationRefused) as caught:
+                orc.migrate_run("test-run00", backup_dir=backups)
+        report = caught.exception.report
+        self.assertEqual(report["role"], "implementer")
+        self.assertEqual(report["slot"], "fallback")
+        self.assertEqual(report["reason_code"], "unprovable_routing")
+        self.assertFalse(report["state_changed"])
+        self.assertFalse(report["billing_authority_consumed"])
+        self.assertIn("implementer", str(caught.exception))
+        self.assertIn("fallback", str(caught.exception))
+        # Earlier slots were observed and passed before the fallback failed.
+        self.assertEqual(observed_models[:2],
+                         ["opencode-go/small", "opencode-go/large"])
+        self.assertEqual(observed_models[-1], "opencode-zen/fallback")
+        self.assertEqual(len(observed_models), 3)
+        self.assertEqual((self.rundir / "state.json").read_bytes(), before)
+        self.assertEqual(
+            journal.read_bytes() if journal.exists() else None, journal_before)
+        self.assertFalse(backups.exists())
+        state = orc.read_json(self.rundir / "state.json")
+        self.assertEqual(state["schema_version"], 2)
+        self.assertNotIn("routing_fingerprint",
+                         state["model_routes"]["implementer"])
+
+    def test_migrated_primary_and_fallback_match_dispatch_and_drift_is_refused(self):
+        routes = recorded_routes()
+        routes["implementer"]["fallback_route"] = {
+            "provider": "opencode-zen", "model": "opencode-zen/fallback",
+            "effort": "low", "billing": "api"}
+        self.legacy_state(model_routes=routes)
+        result = orc.migrate_run("test-run00", backup_dir=self.root / "backups")
+        self.assertTrue(result["migrated"])
+        state = orc.read_json(self.rundir / "state.json")
+        cfg = orc.config()
+        for role in ("explorer", "implementer", "reviewer"):
+            with self.subTest(role=role):
+                route = state["model_routes"][role]
+                self.assertTrue(route["routing_binding"])
+                self.assertEqual(route["routing_pin_source"],
+                                 "migration_observation")
+                preflight = orc.route_preflight(
+                    role, route, cfg, self.project, state,
+                    run_dir=self.rundir)
+                self.assertTrue(preflight["ok"], preflight["reasons"])
+                self.assertEqual(preflight["classification"], "go_subscription")
+                self.assertEqual(preflight["current_routing_fingerprint"],
+                                 route["routing_fingerprint"])
+        fallback = state["model_routes"]["implementer"]["fallback_route"]
+        self.assertTrue(fallback["routing_binding"])
+        self.assertEqual(
+            state["migration_routing_pins"]["implementer.fallback"]["current"],
+            fallback["routing_fingerprint"])
+        # Migration proves the route but never grants or consumes billing
+        # authority.  A grant-backed route still needs its explicit grant.
+        self.assertFalse(state.get("route_authorizations"))
+        ungranted = orc.route_preflight(
+            "implementer", fallback, cfg, self.project, state,
+            run_dir=self.rundir, selected_route="fallback")
+        self.assertFalse(ungranted["ok"])
+        self.assertEqual(ungranted["current_routing_fingerprint"],
+                         fallback["routing_fingerprint"])
+        self.assertIn("authorize-route", " ".join(ungranted["reasons"]))
+        state["route_authorizations"] = [{
+            "id": "grant-fallback", "role": "implementer",
+            "route_sha256": orc.route_authorization_sha(fallback),
+            "max_dispatches": 1, "used": 0,
+            "attestation": "reviewed fallback endpoint",
+            "selected_route": "fallback"}]
+        orc.save(self.rundir, state)
+        granted = orc.route_preflight(
+            "implementer", fallback, cfg, self.project, state,
+            run_dir=self.rundir, selected_route="fallback")
+        self.assertTrue(granted["ok"], granted["reasons"])
+        # A material edit after migration still trips the dispatch drift guard
+        # before any worker launch.
+        jobs = self.rundir / "jobs"
+        jobs_before = sorted(path.name for path in jobs.glob("*")) if jobs.exists() else []
+        (self.project / "opencode.json").write_text(json.dumps({
+            "provider": {"opencode-go": {
+                "options": {"baseURL": "https://changed.invalid/v1"},
+                "models": {}}}}))
+        explorer = state["model_routes"]["explorer"]
+        drift = orc.route_preflight(
+            "explorer", explorer, cfg, self.project, state,
+            run_dir=self.rundir)
+        self.assertFalse(drift["ok"])
+        self.assertEqual(drift["reason_code"], "route_pin_mismatch")
+        self.assertEqual(drift["rejected_routing_fingerprint"],
+                         explorer["routing_fingerprint"])
+        self.assertNotEqual(drift["observed_routing_fingerprint"],
+                            explorer["routing_fingerprint"])
+        jobs_after = sorted(path.name for path in jobs.glob("*")) if jobs.exists() else []
+        self.assertEqual(jobs_after, jobs_before)
+        self.assertIsNone(orc.read_json(self.rundir / "state.json").get("active_job"))
+
+
 if __name__ == "__main__":
     unittest.main()
