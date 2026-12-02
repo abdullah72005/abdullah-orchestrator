@@ -170,5 +170,7 @@ Both scenarios were run at `898d2c1` through `codex exec` (Codex CLI
   `pending: false` → verify → review → accept, one Implementer job
   `implementer-d4ed002b547f`.
 
-`check_trial.py` reported PASS (18 checks each) for the CLI runs. These confirm
-the fixture and verifier; they are **not** Desktop evidence.
+`check_trial.py` reported PASS (18 checks for Scenario A, 21 for Scenario B)
+for the CLI fixture runs. The supervisor file at `898d2c1` is identical to the
+current `deeec30` HEAD (test-only change afterwards). These confirm the fixture
+and verifier; they are **not** Desktop evidence.
