@@ -1011,32 +1011,324 @@ def _codex_section_text(entry, required_env):
     return "\n".join(lines) + "\n"
 
 
+class CodexConfigError(RuntimeError):
+    """The existing Codex configuration cannot be merged without guessing."""
+
+
+_CODEX_OWNED_KEYS = ("command", "args", "tool_timeout_sec")
+_CODEX_DOTTED_RE = re.compile(
+    r'(?m)^[ \t]*(?:"mcp_servers"|mcp_servers)[ \t]*\.[ \t]*'
+    r'(?:"abdullah-orchestrator"|abdullah-orchestrator)[ \t]*\.')
+_CODEX_SERVERS_TABLE_RE = re.compile(
+    r'(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\][ \t]*(?:#.*)?$')
+_CODEX_INLINE_ENV_RE = re.compile(r'^[ \t]*env[ \t]*=[ \t]*\{')
+_CODEX_KEY_RE = re.compile(r"^[ \t]*([A-Za-z0-9_-]+)[ \t]*=")
+
+
+def codex_representation_problem(text):
+    """Report an existing representation this installer cannot merge safely.
+
+    A dotted-key or inline-table definition, or a duplicated table, would make
+    a surgical merge ambiguous; the caller must fall back to the documented
+    manual setup instead of claiming a verified registration.
+    """
+    text = text or ""
+    if len(_CODEX_HEADER_RE.findall(text)) > 1:
+        return "the orchestrator table is defined more than once"
+    if len(_CODEX_ENV_HEADER_RE.findall(text)) > 1:
+        return "the orchestrator env table is defined more than once"
+    if _CODEX_DOTTED_RE.search(text):
+        return ("the orchestrator server uses dotted keys, which this installer "
+                "cannot verify")
+    inline = _CODEX_SERVERS_TABLE_RE.search(text)
+    if inline:
+        body = _codex_section_body(text, inline)
+        if re.search(r'(?m)^[ \t]*"?abdullah-orchestrator"?[ \t]*=', body):
+            return ("the orchestrator server is defined inside an inline "
+                    "[mcp_servers] table, which this installer cannot verify")
+    span = _codex_section_span(text)
+    if span is not None:
+        header, env, _end = span
+        if env is not None:
+            main = text[header.end():env.start()]
+            if re.search(r'(?m)^[ \t]*env[ \t]*=', main):
+                return ("the orchestrator table defines env both inline and as "
+                        "a subtable")
+    return None
+
+
+def _line_ending(line):
+    stripped = line.rstrip("\r\n")
+    return line[len(stripped):] or "\n"
+
+
+def _bracket_delta(line):
+    """Net brackets in TOML syntax, ignoring quoted strings and comments."""
+    code = re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', "", line)
+    code = code.split("#", 1)[0]
+    return (code.count("[") - code.count("]")
+            + code.count("{") - code.count("}"))
+
+
+def _assignment_end(lines, start):
+    """Index just past a possibly multi-line TOML assignment."""
+    depth = 0
+    index = start
+    while index < len(lines):
+        depth += _bracket_delta(lines[index])
+        index += 1
+        if depth <= 0:
+            return index
+    raise CodexConfigError("an existing TOML value is not terminated")
+
+
+def _replace_assignment(lines, key, replacement):
+    pattern = re.compile(r"^[ \t]*" + re.escape(key) + r"[ \t]*=")
+    result, replaced, index = [], False, 0
+    while index < len(lines):
+        if pattern.match(lines[index]):
+            if replaced:
+                raise CodexConfigError(
+                    f"the existing table defines {key!r} more than once")
+            result.append(replacement + _line_ending(lines[index]))
+            index = _assignment_end(lines, index)
+            replaced = True
+            continue
+        result.append(lines[index])
+        index += 1
+    return result, replaced
+
+
+def _merge_inline_env(lines, required_env):
+    """Merge the required env keys into an existing inline env mapping."""
+    result, merged, index = [], False, 0
+    while index < len(lines):
+        line = lines[index]
+        if _CODEX_INLINE_ENV_RE.match(line):
+            if merged:
+                raise CodexConfigError(
+                    "the existing table defines env more than once")
+            end = _assignment_end(lines, index)
+            chunk = "".join(lines[index:end])
+            opening, closing = chunk.find("{"), chunk.rfind("}")
+            if closing <= opening:
+                raise CodexConfigError(
+                    "the existing inline env table is not terminated")
+            pairs = dict(_toml_pairs(chunk[opening + 1:closing]))
+            pairs.update(required_env)
+            rendered = "env = { " + ", ".join(
+                f"{_toml_string(key)} = {_toml_string(value)}"
+                for key, value in pairs.items()) + " }"
+            result.append(rendered + _line_ending(line))
+            index = end
+            merged = True
+            continue
+        result.append(line)
+        index += 1
+    return result, merged
+
+
+def _merge_codex_region(region, header, env_header, entry, required_env):
+    """Rewrite only installer-owned keys inside one orchestrator table region."""
+    split = env_header.start() - header.start() if env_header else len(region)
+    main_lines = region[:split].splitlines(keepends=True)
+    if not main_lines:
+        raise CodexConfigError("the existing orchestrator table is empty")
+    header_line, body = main_lines[0], main_lines[1:]
+    seconds = int(math.ceil(entry["timeout"] / 1000.0))
+    updates = (
+        ("command", f"command = {_toml_string(entry['command'])}"),
+        ("args", "args = [" + ", ".join(
+            _toml_string(item) for item in entry["args"]) + "]"),
+        ("tool_timeout_sec", f"tool_timeout_sec = {seconds}"),
+    )
+    for key, replacement in updates:
+        body, replaced = _replace_assignment(body, key, replacement)
+        if not replaced:
+            body.append(replacement + "\n")
+    if required_env:
+        body, inline = _merge_inline_env(body, required_env)
+        if not inline and not env_header:
+            body.append("env = { " + ", ".join(
+                f"{_toml_string(key)} = {_toml_string(value)}"
+                for key, value in required_env.items()) + " }\n")
+    env_text = ""
+    if env_header:
+        env_lines = region[split:].splitlines(keepends=True)
+        env_header_line, env_body = env_lines[0], env_lines[1:]
+        for key, value in required_env.items():
+            env_body, replaced = _replace_assignment(
+                env_body, key, f"{key} = {_toml_string(value)}")
+            if not replaced:
+                env_body.append(f"{key} = {_toml_string(value)}\n")
+        env_text = "".join([env_header_line] + env_body)
+    merged = "".join([header_line] + body) + env_text
+    if not merged.endswith("\n"):
+        merged += "\n"
+    return merged
+
+
+def _codex_section_span(text):
+    """Locate the orchestrator table and its optional env subtable."""
+    header = _CODEX_HEADER_RE.search(text or "")
+    if not header:
+        return None
+    end = len(text)
+    for candidate in re.finditer(r'(?m)^[ \t]*\[', text[header.end():]):
+        start = header.end() + candidate.start()
+        line_end = text.find("\n", start)
+        line = text[start:line_end if line_end != -1 else len(text)]
+        if _CODEX_ENV_HEADER_RE.match(line):
+            continue
+        end = start
+        break
+    env = _CODEX_ENV_HEADER_RE.search(text, header.end())
+    if env is not None and env.start() >= end:
+        env = None
+    return header, env, end
+
+
+def _preserved_codex_fragments(text, required_env):
+    """Compare-able form of exactly the user-owned settings in the table."""
+    fragments = {"main": [], "env": [], "outside": text or ""}
+    span = _codex_section_span(text or "")
+    if span is None:
+        return fragments
+    header, env, end = span
+    region = text[header.start():end]
+    fragments["outside"] = text[:header.start()] + text[end:]
+    split = env.start() - header.start() if env is not None else len(region)
+    main_lines = region[:split].splitlines(keepends=True)[1:]
+    index = 0
+    while index < len(main_lines):
+        match = _CODEX_KEY_RE.match(main_lines[index])
+        if match:
+            stop = _assignment_end(main_lines, index)
+            key = match.group(1)
+            if key not in _CODEX_OWNED_KEYS and key != "env":
+                fragments["main"].append(
+                    "".join(main_lines[index:stop]).strip())
+            index = stop
+            continue
+        index += 1
+    if env is not None:
+        env_lines = region[split:].splitlines(keepends=True)[1:]
+        index = 0
+        while index < len(env_lines):
+            match = _CODEX_KEY_RE.match(env_lines[index])
+            if match:
+                stop = _assignment_end(env_lines, index)
+                key = match.group(1)
+                if key not in required_env:
+                    fragments["env"].append(
+                        "".join(env_lines[index:stop]).strip())
+                index = stop
+                continue
+            index += 1
+    return fragments
+
+
+def codex_preservation_problems(before_text, after_text, required_env):
+    """Assert user-owned keys, extra env and other tables survived the merge."""
+    before_text = before_text or ""
+    if codex_representation_problem(before_text):
+        return []
+    before = _preserved_codex_fragments(before_text, required_env)
+    after = _preserved_codex_fragments(after_text or "", required_env)
+    problems = []
+    if _codex_section_span(before_text) is None:
+        if before_text.strip() and not (after_text or "").startswith(
+                before_text.rstrip("\n")):
+            problems.append("unrelated Codex configuration changed")
+    elif before["outside"] != after["outside"]:
+        problems.append("unrelated Codex configuration changed")
+    if before["main"] != after["main"]:
+        problems.append(
+            "existing orchestrator tool settings were not preserved")
+    if before["env"] != after["env"]:
+        problems.append(
+            "existing orchestrator environment entries were not preserved")
+    return problems
+
+
 def write_codex_server(path, entry, required_env, backup_dir=None):
-    """Write only the orchestrator table, preserving unrelated TOML byte-for-byte."""
+    """Merge only installer-owned keys into the orchestrator Codex table.
+
+    Every other key in the table (tool policy, enabled flags, custom values),
+    every extra environment entry and every other [mcp_servers.*] table is
+    preserved byte-for-byte.  An ambiguous existing representation is refused
+    with CodexConfigError rather than rewritten.
+    """
     path = Path(path)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    block = _codex_section_text(entry, required_env)
-    header = _CODEX_HEADER_RE.search(text)
-    if header:
-        body = _codex_section_body(text, header)
-        end = header.end() + len(body)
-        prefix = text[:header.start()]
-        suffix = text[end:]
-        if prefix and not prefix.endswith("\n\n"):
-            prefix = prefix.rstrip("\n") + "\n\n"
-        if suffix and not suffix.startswith("\n"):
-            block += "\n"
-        updated = prefix + block + suffix
-    else:
+    representation = codex_representation_problem(text)
+    if representation:
+        raise CodexConfigError(representation)
+    span = _codex_section_span(text)
+    if span is None:
         updated = text
         if updated and not updated.endswith("\n"):
             updated += "\n"
         if updated.strip():
             updated += "\n"
-        updated += block
+        updated += _codex_section_text(entry, required_env)
+    else:
+        header, env, end = span
+        merged = _merge_codex_region(
+            text[header.start():end], header, env, entry, required_env)
+        updated = text[:header.start()] + merged + text[end:]
+    problems = codex_entry_problems(
+        parse_codex_server_text(updated), entry, required_env)
+    problems += codex_preservation_problems(text, updated, required_env)
+    if problems:
+        raise CodexConfigError(
+            "the merged Codex table cannot be verified: " + "; ".join(problems))
     if updated == text:
         return None
     return _atomic_write_text(path, updated, backup_dir)
+
+
+def _atomic_write_bytes(path, payload):
+    """Atomically replace a file without creating another backup."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = (os.stat(path).st_mode & 0o777) if path.exists() else 0o600
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
+                                     prefix=f".{path.name}.",
+                                     delete=False) as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+        temporary = Path(stream.name)
+    os.chmod(temporary, mode)
+    os.replace(temporary, path)
+
+
+def _restore_prior_codex_config(path, prior_bytes, written_bytes):
+    """Restore pre-invocation bytes unless a concurrent write intervened."""
+    path = Path(path)
+    try:
+        current = path.read_bytes() if path.exists() else None
+    except OSError as exc:
+        return {"restored": False, "concurrent": True,
+                "reason": (f"cannot re-read {path.name}: "
+                           f"{exc.__class__.__name__}")}
+    if current != written_bytes:
+        return {"restored": False, "concurrent": True,
+                "reason": ("the file changed after this installer wrote it; "
+                           "leaving it untouched to preserve those changes")}
+    try:
+        if prior_bytes is None:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        else:
+            _atomic_write_bytes(path, prior_bytes)
+    except OSError as exc:
+        return {"restored": False, "concurrent": False,
+                "reason": f"restore failed: {exc.__class__.__name__}"}
+    return {"restored": True, "concurrent": False}
 
 
 def codex_manual_setup(config_path, entry, required_env):
@@ -1045,10 +1337,12 @@ def codex_manual_setup(config_path, entry, required_env):
         "path": str(config_path),
         "section": block,
         "steps": [
-            f"Add or replace exactly this server-scoped table in {config_path}:",
+            f"Ensure these installer-owned settings are present in {config_path}:",
             block,
+            "Keep every other key in that table (including tool policy, enabled "
+            "flags and extra environment entries) and every other "
+            "[mcp_servers.*] table intact.",
             "Restart Codex; a running session keeps its old client configuration.",
-            "Keep every other [mcp_servers.*] table and unrelated key intact.",
         ],
     }
 
@@ -1080,12 +1374,14 @@ def register_codex(cli=None, python=None, skill=None, timeout_ms=None,
     """Register and verify the effective Codex stdio record twice.
 
     Codex's supported per-server settings live in `config.toml`, so this
-    installer writes the orchestrator table with the executable, args, a
-    seconds timeout and the required ABDULLAH_CONFIG environment, instead of
-    claiming success from a text substring.  A stale orchestrator table is
-    repaired with a private backup while unrelated tables are preserved.  A
-    missing CLI, unverifiable reload or failed add is a non-success that carries
-    the exact manual table.
+    installer merges its owned keys (executable, args, seconds timeout and the
+    required ABDULLAH_CONFIG entry) into the orchestrator table instead of
+    replacing it.  Existing tool policy, extra environment entries and every
+    other [mcp_servers.*] table are preserved.  A stale orchestrator table is
+    repaired with a private backup; an ambiguous representation, missing CLI,
+    failed add or unverifiable reload is a non-success that carries the exact
+    manual table.  After a failed reload the pre-invocation bytes are restored
+    unless the file changed concurrently, in which case it is left untouched.
     """
     python = str(Path(python or sys.executable).resolve())
     skill = Path(skill or SKILL).resolve()
@@ -1122,8 +1418,24 @@ def register_codex(cli=None, python=None, skill=None, timeout_ms=None,
         return {**result, "state": "config_unreadable",
                 "reason": (f"cannot read {codex_file}: {state['reason']}; refusing "
                            "to rewrite or guess it")}
+    try:
+        prior_bytes = codex_file.read_bytes() if codex_file.exists() else None
+    except OSError as exc:
+        return {**result, "state": "config_unreadable",
+                "reason": (f"cannot read {codex_file}: {exc.__class__.__name__}; "
+                           "refusing to rewrite or guess it")}
+    prior_text = prior_bytes.decode("utf-8") if prior_bytes is not None else ""
+    representation = codex_representation_problem(prior_text)
+    if representation:
+        return {**result, "state": "unsupported_representation",
+                "reason": (f"refusing to rewrite {codex_file}: {representation}. "
+                           "Merge the installer-owned keys from the manual host "
+                           "table into the existing table and keep its other "
+                           "settings.")}
     problems = codex_entry_problems(state.get("record"), entry, required_env)
     changed = False
+    add_wrote = False
+    mutation_baseline = prior_bytes
     if problems:
         if inspection["state"] == "present" and state["state"] != "present":
             return {**result, "state": "unverified",
@@ -1141,32 +1453,87 @@ def register_codex(cli=None, python=None, skill=None, timeout_ms=None,
                 return {**result, "state": "add_failed",
                         "reason": (added.stderr or added.stdout
                                    or "codex mcp add failed").strip()[:600]}
+            add_wrote = True
             new_state = "registered"
+            try:
+                mutation_baseline = (
+                    codex_file.read_bytes() if codex_file.exists() else None)
+            except OSError:
+                mutation_baseline = None
         try:
             result["backup"] = write_codex_server(
                 codex_file, entry, required_env, backup_dir)
+        except CodexConfigError as exc:
+            rollback = None
+            if add_wrote:
+                rollback = _restore_prior_codex_config(
+                    codex_file, prior_bytes, mutation_baseline)
+            still_changed = bool(
+                add_wrote and not (rollback or {}).get("restored"))
+            return {**result, "changed": still_changed,
+                    "state": "unsupported_representation",
+                    "reason": (f"refusing to rewrite {codex_file}: {exc}. Merge "
+                               "the installer-owned keys from the manual host "
+                               "table into the existing table and keep its other "
+                               "settings."),
+                    "rollback": rollback}
         except OSError as exc:
-            return {**result, "state": "write_failed",
-                    "reason": exc.__class__.__name__}
+            rollback = None
+            if add_wrote:
+                rollback = _restore_prior_codex_config(
+                    codex_file, prior_bytes, mutation_baseline)
+            still_changed = bool(
+                add_wrote and not (rollback or {}).get("restored"))
+            return {**result, "changed": still_changed,
+                    "state": "write_failed",
+                    "reason": exc.__class__.__name__,
+                    "rollback": rollback}
         changed = True
     else:
         new_state = "already_registered"
 
+    try:
+        written_bytes = codex_file.read_bytes() if codex_file.exists() else None
+    except OSError:
+        written_bytes = None
     observed = None
     for _attempt in range(2):
         loaded = inspect_codex_config(codex_file)
+        try:
+            loaded_text = (codex_file.read_text(encoding="utf-8")
+                           if codex_file.exists() else "")
+        except OSError:
+            loaded_text = prior_text
         problems = codex_entry_problems(loaded.get("record"), entry, required_env)
+        problems += codex_preservation_problems(
+            prior_text, loaded_text, required_env)
         verified = inspect_codex_cli(cli, env=env)
         if verified["state"] != "present" or not all(
                 token in (verified.get("output") or "") for token in expected):
             problems.append("codex mcp get does not report the expected endpoint")
         observed = verified.get("output") or observed
         if problems:
+            if changed:
+                rollback = _restore_prior_codex_config(
+                    codex_file, prior_bytes, written_bytes)
+            else:
+                rollback = {"restored": False, "concurrent": False,
+                            "reason": "no Codex file was written"}
+            if rollback.get("restored"):
+                changed = False
+                recovery = "the previous Codex configuration was restored"
+            elif rollback.get("concurrent"):
+                recovery = ("the previous Codex configuration was NOT restored "
+                            "because the file changed concurrently")
+            else:
+                recovery = ("the previous Codex configuration was NOT restored: "
+                            + str(rollback.get("reason")))
             return {**result, "changed": changed, "state": "unverified",
-                    "reason": ("registration could not be verified twice after "
-                               "writing it; inspect `codex mcp get` and the "
-                               "manual table"),
+                    "reason": ("registration could not be verified twice; "
+                               + recovery + "; inspect `codex mcp get` and "
+                               "apply the manual host table"),
                     "problems": problems, "observed": observed,
+                    "rollback": rollback,
                     "backup": str(result["backup"]) if result["backup"] else None}
     record = inspect_codex_config(codex_file).get("record")
     return {**result, "ok": True, "changed": changed, "state": new_state,
