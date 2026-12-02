@@ -108,18 +108,6 @@ class CommandRecipeTests(unittest.TestCase):
                 self.assertEqual(decision["denial"]["category"], category)
                 self.assertIsNone(decision["exception"])
 
-    def test_docker_exit_and_attestation_overrides_are_not_recipes(self):
-        for argv in (
-                ["docker", "compose", "run", "--user", "1000", "web", "pytest"],
-                ["docker", "compose", "run", "-v", "/tmp:/work", "web", "pytest"],
-                ["docker", "compose", "run", "--entrypoint", "/bin/sh", "web", "pytest"],
-                ["docker", "compose", "run", "--env-file", ".env", "web", "pytest"],
-                ["docker", "compose", "up", "web"],
-                ["docker", "compose", "run", "web", "bash", "-c", "pytest"]):
-            with self.subTest(argv=argv):
-                decision = self.policy(argv)
-                self.assertFalse(decision["allowed"], decision)
-
     def test_executable_identity_mismatch_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -143,16 +131,28 @@ class CommandRecipeTests(unittest.TestCase):
 
 
 class SourceIdentityTests(RepositoryFixture):
-    def test_text_path_and_executable_mode_change_signature(self):
+    def test_worktree_and_git_metadata_changes_change_signature(self):
         before = self.snapshot()
         self.assertEqual(orc.signature(before),
                          orc.signature(self.snapshot(str(self.project))))
+
+        # The executable bit is part of the recorded worktree state.
         (self.project / "app.py").chmod(0o755)
         after = self.snapshot()
         self.assertNotEqual(orc.signature(before), orc.signature(after))
         self.assertIn("mode=755", after["changed"]["app.py"])
+        (self.project / "app.py").chmod(0o644)
 
-    def test_assume_unchanged_and_skip_worktree_edits_change_signature(self):
+        # A checkout-local exclusion rule changes the observed source.
+        clean = orc.signature(self.snapshot())
+        exclude = self.project / ".git" / "info" / "exclude"
+        exclude.write_text("hidden-by-local-exclude.py\n")
+        after = self.snapshot()
+        self.assertNotEqual(clean, orc.signature(after))
+        self.assertEqual(after["git_excludes"]["info_exclude"],
+                         orc._sha256_file(exclude))
+
+        # Assume-unchanged and skip-worktree edits are still observed.
         for flag in ("--assume-unchanged", "--skip-worktree"):
             with self.subTest(flag=flag):
                 path = self.project / f"{flag.strip('-')}.py"
@@ -168,7 +168,7 @@ class SourceIdentityTests(RepositoryFixture):
                 git_run(self.project, "update-index", "--no-" + flag.strip("-"),
                         path.name)
 
-    def test_submodule_content_change_changes_signature(self):
+        # Submodule content is part of the source signature.
         sub = self.root / "sub"
         sub.mkdir()
         git_run(sub, "init", "-q")
@@ -186,15 +186,6 @@ class SourceIdentityTests(RepositoryFixture):
         after = self.snapshot()
         self.assertNotEqual(orc.signature(before), orc.signature(after))
 
-    def test_checkout_local_exclusion_change_changes_signature(self):
-        before = self.snapshot()
-        exclude = self.project / ".git" / "info" / "exclude"
-        exclude.write_text("hidden-by-local-exclude.py\n")
-        after = self.snapshot()
-        self.assertNotEqual(orc.signature(before), orc.signature(after))
-        self.assertEqual(after["git_excludes"]["info_exclude"],
-                         orc._sha256_file(exclude))
-
     def test_disabled_heuristic_reports_declared_only_incomplete(self):
         cfg = shipped_config()
         cfg["verification"]["runtime_inputs"]["heuristic"] = False
@@ -205,7 +196,7 @@ class SourceIdentityTests(RepositoryFixture):
         snapshot = orc.source_snapshot(self.project, cfg=cfg)
         self.assertFalse(snapshot["provenance_complete"])
 
-    def test_declared_disposable_output_keeps_signature_stable(self):
+    def test_disposable_outputs_are_exempt_but_tracked_files_are_not(self):
         cfg = shipped_config()
         cfg["verification"]["runtime_inputs"]["disposable"] = ["build/"]
         before = orc.source_snapshot(self.project, cfg=cfg)
@@ -220,12 +211,12 @@ class SourceIdentityTests(RepositoryFixture):
         self.assertNotIn("build/report.txt",
                          after["runtime_inputs"]["files"])
 
-    def test_tracked_file_is_never_exempted_as_disposable(self):
-        cfg = shipped_config()
-        cfg["verification"]["runtime_inputs"]["disposable"] = ["app.py"]
-        before = orc.source_snapshot(self.project, cfg=cfg)
+        # A tracked file can never be declared disposable.
+        tracked_cfg = shipped_config()
+        tracked_cfg["verification"]["runtime_inputs"]["disposable"] = ["app.py"]
+        before = orc.source_snapshot(self.project, cfg=tracked_cfg)
         (self.project / "app.py").write_text("value = 2\n")
-        after = orc.source_snapshot(self.project, cfg=cfg)
+        after = orc.source_snapshot(self.project, cfg=tracked_cfg)
         self.assertNotEqual(orc.signature(before), orc.signature(after))
 
 
@@ -257,17 +248,28 @@ class DockerEvidenceTests(unittest.TestCase):
             self.assertEqual(proof["source_mount"]["source"],
                              str(project.resolve()))
 
-    def test_attestation_breaking_overrides_raise(self):
+    def test_attestation_breaking_docker_overrides_are_neither_recipes_nor_attestable(self):
+        options = (["--entrypoint", "/bin/sh"], ["-v", "/tmp:/work"],
+                   ["--user", "1000"], ["--name", "fixed"],
+                   ["--env-file", ".env"])
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
-            for option in (["--entrypoint", "/bin/sh"], ["-v", "/tmp:/work"],
-                           ["--user", "1000"], ["--name", "fixed"],
-                           ["--env-file", ".env"]):
-                with self.subTest(option=option[0]):
+            for option in options:
+                with self.subTest(layer="attestation", option=option[0]):
                     with self.assertRaisesRegex(RuntimeError, "attestation-breaking"):
                         orc.check_docker_source(
                             project,
                             ["docker", "compose", "run", *option, "web", "pytest"])
+        for argv in (
+                ["docker", "compose", "run", "--user", "1000", "web", "pytest"],
+                ["docker", "compose", "run", "-v", "/tmp:/work", "web", "pytest"],
+                ["docker", "compose", "run", "--entrypoint", "/bin/sh", "web", "pytest"],
+                ["docker", "compose", "run", "--env-file", ".env", "web", "pytest"],
+                ["docker", "compose", "up", "web"],
+                ["docker", "compose", "run", "web", "bash", "-c", "pytest"]):
+            with self.subTest(layer="policy", argv=argv):
+                decision = orc.verification_command_policy(argv, shipped_config())
+                self.assertFalse(decision["allowed"], decision)
 
     def _record(self, project, proof):
         snapshot = orc.source_snapshot(project, cfg=shipped_config())
@@ -322,33 +324,30 @@ class DockerEvidenceTests(unittest.TestCase):
 
 
 class ReadOnlyProfileTests(unittest.TestCase):
-    def test_v2_grep_and_glob_deny_env_but_allow_example(self):
-        for role in ("explorer", "reviewer", "implementer"):
-            with self.subTest(role=role):
-                self.assertTrue(orc.validate_worker_profile(role, "v2"))
-                rules = orc.opencode_profile(role, "v2")["permissions"]
-                for action in ("read", "glob", "grep"):
-                    self.assertEqual(
-                        orc.v2_effective_permission(rules, action, ".env"), "deny")
-                    self.assertEqual(
-                        orc.v2_effective_permission(
-                            rules, action, "config/.env.production"), "deny")
-                    self.assertEqual(
-                        orc.v2_effective_permission(
-                            rules, action, ".env.example"), "allow")
+    def test_read_only_profiles_deny_env_and_allow_example(self):
+        for dialect in ("v1", "v2"):
+            for role in ("explorer", "reviewer", "implementer"):
+                with self.subTest(dialect=dialect, role=role):
+                    self.assertTrue(orc.validate_worker_profile(role, dialect))
+                    profile = orc.opencode_profile(role, dialect)
+                    if dialect == "v2":
+                        rules = profile["permissions"]
 
-    def test_v1_read_only_profile_denies_env(self):
-        for role in ("explorer", "reviewer", "implementer"):
-            with self.subTest(role=role):
-                self.assertTrue(orc.validate_worker_profile(role, "v1"))
-                permission = orc.opencode_profile(role, "v1")["permission"]
-                for action in ("read", "glob", "grep"):
-                    self.assertEqual(
-                        orc._v1_effective_permission(permission, action, ".env"),
-                        "deny")
-                    self.assertEqual(
-                        orc._v1_effective_permission(
-                            permission, action, ".env.example"), "allow")
+                        def effective(action, path):
+                            return orc.v2_effective_permission(rules, action, path)
+                    else:
+                        permission = profile["permission"]
+
+                        def effective(action, path):
+                            return orc._v1_effective_permission(
+                                permission, action, path)
+                    for action in ("read", "glob", "grep"):
+                        self.assertEqual(effective(action, ".env"), "deny")
+                        self.assertEqual(effective(action, ".env.example"), "allow")
+                        if dialect == "v2":
+                            self.assertEqual(
+                                effective(action, "config/.env.production"),
+                                "deny")
 
     def test_safe_named_escaping_symlink_is_a_read_boundary_blocker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -401,7 +400,7 @@ class ReadOnlyProfileTests(unittest.TestCase):
 
 
 class CredentialScrubTests(unittest.TestCase):
-    def test_url_query_and_proxy_credentials_are_removed(self):
+    def test_credentials_are_scrubbed_from_env_diagnostics_and_installer(self):
         with patch.dict(os.environ, {
                 "HTTPS_PROXY": "http://alice:synthetic-secret@proxy.invalid:8080/?token=zz",
                 "PIP_INDEX_URL": "https://user:synthetic-pass@index.invalid/simple?token=q&x=2",
@@ -416,7 +415,7 @@ class CredentialScrubTests(unittest.TestCase):
             self.assertNotIn("synthetic-pass", value)
             self.assertNotIn("token=", value)
 
-    def test_diagnostic_projection_scrubs_synthetic_urls(self):
+        # Diagnostic projections drop URL credentials and secret query keys.
         synthetic = {
             "proxy": "http://u:p@proxy.invalid/?access_token=abc",
             "route": "https://route.invalid/v1?signature=sig&model=safe",
@@ -430,7 +429,7 @@ class CredentialScrubTests(unittest.TestCase):
         self.assertNotIn("access_token", json.dumps(scrubbed))
         self.assertNotIn("signature", json.dumps(scrubbed))
 
-    def test_installer_diagnostic_path_scrubs_synthetic_values(self):
+        # The installer diagnostic path applies the same redaction.
         path = Path(orc.HERE) / "install_wsl.py"
         spec = importlib.util.spec_from_file_location("abdullah_install_wsl_test", path)
         module = importlib.util.module_from_spec(spec)
