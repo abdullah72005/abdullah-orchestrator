@@ -47,3 +47,29 @@ jobs:
           export ABDULLAH_CONFIG="$RUNNER_TEMP/live-config.json"
           python -m unittest discover -s scripts/tests -p "test_orchestrator.py"
           python -m unittest discover -s scripts/tests -p "test_batch1_corrections.py"
+
+  archive:
+    name: Archived suites (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compile supervisor
+        run: python -m compileall -q scripts
+
+      - name: Run archived provenance suites
+        env:
+          PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
+        run: python -m unittest discover -s scripts/tests_archive -v
+

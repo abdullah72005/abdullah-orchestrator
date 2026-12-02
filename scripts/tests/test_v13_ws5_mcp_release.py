@@ -47,7 +47,7 @@ class McpHandshakeTests(unittest.TestCase):
         self.assertEqual(info["version"], orc.SUPERVISOR_VERSION)
         self.assertEqual(info["productVersion"], orc.PRODUCT_VERSION)
 
-    def test_notifications_never_receive_a_reply(self):
+    def test_notifications_are_silent_and_malformed_envelopes_are_typed(self):
         self.assertIsNone(orc.mcp_handle(
             {"jsonrpc": "2.0", "method": "notifications/initialized"}))
         self.assertIsNone(orc.mcp_handle(
@@ -56,7 +56,6 @@ class McpHandshakeTests(unittest.TestCase):
         self.assertIsNone(orc.mcp_handle(
             {"jsonrpc": "2.0", "method": "unknown/notification"}))
 
-    def test_invalid_envelopes_and_methods_have_jsonrpc_errors(self):
         self.assertEqual(orc.mcp_handle([])["error"]["code"], -32600)
         self.assertEqual(orc.mcp_handle({"jsonrpc": "1.0", "id": 1,
                                          "method": "ping"})["error"]["code"], -32600)
@@ -68,7 +67,7 @@ class McpHandshakeTests(unittest.TestCase):
                                          "method": "tools/call",
                                          "params": []})["error"]["code"], -32602)
 
-    def test_parse_error_batch_and_utf8_are_framed_on_a_byte_stream(self):
+        # Parse errors, batch rejection and UTF-8 survive byte framing.
         payload = (
             "not json\n"
             + json.dumps([]) + "\n"
@@ -155,7 +154,7 @@ class InstallerTests(unittest.TestCase):
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
         return script, state, log
 
-    def test_register_verifies_the_final_record_twice(self):
+    def test_register_verifies_final_record_and_refuses_conflict(self):
         script, state, log = self._fake_codex()
         env = {**os.environ, "FAKE_CODEX_STATE": str(state),
                "FAKE_CODEX_LOG": str(log)}
@@ -168,30 +167,31 @@ class InstallerTests(unittest.TestCase):
         calls = log.read_text().splitlines()
         self.assertGreaterEqual(sum(1 for item in calls if item.startswith("mcp get")), 3)
 
-    def test_conflicting_codex_entry_is_not_overwritten(self):
+        # An existing unrelated entry is never overwritten.
+        before = log.read_text()
         script, state, log = self._fake_codex(existing="command: other-py other.py mcp")
-        env = {**os.environ, "FAKE_CODEX_STATE": str(state),
-               "FAKE_CODEX_LOG": str(log)}
-        result = installer.register_codex(cli=str(script), python=sys.executable,
-                                          skill=SRC.parent.parent, env=env)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["state"], "conflict")
-        self.assertNotIn("mcp add", log.read_text())
+        conflict = installer.register_codex(cli=str(script), python=sys.executable,
+                                            skill=SRC.parent.parent, env=env)
+        self.assertFalse(conflict["ok"])
+        self.assertEqual(conflict["state"], "conflict")
+        new_calls = log.read_text()[len(before):]
+        self.assertNotIn("mcp add", new_calls)
 
-    def test_missing_cli_reports_the_manual_fallback(self):
+    def test_missing_cli_and_config_path_fallback(self):
         result = installer.register_codex(cli=None, python=sys.executable,
                                           skill=SRC.parent.parent,
                                           env={**os.environ, "PATH": ""})
         self.assertFalse(result["ok"])
         self.assertIn("codex mcp add", result["manual_command"])
 
-    def test_config_path_honors_abdullah_config(self):
         target = self.root / "custom" / "config.json"
-        with patch.dict(os.environ, {"ABDULLAH_CONFIG": str(target)}):
+        with patch.dict(os.environ, {"ABDULLAH_CONFIG": str(target),
+                                     "PATH": ""}):
             self.assertEqual(installer.effective_config_path(), target)
-            self.assertEqual(installer.register_codex(
-                cli=None, python=sys.executable, skill=SRC.parent.parent)["required_env"]
-                ["ABDULLAH_CONFIG"], str(target))
+            fallback = installer.register_codex(
+                cli=None, python=sys.executable, skill=SRC.parent.parent)
+            self.assertEqual(fallback["required_env"]["ABDULLAH_CONFIG"],
+                             str(target))
 
 
 if __name__ == "__main__":
