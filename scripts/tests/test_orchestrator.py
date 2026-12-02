@@ -145,7 +145,7 @@ class ControlTests(unittest.TestCase):
             "PATH": str(fixture_bin) + ":" + os.environ.get("PATH", "")})
         path_patch.start()
         self.addCleanup(path_patch.stop)
-        self.rundir = self.root / "runs/test-run00-ws1"
+        self.rundir = self.root / "runs/test-run00"
         self.rundir.mkdir(parents=True)
         test_cfg = orc.read_json(orc.HERE / "config.example.json")
         test_cfg.setdefault("authorization", {})["sensitive_cli_enabled"] = True
@@ -162,7 +162,7 @@ class ControlTests(unittest.TestCase):
         self.addCleanup(cfg_patch.stop)
         self.cfg = orc.config()
         self.state = {
-            "id": "test-run00-ws1", "status": "running", "phase": "plan",
+            "id": "test-run00", "status": "running", "phase": "plan",
             "project": str(self.project), "host": "codex", "goal": "Add a feature",
             "plan_approval": False, "batch_index": 0, "corrections": 0, "correction": "",
             "plan": None, "active_job": None, "completed_jobs": [], "failed_jobs": [],
@@ -389,7 +389,7 @@ class ControlTests(unittest.TestCase):
         self.assertIn("Architect — strong Sol / Opus",
                       orc.render_prompt(request["kind"], request["context"]))
         self.assertEqual(self.state["phase"], "implement")
-        self.assertEqual(self.state["id"], "test-run00-ws1")
+        self.assertEqual(self.state["id"], "test-run00")
         self.assertEqual(self.state["goal"], "Add a feature")
         self.assertEqual(self.state["completed_jobs"], [])
 
@@ -407,7 +407,7 @@ class ControlTests(unittest.TestCase):
         orc.save(self.rundir, self.state)
         with patch.object(orc, "load", return_value=(self.rundir, self.state)):
             with patch.object(orc, "advance") as blocked_advance:
-                orc.serve("test-run00-ws1")
+                orc.serve("test-run00")
                 blocked_advance.assert_not_called()
         self.assertEqual(self.state["status"], "uncertain")
 
@@ -475,7 +475,7 @@ class ControlTests(unittest.TestCase):
             with patch.object(orc, "detach"):
                 with patch.object(orc, "require_human_operator",
                                   return_value={"actor": "test", "method": "test"}):
-                    orc.modify("test-run00-ws1", "approve-fallback", "implementer")
+                    orc.modify("test-run00", "approve-fallback", "implementer")
         self.assertEqual(self.state["fallback_authorization"]["role"], "implementer")
         self.assertEqual(self.state["status"], "running")
         # After dispatch, host model—not a secretly selected free Go model.

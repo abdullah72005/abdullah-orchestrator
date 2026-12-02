@@ -61,7 +61,7 @@ class Batch1Corrections(unittest.TestCase):
             state["status"] = "complete"
         with patch.object(orc, "advance", side_effect=fake_advance) as advance, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            orc.serve("test-run00-ws1")
+            orc.serve("test-run00")
         advance.assert_not_called()
         self.assertIn("checkout_conflict", out.getvalue())
         self.assertEqual((self.rundir / "state.json").read_bytes(), before)
@@ -71,17 +71,17 @@ class Batch1Corrections(unittest.TestCase):
         self._save()
         with patch.object(orc, "detach") as detach:
             with self.assertRaises(orc.CheckoutOwnedError):
-                orc.modify("test-run00-ws1", "resume")
+                orc.modify("test-run00", "resume")
             detach.assert_not_called()
         self.state["status"] = "awaiting_plan_approval"
         self._save()
         with self.assertRaises(orc.CheckoutOwnedError):
-            orc.modify_locked(self.rundir, self.state, "test-run00-ws1", "approve-plan")
+            orc.modify_locked(self.rundir, self.state, "test-run00", "approve-plan")
         self.state["status"] = "blocked"
         self.state["phase"] = "implement"
         self._save()
         with self.assertRaises(orc.CheckoutOwnedError):
-            orc.modify_locked(self.rundir, self.state, "test-run00-ws1", "approve-fallback",
+            orc.modify_locked(self.rundir, self.state, "test-run00", "approve-fallback",
                               role="implementer")
         self.state.update(explorer_policy="on_demand", status="running", phase="plan",
                           active_job={"id": "parent-job", "role": "architect",
@@ -89,13 +89,13 @@ class Batch1Corrections(unittest.TestCase):
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
                 patch.object(orc, "call_model") as call:
             with self.assertRaises(orc.CheckoutOwnedError):
-                orc.explore(SimpleNamespace(run="test-run00-ws1", task="inspect",
+                orc.explore(SimpleNamespace(run="test-run00", task="inspect",
                                             parent_job="parent-job"))
             call.assert_not_called()
 
     def test_stage_conflict_is_actionable_and_not_stage_loop(self):
         self._conflicting_run(self.runs)
-        result = orc.stage_run("test-run00-ws1")
+        result = orc.stage_run("test-run00")
         self.assertFalse(result["ok"])
         self.assertIn("other-run-01", result["error"])
         self.assertIn("retire", result["error"])
@@ -136,19 +136,19 @@ class Batch1Corrections(unittest.TestCase):
                                         "status": "running", **ident}
             self._save()
             with self.assertRaisesRegex(RuntimeError, "not proven stopped"):
-                orc.retire_run("test-run00-ws1", "reason", "ack")
+                orc.retire_run("test-run00", "reason", "ack")
         finally:
             proc.kill()
             proc.wait(timeout=5)
 
         marked = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                                   start_new_session=True,
-                                  env={**os.environ, "ABDULLAH_RUN_ID": "test-run00-ws1"})
+                                  env={**os.environ, "ABDULLAH_RUN_ID": "test-run00"})
         try:
             self.state["active_job"] = None
             self._save()
             with self.assertRaisesRegex(RuntimeError, "run identity"):
-                orc.retire_run("test-run00-ws1", "reason", "ack")
+                orc.retire_run("test-run00", "reason", "ack")
         finally:
             marked.kill()
             marked.wait(timeout=5)
@@ -156,7 +156,7 @@ class Batch1Corrections(unittest.TestCase):
         self.state["active_check"] = {"argv": ["true"], "log": "log"}
         self._save()
         with self.assertRaisesRegex(RuntimeError, "not proven stopped"):
-            orc.retire_run("test-run00-ws1", "reason", "ack")
+            orc.retire_run("test-run00", "reason", "ack")
 
     def test_retire_and_adopt_synthetic_legacy_states(self):
         project = self._repo("legacy-synthetic-project")
@@ -345,10 +345,10 @@ class Batch1Corrections(unittest.TestCase):
         self.state["status"] = "uncertain"
         self._save()
         with self.assertRaisesRegex(RuntimeError, "launch-missing"):
-            orc.reconcile_run("test-run00-ws1")
+            orc.reconcile_run("test-run00")
         with self.assertRaisesRegex(RuntimeError, "requires --evidence"):
-            orc.reconcile_run("test-run00-ws1", launch_missing=True, evidence="")
-        result = orc.reconcile_run("test-run00-ws1", launch_missing=True,
+            orc.reconcile_run("test-run00", launch_missing=True, evidence="")
+        result = orc.reconcile_run("test-run00", launch_missing=True,
                                    evidence="inspected: no launch file, no matching process")
         self.assertEqual(result["status"], "paused")
         self.assertIsNone(orc.read_json(self.rundir / "state.json")["active_check"])
@@ -357,8 +357,8 @@ class Batch1Corrections(unittest.TestCase):
 
         tracker = self._missing_tracker()
         with self.assertRaisesRegex(RuntimeError, "launch-missing"):
-            orc.reconcile_explorer("test-run00-ws1")
-        orc.reconcile_explorer("test-run00-ws1", launch_missing=True,
+            orc.reconcile_explorer("test-run00")
+        orc.reconcile_explorer("test-run00", launch_missing=True,
                                evidence="inspected: no launch file or process")
         self.assertIsNone(orc.read_json(tracker / "state.json")["active_job"])
 
@@ -381,7 +381,7 @@ class Batch1Corrections(unittest.TestCase):
         self.assertIsNotNone(merged.get("pid_start"))
         saved["status"] = "uncertain"
         orc.save(self.rundir, saved)
-        result = orc.reconcile_run("test-run00-ws1")
+        result = orc.reconcile_run("test-run00")
         self.assertEqual(result["status"], "paused")
 
         fake = self.root / "codex"
@@ -404,7 +404,7 @@ class Batch1Corrections(unittest.TestCase):
         self.assertIsNotNone(merged.get("pid_start"))
         saved["status"] = "uncertain"
         orc.save(self.rundir, saved)
-        result = orc.reconcile_run("test-run00-ws1")
+        result = orc.reconcile_run("test-run00")
         self.assertEqual(result["status"], "paused")
 
         tracker = self.rundir / "explorations" / "tracker"
@@ -418,7 +418,7 @@ class Batch1Corrections(unittest.TestCase):
             "active_job": {"id": "e-dead", "role": "explorer", "kind": "explorer",
                            "launch_file": str(launch), "status": "running"},
             "completed_jobs": [], "failed_jobs": [], "explorer_calls": 1})
-        orc.reconcile_explorer("test-run00-ws1")
+        orc.reconcile_explorer("test-run00")
         self.assertIsNone(orc.read_json(tracker / "state.json")["active_job"])
 
     # ------------------------------------------------------------------
@@ -460,7 +460,7 @@ class Batch1Corrections(unittest.TestCase):
         self.state.update(explorer_policy="on_demand", status="running", phase="plan",
                           active_job={"id": "parent-job", "role": "architect",
                                       "status": "running"})
-        args = SimpleNamespace(run="test-run00-ws1", task="inspect", parent_job="parent-job")
+        args = SimpleNamespace(run="test-run00", task="inspect", parent_job="parent-job")
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
                 patch.dict(os.environ, {"ABDULLAH_PARENT_JOB": "different-job"}), \
                 patch.object(orc, "call_model") as call:
@@ -473,7 +473,7 @@ class Batch1Corrections(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "different run"):
                 orc.explore(args)
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
-                patch.dict(os.environ, {**base_env, "ABDULLAH_RUN_ID": "test-run00-ws1",
+                patch.dict(os.environ, {**base_env, "ABDULLAH_RUN_ID": "test-run00",
                                         "ABDULLAH_STAGE": "decision"}):
             with self.assertRaisesRegex(RuntimeError, "does not match run phase"):
                 orc.explore(args)
@@ -489,7 +489,7 @@ class Batch1Corrections(unittest.TestCase):
             return report, {"id": "e1"}
         def call_explore():
             try:
-                orc.explore(SimpleNamespace(run="test-run00-ws1", task="inspect",
+                orc.explore(SimpleNamespace(run="test-run00", task="inspect",
                                             parent_job="parent-job"))
                 return "ok"
             except Exception as exc:

@@ -109,7 +109,7 @@ class CheckpointCSecurity(unittest.TestCase):
         preview_state.update(model_routes=self._routes())
         orc.save(self.rundir, preview_state)
         before = (self.rundir / "state.json").read_bytes()
-        result = orc.compatibility_run("test-run00-ws1")
+        result = orc.compatibility_run("test-run00")
         self.assertFalse(result["writes"])
         self.assertEqual(result["status"], "legacy")
         self.assertEqual((self.rundir / "state.json").read_bytes(), before)
@@ -119,7 +119,7 @@ class CheckpointCSecurity(unittest.TestCase):
         orc.save(self.rundir, newer_state)
         with patch.object(orc, "advance") as advance:
             with self.assertRaisesRegex(RuntimeError, "newer"):
-                orc.stage_run("test-run00-ws1")
+                orc.stage_run("test-run00")
         advance.assert_not_called()
 
     def test_migration_backs_up_and_resets_progress(self):
@@ -128,7 +128,7 @@ class CheckpointCSecurity(unittest.TestCase):
         legacy.update(status="paused", active_job=None, active_check=None)
         orc.save(self.rundir, legacy)
         backup_dir = self.root / "migration-backups"
-        result = orc.migrate_run("test-run00-ws1", str(backup_dir))
+        result = orc.migrate_run("test-run00", str(backup_dir))
         self.assertTrue(result["migrated"])
         backup = Path(result["backup"])
         self.assertTrue(backup.is_file())
@@ -146,7 +146,7 @@ class CheckpointCSecurity(unittest.TestCase):
                       check_progress={"identity": {"old": True}},
                       verification={"path": "/tmp/old", "passed": True})
         orc.save(self.rundir, legacy)
-        result = orc.migrate_run("test-run00-ws1", str(self.root / "migrate-verify"))
+        result = orc.migrate_run("test-run00", str(self.root / "migrate-verify"))
         self.assertTrue(result["migrated"])
         saved = orc.read_json(self.rundir / "state.json")
         self.assertIsNone(saved.get("check_progress"))
@@ -159,7 +159,7 @@ class CheckpointCSecurity(unittest.TestCase):
                       plan={"batches": [{"title": "x"}]}, verification=None,
                       single_batch_verification={"path": "old"})
         orc.save(self.rundir, legacy)
-        orc.migrate_run("test-run00-ws1", str(self.root / "migrate-accept"))
+        orc.migrate_run("test-run00", str(self.root / "migrate-accept"))
         saved = orc.read_json(self.rundir / "state.json")
         self.assertEqual(saved["phase"], "verify")
         self.assertNotIn("single_batch_verification", saved)
@@ -168,7 +168,7 @@ class CheckpointCSecurity(unittest.TestCase):
         legacy.update(phase="integrate", status="paused", batch_index=1,
                       plan={"batches": [{"title": "x"}]}, verification=None)
         orc.save(self.rundir, legacy)
-        orc.migrate_run("test-run00-ws1", str(self.root / "migrate-integrate"))
+        orc.migrate_run("test-run00", str(self.root / "migrate-integrate"))
         saved = orc.read_json(self.rundir / "state.json")
         self.assertEqual(saved["phase"], "integrate")
         self.assertEqual(saved["batch_index"], 1)
@@ -195,18 +195,18 @@ class CheckpointCSecurity(unittest.TestCase):
         cfg = self._cfg()
         cfg.setdefault("authorization", {})["sensitive_cli_enabled"] = False
         with patch.object(orc, "config", return_value=cfg):
-            for call in (lambda: orc.retire_run("test-run00-ws1", "r", "a"),
-                         lambda: orc.adopt_run("test-run00-ws1"),
+            for call in (lambda: orc.retire_run("test-run00", "r", "a"),
+                         lambda: orc.adopt_run("test-run00"),
                          lambda: orc.checkout_recover(self.project, "owner", "r", "a"),
-                         lambda: orc.migrate_run("test-run00-ws1"),
-                         lambda: orc.acknowledge_legacy_verification("test-run00-ws1", "r", "a")):
+                         lambda: orc.migrate_run("test-run00"),
+                         lambda: orc.acknowledge_legacy_verification("test-run00", "r", "a")):
                 with self.subTest(call=call):
                     with self.assertRaisesRegex(RuntimeError, "disabled"):
                         call()
         with patch.object(orc, "config", return_value=cfg), \
                 patch.object(orc, "retire_run") as retire, \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            code = orc.main(["retire", "test-run00-ws1", "--reason", "r",
+            code = orc.main(["retire", "test-run00", "--reason", "r",
                              "--acknowledge", "a"])
         self.assertEqual(code, 2)
         retire.assert_not_called()
@@ -216,7 +216,7 @@ class CheckpointCSecurity(unittest.TestCase):
         orc.save(self.rundir, self.state)
         with patch.object(orc, "config", return_value=cfg):
             with self.assertRaisesRegex(RuntimeError, "disabled"):
-                orc.modify("test-run00-ws1", "reconcile", launch_missing=True,
+                orc.modify("test-run00", "reconcile", launch_missing=True,
                            evidence="inspected")
 
     def test_incompatible_state_blocks_resume_and_stage(self):
@@ -224,7 +224,7 @@ class CheckpointCSecurity(unittest.TestCase):
         newer["status"] = "paused"; newer["active_job"] = None; newer["active_check"] = None
         orc.save(self.rundir, newer)
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            code = orc.main(["resume", "test-run00-ws1"])
+            code = orc.main(["resume", "test-run00"])
         self.assertEqual(code, 2)
         self.assertIn("execution-compatible", err.getvalue())
         self.assertEqual(orc.read_json(self.rundir / "state.json")["status"], "paused")
@@ -235,12 +235,12 @@ class CheckpointCSecurity(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "execution-compatible"):
             orc.assert_state_compatible(changed)
         with self.assertRaisesRegex(RuntimeError, "execution-compatible"):
-            orc.stage_run("test-run00-ws1")
+            orc.stage_run("test-run00")
         changed.update(status="paused", schema_version=orc.STATE_SCHEMA_VERSION,
                        supervisor_version="0.0.1",
                        config_schema_version=orc.CONFIG_SCHEMA_VERSION)
         orc.save(self.rundir, changed)
-        result = orc.migrate_run("test-run00-ws1", str(self.root / "migrate-config"))
+        result = orc.migrate_run("test-run00", str(self.root / "migrate-config"))
         self.assertTrue(result["migrated"])
         self.assertEqual(orc.read_json(self.rundir / "state.json")["supervisor_version"],
                          orc.SUPERVISOR_VERSION)
@@ -249,12 +249,12 @@ class CheckpointCSecurity(unittest.TestCase):
         self.state.update(status="running", schema_version=1)
         orc.save(self.rundir, self.state)
         with self.assertRaisesRegex(RuntimeError, "Interrupt|paused"):
-            orc.migrate_run("test-run00-ws1", str(self.root / "migrate-running"))
+            orc.migrate_run("test-run00", str(self.root / "migrate-running"))
         self.state.update(status="paused", schema_version=1,
                           active_job={"id": "j", "status": "running"})
         orc.save(self.rundir, self.state)
         with self.assertRaisesRegex(RuntimeError, "active|uncertain"):
-            orc.migrate_run("test-run00-ws1", str(self.root / "migrate-active"))
+            orc.migrate_run("test-run00", str(self.root / "migrate-active"))
 
     def test_recovery_does_not_require_current_config_hash(self):
         changed = dict(self.state)
@@ -263,7 +263,7 @@ class CheckpointCSecurity(unittest.TestCase):
                                    "launch_file": str(self.root / "missing.json")})
         orc.save(self.rundir, changed)
         with self.assertRaisesRegex(RuntimeError, "unproven|not proven"):
-            orc.modify("test-run00-ws1", "reconcile")
+            orc.modify("test-run00", "reconcile")
 
     def test_model_routes_remain_go_only(self):
         for role in ("explorer", "implementer", "reviewer"):

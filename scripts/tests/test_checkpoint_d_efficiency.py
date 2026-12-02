@@ -35,7 +35,7 @@ class CheckpointDEfficiency(unittest.TestCase):
                           verification={"path": "/tmp/old", "passed": True},
                           review={"status": "complete", "findings": []})
         orc.save(self.rundir, self.state)
-        result = orc.amend_run("test-run00-ws1", "Change the required behavior",
+        result = orc.amend_run("test-run00", "Change the required behavior",
                                architect_review=True)
         self.assertTrue(result["persisted"])
         saved = orc.read_json(self.rundir / "state.json")
@@ -54,7 +54,7 @@ class CheckpointDEfficiency(unittest.TestCase):
                     "blocker": ""}
         # A clear new requirement replans directly; no diagnosis hop.
         with patch.object(orc, "strong_call", side_effect=[new_plan]):
-            orc.resume_run("test-run00-ws1")
+            orc.resume_run("test-run00")
             orc.advance(self.rundir, orc.read_json(self.rundir / "state.json"), self.cfg)
         final = orc.read_json(self.rundir / "state.json")
         self.assertEqual(final["phase"], "implement")
@@ -67,7 +67,7 @@ class CheckpointDEfficiency(unittest.TestCase):
         base = copy.deepcopy(self.state)
         self.state.update(phase="implement", status="paused")
         orc.save(self.rundir, self.state)
-        orc.amend_run("test-run00-ws1", "Fix the typo", architect_review=False, kind="correction")
+        orc.amend_run("test-run00", "Fix the typo", architect_review=False, kind="correction")
         saved = orc.read_json(self.rundir / "state.json")
         self.assertEqual(saved["amendments"][-1]["kind"], "minor")
         self.assertEqual(saved["phase"], "implement")
@@ -89,7 +89,7 @@ class CheckpointDEfficiency(unittest.TestCase):
                                            "path": str(jobdir)}],
                           last_consumed_job_id=None)
         orc.save(self.rundir, self.state)
-        orc.amend_run("test-run00-ws1", "minor fix", architect_review=False)
+        orc.amend_run("test-run00", "minor fix", architect_review=False)
         saved = orc.read_json(self.rundir / "state.json")
         self.assertIsNone(orc.cached_job_report(self.rundir, saved, "implementer"))
 
@@ -99,8 +99,8 @@ class CheckpointDEfficiency(unittest.TestCase):
         self.state.update(phase="accept", status="paused",
                           accepted_batches=[{"index": 0}])
         orc.save(self.rundir, self.state)
-        orc.amend_run("test-run00-ws1", "material change", architect_review=True)
-        orc.amend_run("test-run00-ws1", "minor follow-up", architect_review=False)
+        orc.amend_run("test-run00", "material change", architect_review=True)
+        orc.amend_run("test-run00", "minor follow-up", architect_review=False)
         saved = orc.read_json(self.rundir / "state.json")
         self.assertEqual(saved["amendments"][-1]["kind"], "material")
         self.assertEqual(saved["phase"], "plan")
@@ -116,7 +116,7 @@ class CheckpointDEfficiency(unittest.TestCase):
                           "role": "architect", "status": "complete",
                           "path": str(pending)}], amendment_epoch=0)
         orc.save(self.rundir, self.state)
-        orc.amend_run("test-run00-ws1", "new plan required", architect_review=True)
+        orc.amend_run("test-run00", "new plan required", architect_review=True)
         saved = orc.read_json(self.rundir / "state.json")
         self.assertIsNone(orc.cached_job_report(self.rundir, saved, "plan"))
 
@@ -219,11 +219,11 @@ class CheckpointDEfficiency(unittest.TestCase):
                                "reported_provider_cost": None, "cost_status": "unavailable",
                                "billing": {"go": 2, "subscription": 1}}
         orc.save(self.rundir, self.state)
-        status = orc.status_run("test-run00-ws1")
+        status = orc.status_run("test-run00")
         self.assertEqual(status["usage"]["strong_calls"], 2)
         self.assertEqual(status["usage"]["cheap_calls"], 3)
         with redirect_stdout(io.StringIO()):
-            recap = orc.recap_run("test-run00-ws1", "quick")
+            recap = orc.recap_run("test-run00", "quick")
         self.assertIn("Usage:", recap["text"])
         self.assertEqual(recap["facts"]["usage"]["reported_tokens"], 50)
 

@@ -56,7 +56,7 @@ class Batch1Safety(unittest.TestCase):
             "candidate_hash": "candidate",
         }
         self._save()
-        result = orc.interrupt_run("test-run00-ws1", "test interruption")
+        result = orc.interrupt_run("test-run00", "test interruption")
         self.assertFalse(result["termination"]["stopped"])
         saved = orc.read_json(self.rundir / "state.json")
         self.assertEqual(saved["status"], "uncertain")
@@ -64,7 +64,7 @@ class Batch1Safety(unittest.TestCase):
         self.assertIn("no_process_identity",
                       json.dumps(saved["interruptions"][-1]["termination"]))
         with self.assertRaisesRegex(RuntimeError, "Uncertain"):
-            orc.resume_run("test-run00-ws1")
+            orc.resume_run("test-run00")
 
         proc = self._sleeping_process()
         try:
@@ -76,7 +76,7 @@ class Batch1Safety(unittest.TestCase):
                 "pgid": ident["pgid"], "sid": ident["sid"], "process": ident,
             })
             self._save()
-            result = orc.interrupt_run("test-run00-ws1", "test interruption")
+            result = orc.interrupt_run("test-run00", "test interruption")
             self.assertFalse(result["termination"]["stopped"])
             saved = orc.read_json(self.rundir / "state.json")
             self.assertEqual(saved["status"], "uncertain")
@@ -99,7 +99,7 @@ class Batch1Safety(unittest.TestCase):
         }
         self._save()
         try:
-            result = orc.interrupt_run("test-run00-ws1", "test interruption")
+            result = orc.interrupt_run("test-run00", "test interruption")
             self.assertTrue(result["termination"]["stopped"])
             saved = orc.read_json(self.rundir / "state.json")
             self.assertEqual(saved["status"], "paused")
@@ -231,7 +231,7 @@ class Batch1Safety(unittest.TestCase):
         self.assertTrue(orc.terminate_identity(check, grace=2)["stopped"])
         saved["status"] = "uncertain"
         orc.save(self.rundir, saved)
-        result = orc.reconcile_run("test-run00-ws1")
+        result = orc.reconcile_run("test-run00")
         self.assertEqual(result["status"], "paused")
         self.assertIsNone(orc.read_json(self.rundir / "state.json")["active_check"])
 
@@ -275,7 +275,7 @@ class Batch1Safety(unittest.TestCase):
                 self.assertEqual(state["explorer_policy"], expected)
 
     def _explorer_args(self, **overrides):
-        values = {"run": "test-run00-ws1", "task": "inspect", "parent_job": "parent-job"}
+        values = {"run": "test-run00", "task": "inspect", "parent_job": "parent-job"}
         values.update(overrides)
         return SimpleNamespace(**values)
 
@@ -326,7 +326,7 @@ class Batch1Safety(unittest.TestCase):
         self.state["active_job"]["status"] = "running"
         with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
                 patch.object(orc, "call_model", return_value=(report, {"id": "e2"})) as call, \
-                patch.dict(os.environ, {"ABDULLAH_RUN_ID": "test-run00-ws1",
+                patch.dict(os.environ, {"ABDULLAH_RUN_ID": "test-run00",
                                         "ABDULLAH_PARENT_JOB": "parent-job"}), \
                 contextlib.redirect_stdout(io.StringIO()):
             orc.explore(self._explorer_args(parent_job=None))
@@ -346,7 +346,7 @@ class Batch1Safety(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 orc.call_model(self.rundir, self.state, self.cfg, "architect",
                                "plan", request, self.project)
-        self.assertEqual(captured["env"]["ABDULLAH_RUN_ID"], "test-run00-ws1")
+        self.assertEqual(captured["env"]["ABDULLAH_RUN_ID"], "test-run00")
         self.assertTrue(captured["env"]["ABDULLAH_PARENT_JOB"])
         self.assertEqual(captured["env"]["ABDULLAH_STAGE"], "plan")
         # The prompt travels on stdin for Codex; argv carries only the marker.

@@ -25,13 +25,13 @@ class CheckpointAContainment(unittest.TestCase):
         orc.save(self.rundir, state or self.state)
 
     def _marked(self, name, value, code="import time; time.sleep(30)"):
-        env = {**os.environ, name: value, "ABDULLAH_RUN_ID": "test-run00-ws1"}
+        env = {**os.environ, name: value, "ABDULLAH_RUN_ID": "test-run00"}
         return subprocess.Popen([sys.executable, "-c", code], start_new_session=True,
                                 env=env)
 
     def _run_only(self, code="import time; time.sleep(30)"):
         return subprocess.Popen([sys.executable, "-c", code], start_new_session=True,
-                                env={**os.environ, "ABDULLAH_RUN_ID": "test-run00-ws1"})
+                                env={**os.environ, "ABDULLAH_RUN_ID": "test-run00"})
 
     def _double_fork_marked(self, marker_name, marker_value, *, strip_token=False):
         pidfile = self.root / ("escape-" + marker_value + ".pid")
@@ -49,7 +49,7 @@ class CheckpointAContainment(unittest.TestCase):
         )
         parent = subprocess.Popen([sys.executable, "-c", code], start_new_session=True,
                                   env={**os.environ, marker_name: marker_value,
-                                       "ABDULLAH_RUN_ID": "test-run00-ws1"})
+                                       "ABDULLAH_RUN_ID": "test-run00"})
         parent.wait(timeout=5)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -93,12 +93,12 @@ class CheckpointAContainment(unittest.TestCase):
             self.state.update(status="uncertain", active_job=self._dead_job())
             self._save()
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_run("test-run00-ws1")
+                orc.reconcile_run("test-run00")
             saved = orc.read_json(self.rundir / "state.json")
             self.assertIsNotNone(saved["active_job"])
             self.assertEqual(saved["status"], "uncertain")
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_run("test-run00-ws1", launch_missing=True,
+                orc.reconcile_run("test-run00", launch_missing=True,
                                   evidence="inspected; no launch file")
             saved = orc.read_json(self.rundir / "state.json")
             self.assertIsNotNone(saved["active_job"])
@@ -111,7 +111,7 @@ class CheckpointAContainment(unittest.TestCase):
             self.state.update(status="uncertain", active_job=self._dead_job())
             self._save()
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_run("test-run00-ws1")
+                orc.reconcile_run("test-run00")
         finally:
             run_only.kill(); run_only.wait(timeout=5)
 
@@ -125,7 +125,7 @@ class CheckpointAContainment(unittest.TestCase):
             self.state.update(status="uncertain", active_check=check)
             self._save()
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_run("test-run00-ws1")
+                orc.reconcile_run("test-run00")
         finally:
             escaped.kill(); escaped.wait(timeout=5)
 
@@ -137,7 +137,7 @@ class CheckpointAContainment(unittest.TestCase):
             self.state.update(status="uncertain", active_job=job, active_check=None)
             self._save()
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_run("test-run00-ws1")
+                orc.reconcile_run("test-run00")
         finally:
             descendant.kill(); descendant.wait(timeout=5)
 
@@ -176,7 +176,7 @@ class CheckpointAContainment(unittest.TestCase):
         tracker.mkdir(parents=True)
         def save_tracker(job_id):
             orc.atomic_json(tracker / "state.json", {
-                "host": "codex", "project": str(self.project), "run_id": "test-run00-ws1",
+                "host": "codex", "project": str(self.project), "run_id": "test-run00",
                 "active_job": self._dead_job(job_id), "completed_jobs": [],
                 "failed_jobs": [], "explorer_calls": 1})
 
@@ -184,7 +184,7 @@ class CheckpointAContainment(unittest.TestCase):
         try:
             save_tracker("explorer-1")
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_explorer("test-run00-ws1")
+                orc.reconcile_explorer("test-run00")
             self.assertIsNotNone(orc.read_json(tracker / "state.json")["active_job"])
         finally:
             proc.kill(); proc.wait(timeout=5)
@@ -193,7 +193,7 @@ class CheckpointAContainment(unittest.TestCase):
         try:
             save_tracker("explorer-1")
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_explorer("test-run00-ws1")
+                orc.reconcile_explorer("test-run00")
         finally:
             self._kill_pid(survivor)
 
@@ -201,7 +201,7 @@ class CheckpointAContainment(unittest.TestCase):
         try:
             save_tracker("explorer-1")
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_explorer("test-run00-ws1")
+                orc.reconcile_explorer("test-run00")
         finally:
             run_only.kill(); run_only.wait(timeout=5)
 
@@ -210,7 +210,7 @@ class CheckpointAContainment(unittest.TestCase):
         try:
             self.state.update(status="running", active_job=self._dead_job())
             self._save()
-            result = orc.interrupt_run("test-run00-ws1", "stop")
+            result = orc.interrupt_run("test-run00", "stop")
             self.assertFalse(result["termination"]["stopped"])
             self.assertEqual(result["status"], "uncertain")
             saved = orc.read_json(self.rundir / "state.json")
@@ -222,7 +222,7 @@ class CheckpointAContainment(unittest.TestCase):
         try:
             self.state.update(status="running", active_job=None, active_check=None)
             self._save()
-            result = orc.interrupt_run("test-run00-ws1", "stop")
+            result = orc.interrupt_run("test-run00", "stop")
             self.assertFalse(result["termination"]["stopped"])
             self.assertEqual(result["status"], "uncertain")
             saved = orc.read_json(self.rundir / "state.json")
@@ -443,7 +443,7 @@ class CheckpointAContainment(unittest.TestCase):
             self.state.update(status="uncertain", active_check=check)
             self._save()
             with self.assertRaisesRegex(RuntimeError, "surviving"):
-                orc.reconcile_run("test-run00-ws1")
+                orc.reconcile_run("test-run00")
         finally:
             proc.kill(); proc.wait(timeout=5)
 
@@ -453,11 +453,11 @@ class CheckpointAContainment(unittest.TestCase):
             tracker = self.rundir / "explorations" / "tracker"
             tracker.mkdir(parents=True)
             orc.atomic_json(tracker / "state.json", {
-                "host": "codex", "project": str(self.project), "run_id": "test-run00-ws1",
+                "host": "codex", "project": str(self.project), "run_id": "test-run00",
                 "active_job": self._dead_job("explorer-1"),
                 "parent_job_identity": orc.process_identity(parent.pid),
                 "completed_jobs": [], "failed_jobs": [], "explorer_calls": 1})
-            orc.reconcile_explorer("test-run00-ws1")
+            orc.reconcile_explorer("test-run00")
             self.assertIsNone(orc.read_json(tracker / "state.json")["active_job"])
         finally:
             parent.kill(); parent.wait(timeout=5)

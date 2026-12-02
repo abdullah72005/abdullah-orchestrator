@@ -95,7 +95,7 @@ class CheckpointBProvenance(unittest.TestCase):
         package = orc.verification_evidence_package(
             {"path": evidence["path"], "passed": True,
              "candidate_hash": evidence["after_hash"]},
-            evidence["after"], run_id="test-run00-ws1")
+            evidence["after"], run_id="test-run00")
         self.assertEqual(package["evidence_version"], 2)
         self.assertFalse(package["legacy_evidence"])
         self.assertTrue(package["provenance_complete"])
@@ -272,7 +272,7 @@ class CheckpointBProvenance(unittest.TestCase):
                                        "passed": True})
         orc.save(self.rundir, self.state)
         result = orc.acknowledge_legacy_verification(
-            "test-run00-ws1", "user inspected old evidence", "no re-run available")
+            "test-run00", "user inspected old evidence", "no re-run available")
         self.assertTrue(result["ok"])
         self.assertEqual(result["legacy_verification_acknowledged"]["reason"],
                          "user inspected old evidence")
@@ -280,7 +280,7 @@ class CheckpointBProvenance(unittest.TestCase):
         saved["verification"]["evidence_version"] = 2
         orc.save(self.rundir, saved)
         with self.assertRaisesRegex(RuntimeError, "already attested"):
-            orc.acknowledge_legacy_verification("test-run00-ws1", "x", "y")
+            orc.acknowledge_legacy_verification("test-run00", "x", "y")
 
         self.state = copy.deepcopy(base)
         batch = {"title": "one", "checks": [["true"]]}
@@ -290,7 +290,7 @@ class CheckpointBProvenance(unittest.TestCase):
                           review={"status": "complete", "findings": []},
                           single_batch_fast_path=True)
         orc.save(self.rundir, self.state)
-        orc.acknowledge_legacy_verification("test-run00-ws1", "legacy inspected", "accept")
+        orc.acknowledge_legacy_verification("test-run00", "legacy inspected", "accept")
         self.state = orc.read_json(self.rundir / "state.json")
         with patch.object(orc, "run_checks"), patch.object(orc, "strong_call"):
             orc.advance(self.rundir, self.state, self.cfg)
