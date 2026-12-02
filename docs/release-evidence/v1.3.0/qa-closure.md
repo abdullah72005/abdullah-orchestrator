@@ -50,3 +50,9 @@ Status values: **Fixed** (code plus a regression or mock fixture),
 | 6. Codex registration merge | Fixed (fixture-level) | Only installer-owned keys/env entries change; other table keys and other servers preserved; failed write/reload restores prior bytes unless concurrently changed; unverifiable representation returns manual fallback; `test_b02_r01_codex_merge` (6 tests). Live Codex CLI acceptance remains unverified |
 | 7. Fallback authority in required CI | Fixed | Lifecycle-status gate removed from `_pending_fallback_route` and equivalent decisions; archived 15-test module green and required in `fallback-authority` CI; 7 status-independent cases in default discovery; coverage map names assertions; `test_v125_fallback_authority` (15) + `test_b02_r01_fallback_authority` (7) |
 | 8. Resume on exhausted boundary | Fixed | `retry_boundary_blocker` reused under the resume lock; refusal returns `ok: false` with reason/next action and leaves state/reason intact; CLI exits 2; approved resolution or material boundary change continues with remaining budget; `test_b01_r01_retry` (10 tests) |
+
+## Evidence packaging
+
+| Finding | Disposition | Evidence / remaining limit |
+|---|---|---|
+| 4. Test evidence reproducible from the committed tree | Fixed | `.gitignore` re-includes only `docs/release-evidence/**/*.log`, so the sanitized `logs/fallback.log` is committed; `SHA256SUMS.txt` covers 14 files and verifies from a `git archive` of the evidence commit. The required `restored` job now also runs `test_v121_evidence_reuse.EvidenceReuseTests` (14 tests, including the original-record revalidation at archive line 313) and four interrupted/recovered-dispatch methods; the seven correction-02 fallback cases remain named in the deterministic coverage map. Fixture-level serial results only; no GitHub-hosted run or true two-worker run is claimed |

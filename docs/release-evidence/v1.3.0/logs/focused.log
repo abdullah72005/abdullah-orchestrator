@@ -1,6 +1,40 @@
-..........................
+test_blocked_report_never_enters_candidate_and_sibling_resumes (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_cancellation_before_parent_reconciliation_reuses_completed_sibling (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_crash_after_apply_advances_without_another_writer (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_explicit_one_writer_uses_the_ordinary_single_writer_path (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_fast_lane_completion_is_observed_before_a_quiet_sibling (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_index_state_mismatch_blocks_before_any_writer (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_interruption_during_startup_has_no_duplicate_launch (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_needs_architect_report_reaches_diagnosis_without_applying_partials (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_sibling_only_apply_crash_never_advances_to_verification (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_source_change_before_resume_preserves_lanes_and_blocks_dispatch (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_source_change_while_waiting_to_apply_blocks_before_verification (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_uncertain_lane_blocks_resume_until_exact_execution_stops (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_unreadable_integration_record_is_a_visible_blocker (test_v121_parallel_writers.ParallelWriterRecoveryTests) ... ok
+test_cancellation_preserves_all_lanes_then_resume_integrates_once (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_completed_integration_is_never_applied_twice (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_dirty_source_selects_one_writer_with_durable_reason (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_full_parallel_lifecycle_reviews_combined_candidate_once (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_ignored_runtime_input_selects_one_writer (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_interrupted_apply_blocks_with_a_recovery_path (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_one_failure_after_sibling_finishes_preserves_sibling (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_one_writer_permission_falls_back_with_reason (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_overlap_duplicate_and_unsafe_paths_fail_before_launch (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_three_writers_components_and_exact_paths (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_two_writers_integrate_on_one_pinned_base (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_unowned_change_is_preserved_but_not_integrated (test_v121_parallel_writers.ParallelWriterTests) ... ok
+test_final_progress_is_last_and_elapsed_ticks_are_coalesced (test_v13_ws5_mcp_release.ProgressOrderingTests) ... ok
+test_a_reviewer_approval_without_a_saved_slot_still_blocks (test_b02_r01_fallback_authority.LeftoverApprovalDoesNotCreateANewRole) ... ok
+test_an_unused_explorer_approval_adds_no_blocking_role (test_b02_r01_fallback_authority.LeftoverApprovalDoesNotCreateANewRole) ... ok
+test_a_recorded_approval_satisfies_the_old_prerequisite (test_b02_r01_fallback_authority.RecordedRequirementIsReevaluatedFromAuthority) ... ok
+test_the_next_prerequisite_is_the_exact_fallback_grant (test_b02_r01_fallback_authority.RecordedRequirementIsReevaluatedFromAuthority) ... ok
+test_a_paused_run_still_selects_its_exact_saved_fallback (test_b02_r01_fallback_authority.SavedWorkerFallbackSelection) ... ok
+test_a_recorded_host_approval_is_selected_at_the_same_paused_boundary (test_b02_r01_fallback_authority.SavedWorkerFallbackSelection) ... ok
+test_an_earlier_fallback_binding_is_rejected_by_generation (test_b02_r01_fallback_authority.SavedWorkerFallbackSelection) ... ok
+
 ----------------------------------------------------------------------
-Ran 26 tests in 106.662s
+Ran 33 tests in 83.513s
 
 OK
-wall=107.15
+wall=83.65
+EXIT=0

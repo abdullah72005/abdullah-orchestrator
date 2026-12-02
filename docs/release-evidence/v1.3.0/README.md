@@ -15,11 +15,13 @@ does not claim live production acceptance.
 
 ## The working gate
 
-Tested revision: `46d9528` (tree `76165a911a6874c3c31f3cde77ed99c562168f74`),
+Tested source/test revision: `c70fe32` (tree `bed7ca4c0cf0eecf2ff1d292d0fa109869b47db9`),
 Python 3.10.12 on WSL2. The 540-test deterministic suite ran in 949.5 s, the
-6-test restored job in 253.5 s and the required 15-test fallback-authority
-module in 407.0 s, all exit 0. This evidence commit adds only release-evidence
-files, their logs and documentation notes; the code/test tree is unchanged.
+24-test restored job in 250.5 s (254.0 s under
+exported overrides) and the required 15-test fallback-authority module in
+161.8 s, all exit 0. This evidence commit adds only release-evidence files,
+their logs and documentation notes; the production code is unchanged from that
+revision.
 
 CI has three required jobs:
 
@@ -27,9 +29,11 @@ CI has three required jobs:
    3.10, 3.12 and 3.13, followed by repeated hermetic checks with exported
    `ABDULLAH_STATE_DIR`, `ABDULLAH_CHECKOUT_REGISTRY` and `ABDULLAH_CONFIG`
    overrides.
-2. `restored` — the archived correction/reconnect lifecycle and quiet
-   Implementer cases that the v1.3 reduction removed from discovery. This job
-   also repeats the run under the same exported overrides.
+2. `restored` — the archived correction/reconnect lifecycle, supervisor
+   evidence reuse (including derived-record revalidation against the original
+   source digest), and quiet/interrupted Implementer cases that the v1.3
+   reduction removed from discovery. This job also repeats the run under the
+   same exported overrides.
 3. `fallback-authority` — the v1.2.5 paid-route fallback contract, run normally
    and again under the same exported overrides.
 
@@ -42,7 +46,10 @@ The reduction restored the full pre-reduction test set for
 `test_parallel_test_runner.py` (34 tests) and
 `test_structured_output_schemas.py` (21 tests) modules. The load-bearing
 archived exceptions run in the required `restored` job rather than only on
-manual dispatch.
+manual dispatch: `EvidenceReuseTests` (14 tests) names every evidence-reuse
+assertion, including the archive-line-313 original-record revalidation, and
+four `InteractiveWorkflowTests` methods cover interruption, recap, repeated
+resume and new-session recovery.
 
 ## Required commands
 
@@ -51,10 +58,19 @@ python3 -m compileall -q scripts
 python3 -m unittest discover -s scripts/tests -v
 PYTHONPATH=scripts:scripts/tests:scripts/tests_archive python3 -m unittest -v \
   test_v121_combined_lifecycle.CombinedLifecycleTests \
+  test_v121_evidence_reuse.EvidenceReuseTests \
   test_v124_controlling_chat.ControllingChatLifecycleTests \
   test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
-  test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
+  test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once \
+  test_interactive_recovery.InteractiveWorkflowTests.test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate \
+  test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action \
+  test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
+  test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
 ```
+
+The required `fallback-authority` job runs the archived v1.2.5 fallback module;
+`test_b02_r01_fallback_authority` keeps the seven correction-02 fallback cases
+in deterministic discovery.
 
 Focused modules for the changed boundaries:
 
@@ -80,11 +96,28 @@ are in [`results.txt`](results.txt). Sanitized raw logs are retained under
 [`logs/`](logs/). [`SHA256SUMS.txt`](SHA256SUMS.txt) covers the retained
 summary documents and logs.
 
+## Reproducible evidence bundle
+
+`.gitignore` ignores ordinary `*.log` files but re-includes
+`docs/release-evidence/**/*.log`, so the sanitized fallback-authority log is
+part of the committed tree instead of a local-only omission. The bundle is
+verified from an archive, never from the working directory:
+
+```bash
+tmp=$(mktemp -d)
+git archive --format=tar HEAD:docs/release-evidence/v1.3.0 | tar -x -C "$tmp"
+(cd "$tmp" && sha256sum -c SHA256SUMS.txt)
+```
+
+All 14 listed files must report `OK`. The recorded run and its exact output are
+in [`results.txt`](results.txt).
+
 ## Change scope
 
 The pre-existing v1.2.2, v1.2.4 and v1.2.5 handoff archives that were
-accidentally staged by `6dd7dac` are **not** part of this release change. They
-remain on disk as untracked user work; this batch's own brief under
+accidentally staged by `6dd7dac` are **not** part of this release change. The
+21 files remain local user work outside this branch; they are absent from this
+isolated worktree and from the final tree. This batch's own brief under
 `docs/agent-handoffs/v1.3-qa-remediation/` is retained. The Architect review
 artifact supplied separately is also not committed here.
 

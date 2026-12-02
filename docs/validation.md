@@ -64,19 +64,23 @@ fixtures. Live paid routes, deployment, real Docker pulls, Windows desktop and
 host-mediated MCP elicitation are **not** covered and remain release-evidence
 limits.
 
-The required gate covers more than the reduced discovery tree. CI has two
+The required gate covers more than the reduced discovery tree. CI has three
 required jobs:
 
 - **`deterministic`** runs `python3 -m unittest discover -s scripts/tests` on
   Python 3.10, 3.12 and 3.13, then repeats the two hermetic checks with exported
   `ABDULLAH_STATE_DIR`, `ABDULLAH_CHECKOUT_REGISTRY` and `ABDULLAH_CONFIG`
   overrides. It includes the full 25-test parallel-writer module restored from
-  the pre-reduction tree.
-- **`restored`** runs the archived correction/reconnect lifecycle and quiet
-  Implementer cases that the reduction removed from discovery:
-  `test_v121_combined_lifecycle.CombinedLifecycleTests`,
-  `test_v124_controlling_chat.ControllingChatLifecycleTests` and the two
-  `test_interactive_recovery.InteractiveWorkflowTests` quiet cases.
+  the pre-reduction tree and the seven correction-02 fallback-authority cases.
+- **`restored`** runs the archived correction/reconnect lifecycle, supervisor
+  evidence reuse and quiet/interrupted Implementer cases that the reduction
+  removed from discovery: `test_v121_combined_lifecycle.CombinedLifecycleTests`,
+  `test_v121_evidence_reuse.EvidenceReuseTests`,
+  `test_v124_controlling_chat.ControllingChatLifecycleTests`, the two
+  `test_interactive_recovery.InteractiveWorkflowTests` quiet cases and the four
+  interrupted/recovered-dispatch methods.
+- **`fallback-authority`** runs `test_v125_fallback_authority` normally and
+  again under exported `ABDULLAH_*` overrides.
 
 The remaining archive stays manual on purpose: it duplicates current contract
 coverage or asserts superseded command surfaces, and the full archive was
@@ -87,13 +91,14 @@ coverage map is
 serial runner in CI; the opt-in parallel helper is a developer diagnostic, not
 the gate.
 
-On the tested candidate `46d9528` (tree `76165a911a6874c3c31f3cde77ed99c562168f74`),
+On the tested candidate `c70fe32` (tree `bed7ca4c0cf0eecf2ff1d292d0fa109869b47db9`),
 Python 3.10.12 ran the deterministic suite as **540 tests in 949.5 s** (7 skips,
-exit 0), the restored job as **6 tests in 253.5 s** (exit 0) and the required
-fallback-authority module as **15 tests in 407.0 s** (exit 0). The
-exported-override checks ran 14 orchestrator tests, 16 correction tests, the
-same 6 restored tests and the fallback module again, all passing. Exact
-commands, raw logs and the serial-fallback record are in
+exit 0), the restored job as **24 tests in 250.5 s** (exit 0) and the required
+fallback-authority module as **15 tests in 161.8 s** (exit 0). The
+exported-override checks ran the same 24 restored tests in 254.0 s and the
+fallback module again, all passing. Every checksum in `SHA256SUMS.txt` also
+verified from a `git archive` of the evidence commit. Exact commands, raw logs,
+counts and the serial-fallback record are in
 [release-evidence/v1.3.0/results.txt](release-evidence/v1.3.0/results.txt).
 
 **Reviewer packet proof (v1.2.2 repair).** `test_v122_reviewer_packet_proof.py`

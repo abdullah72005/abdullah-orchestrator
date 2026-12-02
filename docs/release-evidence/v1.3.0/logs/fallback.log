@@ -1,0 +1,22 @@
+test_approval_recorder_advances_the_continuation_to_the_fallback_grant (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_fallback_only_grant_does_not_authorize_the_primary_slot (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_go_fallback_advances_to_resume_without_a_paid_grant (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_host_consent_prerequisite_is_shown_instead_of_the_command (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_host_consent_without_a_configured_model_shows_the_prerequisite (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_host_fallback_resolution_is_identical_across_status_and_resume (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_legacy_primary_grant_without_a_slot_stays_primary (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_retired_fallback_grant_is_not_offered_again_after_a_refresh (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_return_to_the_same_fallback_bytes_keeps_old_authority_retired (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_same_material_primary_grant_cannot_satisfy_the_fallback_slot (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_saved_worker_approval_requires_an_authoritative_slot (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_saved_worker_fallback_beats_stale_caller_material (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_stale_host_consent_wins_resume_and_dispatch (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_stale_or_mismatched_approval_blocks_without_offering_the_grant (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+test_worker_consent_without_a_configured_slot_blocks_before_primary (test_v125_fallback_authority.FallbackAuthorityTests) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 161.826s
+
+OK
+wall=162.00
+EXIT=0
