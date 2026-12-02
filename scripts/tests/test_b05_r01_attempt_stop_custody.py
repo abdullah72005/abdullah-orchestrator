@@ -171,22 +171,6 @@ class AttemptStopCustodyTests(unittest.TestCase):
         self.assertEqual(orc._run_cancel_action(self.rundir, "attempt-b"),
                          "cancel")
 
-    def test_reclaim_removes_only_aged_other_receipts(self):
-        self.assertTrue(orc.publish_attempt_cancel(
-            self.rundir, "attempt-old", "old")["accepted"])
-        old_path, _ = self._receipt("attempt-old")
-        aged = time.time() - orc.ATTEMPT_STOP_RETENTION_SECONDS - 60
-        os.utime(old_path, (aged, aged))
-        self.assertTrue(orc.publish_attempt_cancel(
-            self.rundir, "attempt-current", "current")["accepted"])
-
-        orc._reclaim_attempt_stops(self.rundir, keep="attempt-current")
-
-        self.assertFalse(old_path.exists())
-        current_path, receipt = self._receipt("attempt-current")
-        self.assertEqual(receipt["attempt"], "attempt-current")
-        self.assertTrue(current_path.exists())
-
     def test_unsafe_attempt_id_is_refused_without_escaping_the_run(self):
         result = orc.publish_attempt_cancel(
             self.rundir, "../escape", "invalid")

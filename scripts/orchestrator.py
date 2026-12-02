@@ -13371,7 +13371,6 @@ def _control_write_lock(folder, timeout=CONTROL_LOCK_WAIT_SECONDS):
 ATTEMPT_STOP_DIR = "attempt-stops"
 ATTEMPT_STOP_LOCK_FILE = "attempt-stops.lock"
 ATTEMPT_STOP_LOCK_WAIT_SECONDS = 5.0
-ATTEMPT_STOP_RETENTION_SECONDS = 7 * 24 * 60 * 60
 ATTEMPT_STOP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 
@@ -13426,33 +13425,6 @@ def _attempt_stop_record(folder, attempt):
     if not isinstance(data, dict) or data.get("attempt") != attempt:
         return {}
     return data
-
-
-def _reclaim_attempt_stops(folder, keep):
-    """Remove aged receipts for other attempts; never the one being written.
-
-    Receipts are attempt-keyed, so reclaiming an obsolete file cannot affect a
-    live attempt's accepted stop. The long retention keeps a genuinely
-    long-running attempt safe; an orphaned late write is eventually removed.
-    """
-    directory = Path(folder) / ATTEMPT_STOP_DIR
-    cutoff = time.time() - ATTEMPT_STOP_RETENTION_SECONDS
-    try:
-        entries = list(directory.iterdir())
-    except OSError:
-        return
-    for path in entries:
-        if not path.name.endswith(".json"):
-            continue
-        attempt = path.name[:-5]
-        if attempt == keep or not ATTEMPT_STOP_NAME.fullmatch(attempt):
-            continue
-        try:
-            if path.stat().st_mtime > cutoff:
-                continue
-            path.unlink()
-        except OSError:
-            continue
 
 
 def _bound_stop_action(record, attempt):
@@ -13521,7 +13493,6 @@ def publish_attempt_cancel(folder, attempt, reason, source="mcp_cancel"):
                 return result
             _attempt_stop_directory(folder)
             atomic_json(path, record)
-            _reclaim_attempt_stops(folder, keep=attempt)
         result["accepted"] = True
         return result
     except (OSError, ValueError, RuntimeError) as exc:
@@ -35950,8 +35921,9 @@ def interrupt_run(run_id, reason="User requested interruption", *,
                 # and never bind an attempt to it.  It covers every attempt, so
                 # finalization may proceed regardless of ownership drift.
                 published = {"accepted": True, "ignored": "run_wide_control"}
-            elif _bound_stop_action(_attempt_stop_record(folder),
-                                    expected_attempt):
+            elif _bound_stop_action(
+                    _attempt_stop_record(folder, expected_attempt),
+                    expected_attempt):
                 journal_event(folder, state, "interrupt_requested", reason=reason,
                               attempt=expected_attempt, source="mcp_cancel")
             else:
