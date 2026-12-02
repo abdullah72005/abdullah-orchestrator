@@ -36,17 +36,43 @@ class ProcessIdentityCustody(unittest.TestCase):
         except (OSError, subprocess.TimeoutExpired):
             pass
 
-    def test_legacy_pid_without_start_time_is_never_signalled(self):
-        proc = self._sleep()
-        self.addCleanup(self._stop, proc)
-        job = {"pid": proc.pid, "pgid": proc.pid, "sid": proc.pid}
+    def test_unverified_identities_are_never_signalled(self):
+        # A legacy record without a start time is left untouched.
+        legacy = self._sleep()
+        self.addCleanup(self._stop, legacy)
+        job = {"pid": legacy.pid, "pgid": legacy.pid, "sid": legacy.pid}
         with patch.object(orc, "_signal_members") as signal_members:
             result = orc.terminate_identity(job, grace=0.2)
         signal_members.assert_not_called()
         self.assertFalse(result["stopped"])
         self.assertEqual(result["method"], "identity_unverified")
         self.assertIn(result["reason"], {"unverified_pid", "owner_not_verified"})
-        self.assertIsNone(proc.poll(), "an unverified legacy PID must be untouched")
+        self.assertIsNone(legacy.poll(),
+                          "an unverified legacy PID must be untouched")
+
+        # A marker-only survivor needs recorded identity corroboration.
+        marker = "ws2-marker-" + os.urandom(4).hex()
+        env = {**os.environ, "ABDULLAH_JOB_ID": marker,
+               "ABDULLAH_RUN_ID": "ws2-run-" + os.urandom(4).hex()}
+        proc = self._sleep(env=env)
+        self.addCleanup(self._stop, proc)
+        stat = orc.process_stat(proc.pid)
+        self.assertIsNotNone(stat)
+        owner = {"id": "unrelated", "status": "running"}
+        with patch.object(orc, "_signal_members") as signal_members:
+            uncorroborated = orc._contain_processes([stat], owner=owner,
+                                                    evidence=[])
+        signal_members.assert_not_called()
+        self.assertFalse(uncorroborated["clean"])
+        self.assertEqual(uncorroborated["uncorroborated"], [proc.pid])
+        self.assertIsNone(proc.poll(),
+                          "a marker-only survivor must be untouched")
+        # Exact recorded identity (PID + start time) corroborates the same PID.
+        corroborated = orc._contain_processes(
+            [stat], owner=owner,
+            evidence=[{"pid": proc.pid, "pid_start": stat["starttime"]}])
+        self.assertTrue(corroborated["clean"], corroborated)
+        proc.wait(timeout=5)
 
     def test_boot_change_is_not_alive_and_matching_boot_is_verified(self):
         proc = self._sleep()
@@ -65,29 +91,7 @@ class ProcessIdentityCustody(unittest.TestCase):
         self.assertEqual(result["method"], "sigterm_sigkill")
         self.assertIn(proc.pid, result["signalled"])
 
-    def test_marker_only_survivor_is_not_signalled_without_corroboration(self):
-        marker = "ws2-marker-" + os.urandom(4).hex()
-        env = {**os.environ, "ABDULLAH_JOB_ID": marker,
-               "ABDULLAH_RUN_ID": "ws2-run-" + os.urandom(4).hex()}
-        proc = self._sleep(env=env)
-        self.addCleanup(self._stop, proc)
-        stat = orc.process_stat(proc.pid)
-        self.assertIsNotNone(stat)
-        owner = {"id": "unrelated", "status": "running"}
-        with patch.object(orc, "_signal_members") as signal_members:
-            result = orc._contain_processes([stat], owner=owner, evidence=[])
-        signal_members.assert_not_called()
-        self.assertFalse(result["clean"])
-        self.assertEqual(result["uncorroborated"], [proc.pid])
-        self.assertIsNone(proc.poll(), "a marker-only survivor must be untouched")
-        # Exact recorded identity (PID + start time) corroborates the same PID.
-        result = orc._contain_processes(
-            [stat], owner=owner,
-            evidence=[{"pid": proc.pid, "pid_start": stat["starttime"]}])
-        self.assertTrue(result["clean"], result)
-        proc.wait(timeout=5)
-
-    def test_nested_same_thread_run_lock_fails_fast(self):
+    def test_nested_and_contended_locks_fail_fast_and_typed(self):
         with orc.exclusive(self.rundir):
             with self.assertRaisesRegex(RuntimeError, "nested lock acquisition"):
                 with orc.exclusive(self.rundir):
@@ -96,7 +100,6 @@ class ProcessIdentityCustody(unittest.TestCase):
         with orc.exclusive(self.rundir):
             pass
 
-    def test_lease_lock_contention_is_typed_and_bounded(self):
         errors = []
 
         def contender():
@@ -187,7 +190,7 @@ class CheckoutOwnershipCustody(unittest.TestCase):
 class DurableStateCustody(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
 
-    def test_corrupt_state_is_visible_in_list_runs(self):
+    def test_corrupt_or_non_object_state_is_visible_in_list_runs(self):
         (self.rundir / "state.json").write_text('{"id": "test-run00",',
                                                 encoding="utf-8")
         listing = orc.list_runs()
@@ -197,7 +200,6 @@ class DurableStateCustody(unittest.TestCase):
         self.assertIn("error", entry)
         self.assertTrue(entry["error"])
 
-    def test_non_object_state_is_visible_in_list_runs(self):
         (self.rundir / "state.json").write_text("[]", encoding="utf-8")
         listing = orc.list_runs()
         entry = next(item for item in listing["runs"]
@@ -253,7 +255,8 @@ class DurableStateCustody(unittest.TestCase):
             self.assertIn(record["writer"], range(writers))
             self.assertIn(record["item"], range(per_writer))
 
-    def test_failed_atomic_write_leaves_no_temporary_file(self):
+    def test_privileged_artifacts_have_restrictive_modes(self):
+        # A failed atomic write leaves neither the target nor a temp file.
         target_dir = self.root / "atomic-leak"
         target = target_dir / "state.json"
         with patch.object(orc.json, "dump", side_effect=RuntimeError("disk full")):
@@ -262,19 +265,16 @@ class DurableStateCustody(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(list(target_dir.glob(".state-*")), [])
 
-    def test_state_journal_and_previous_generation_modes_are_restrictive(self):
         orc.save(self.rundir, self.state)
         orc.journal_event(self.rundir, self.state, "ws2_mode_probe")
         self.assertEqual(_mode(self.rundir), 0o700)
         for name in ("state.json", orc.STATE_GENERATION_FILE, orc.JOURNAL_FILE):
             self.assertEqual(_mode(self.rundir / name), 0o600, name)
 
-    def test_lease_audit_file_mode_is_restrictive(self):
         identity = orc.checkout_identity(self.project)
-        path = Path(orc._append_lease_audit(identity, {"action": "probe"}))
-        self.assertEqual(_mode(path), 0o600)
+        audit = Path(orc._append_lease_audit(identity, {"action": "probe"}))
+        self.assertEqual(_mode(audit), 0o600)
 
-    def test_migration_backup_file_mode_is_restrictive(self):
         cfg = orc.read_json(orc.HERE / "config.example.json")
         architect = cfg["architect"]["codex"]
         routes = {"architect": {"provider": "codex",
@@ -298,7 +298,7 @@ class WorktreeCustody(unittest.TestCase):
     def _base_head(self):
         return orc.git(self.project, ["rev-parse", "HEAD"]).decode().strip()
 
-    def test_worktree_removal_never_prunes_an_unrelated_registration(self):
+    def test_worktree_removal_only_touches_its_own_registration(self):
         base = self._base_head()
         other = self.root / "unrelated-worktree"
         orc.create_writer_worktree(self.project, other, base)
@@ -309,8 +309,7 @@ class WorktreeCustody(unittest.TestCase):
                       orc._git_worktree_registrations(self.project)]
         self.assertIn(other.resolve(), registered)
 
-    def test_missing_but_registered_worktree_is_removed_by_its_own_record(self):
-        base = self._base_head()
+        # A missing but still-registered worktree is removed by its record.
         lane = self.root / "owned-lane-worktree"
         orc.create_writer_worktree(self.project, lane, base)
         shutil.rmtree(lane)

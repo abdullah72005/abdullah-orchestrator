@@ -1,8 +1,8 @@
 """Release identity: public version never resets the protocol or schemas.
 
 These tests do not launch a model and do not touch live state.  They pin the
-public v1.0.0 release to its independent internal identifiers and check the
-documented example configuration and CLI surface stayed consistent.
+public v1.3.0 release to its independent internal identifiers, check the CLI
+surface, and check the documented example configuration.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ SRC = baseline.SRC
 
 
 class ReleaseIdentityTests(unittest.TestCase):
-    def test_public_version_is_separate_from_internal_identifiers(self):
+    def test_public_version_is_separate_and_exposed_by_the_version_command(self):
         info = orc.version_info()
         self.assertEqual(info["product"], "abdullah-orchestrator")
         self.assertEqual(info["product_version"], "1.3.0")
@@ -29,7 +29,6 @@ class ReleaseIdentityTests(unittest.TestCase):
         self.assertEqual(info["report_contract_version"], 2)
         self.assertNotEqual(info["product_version"], info["supervisor_version"])
 
-    def test_version_command_prints_json_and_exits_zero(self):
         proc = subprocess.run([sys.executable, str(SRC), "version"],
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -38,7 +37,7 @@ class ReleaseIdentityTests(unittest.TestCase):
         self.assertEqual(payload["supervisor_version"], orc.SUPERVISOR_VERSION)
         self.assertEqual(payload["state_schema_version"], orc.STATE_SCHEMA_VERSION)
 
-    def test_example_config_pins_the_unchanged_protocol_versions(self):
+    def test_example_config_pins_versions_and_the_strict_protocol_check(self):
         config = json.loads((SRC.parent / "config.example.json").read_text())
         self.assertEqual(config["schema_version"], orc.CONFIG_SCHEMA_VERSION)
         self.assertEqual(config["runtime"]["supervisor_version"],
@@ -47,8 +46,7 @@ class ReleaseIdentityTests(unittest.TestCase):
         self.assertEqual(config["runtime"]["opencode_supported"],
                          [">=1.18 <2.0", ">=2.2 <3.0"])
 
-    def test_strict_protocol_version_pin_still_rejects_a_public_version(self):
-        """A public tag must not satisfy the internal supervisor pin."""
+        # A public tag must not satisfy the internal supervisor pin.
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
@@ -60,3 +58,7 @@ class ReleaseIdentityTests(unittest.TestCase):
             with patch.object(orc, "CONFIG_PATH", path), \
                     self.assertRaisesRegex(ValueError, "does not match"):
                 orc.config()
+
+
+if __name__ == "__main__":
+    unittest.main()

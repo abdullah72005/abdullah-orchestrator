@@ -54,20 +54,18 @@ def _decision(**overrides):
 
 
 class ReportAuthorityTests(unittest.TestCase):
-    def test_reviewer_changes_required_needs_one_actionable_finding(self):
+    def test_reviewer_findings_need_evidence_and_respect_bounds(self):
         with self.assertRaisesRegex(ValueError, "actionable finding"):
             orc.validate_report("reviewer", _reviewer([]))
         report = _reviewer([_finding()])
         self.assertIs(orc.validate_report("reviewer", report), report)
 
-    def test_reviewer_locationless_finding_is_explicit(self):
+        # "general" is an explicit locationless marker; blank is not.
         report = _reviewer([_finding(location="general")])
         self.assertIs(orc.validate_report("reviewer", report), report)
-        # A blank location is not an explicit locationless marker.
         with self.assertRaisesRegex(ValueError, "Invalid reviewer finding"):
             orc.validate_report("reviewer", _reviewer([_finding(location="  ")]))
 
-    def test_reviewer_finding_bounds_are_enforced(self):
         with self.assertRaisesRegex(ValueError, "character bound"):
             orc.validate_report(
                 "reviewer",
@@ -76,7 +74,7 @@ class ReportAuthorityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finding bound"):
             orc.validate_report("reviewer", _reviewer(too_many))
 
-    def test_architect_changes_required_needs_reason_and_correction(self):
+    def test_architect_decision_requires_reason_correction_and_schema_key(self):
         with self.assertRaisesRegex(ValueError, "substantive reason"):
             orc.validate_report("decision", _decision(reason="  "))
         with self.assertRaisesRegex(ValueError, "substantive reason"):
@@ -84,7 +82,6 @@ class ReportAuthorityTests(unittest.TestCase):
         report = _decision()
         self.assertIs(orc.validate_report("decision", report), report)
 
-    def test_architect_report_schema_requires_correction(self):
         self.assertIn("correction", orc.REPORT_KEYS["decision"])
         with self.assertRaisesRegex(ValueError, "missing"):
             orc.validate_report("decision", {
@@ -128,20 +125,21 @@ class ConsultationAuthorityTests(unittest.TestCase):
         orc.save(self.rundir, self.state)
         return plan
 
-    def test_mcp_consult_cannot_advance_and_returns_typed_refusal(self):
+    def test_consent_requires_protected_terminal_and_revision_freshness(self):
         self._awaiting_plan()
+        # The MCP surface exposes no decision field and cannot carry consent.
         tool = next(item for item in orc.MCP_TOOLS
                     if item["name"] == "orchestrator_consult")
         self.assertNotIn("decision", tool["inputSchema"]["properties"])
         with patch.object(orc, "require_human_operator",
                           side_effect=RuntimeError("no interactive TTY")):
-            result = orc._mcp_tool_call(
+            refused = orc._mcp_tool_call(
                 "orchestrator_consult",
                 {"run_id": "test-run00", "response": "approve"})
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["refusal"]["code"],
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["refusal"]["code"],
                          "human_confirmation_required")
-        self.assertEqual(result["next_action"],
+        self.assertEqual(refused["next_action"],
                          "operator: approve-plan test-run00 --confirm "
                          "approve-plan:test-run00")
         folder, state = orc.load("test-run00")
@@ -150,8 +148,7 @@ class ConsultationAuthorityTests(unittest.TestCase):
         self.assertEqual(len(state["consultation_discussion"]), 1)
         self.assertNotIn("answered_at", state["consultation_discussion"][0])
 
-    def test_protected_approval_advances_exactly_once(self):
-        self._awaiting_plan()
+        # The protected operator path accepts exactly once.
         authorization = {"actor": "operator",
                          "method": "interactive-tty-confirmation",
                          "confirmation_sha256": "abc"}
@@ -176,7 +173,14 @@ class ConsultationAuthorityTests(unittest.TestCase):
                               return_value=authorization):
                 orc.approve_plan_run("test-run00", "approve-plan:test-run00")
 
-    def test_stale_request_is_refused_after_revision_change(self):
+        # A revision change invalidates that approval.
+        state["plan_revision"] = int(state.get("plan_revision", 0)) + 1
+        orc.save(folder, state)
+        with self.assertRaises(orc.VerificationEvidenceRejected) as caught:
+            orc._review_plan_guard(state)
+        self.assertEqual(caught.exception.code, "plan_changed")
+
+        # A still-pending request also goes stale once the revision moves.
         self._awaiting_plan()
         folder, state = orc.load("test-run00")
         state["plan_revision"] = 3
@@ -190,20 +194,6 @@ class ConsultationAuthorityTests(unittest.TestCase):
         folder, state = orc.load("test-run00")
         self.assertEqual(state["status"], "awaiting_plan_approval")
         self.assertFalse(state["plan_authority"]["approved"])
-
-    def test_approval_is_invalidated_by_a_new_revision(self):
-        self._awaiting_plan()
-        with patch.object(orc, "require_human_operator",
-                          return_value={"actor": "operator"}), \
-                patch.object(orc, "permission_preflight",
-                             return_value={"ok": True, "missing": []}):
-            orc.approve_plan_run("test-run00", "approve-plan:test-run00")
-        folder, state = orc.load("test-run00")
-        state["plan_revision"] = int(state.get("plan_revision", 0)) + 1
-        orc.save(folder, state)
-        with self.assertRaises(orc.VerificationEvidenceRejected) as caught:
-            orc._review_plan_guard(state)
-        self.assertEqual(caught.exception.code, "plan_changed")
 
 
 class HandoffGateTests(unittest.TestCase):
@@ -284,18 +274,28 @@ class DecisionProjectionTests(unittest.TestCase):
         self.assertEqual(status["next_action"], preview["action"])
         self.assertEqual(recovery["action"], preview["action"])
 
-    def test_terminal_fixture(self):
-        self.state.update(status="complete", phase="accept")
-        orc.save(self.rundir, self.state)
-        self._assert_agrees("terminal", "none")
+    def test_pause_and_authority_fixtures_agree_across_all_projections(self):
+        fixtures = (
+            ("terminal", {"status": "complete", "phase": "accept"},
+             "terminal", "none"),
+            ("lease", {"status": "checkout_conflict", "phase": "implement",
+                       "pause_reason": "Checkout ownership conflict"},
+             "checkout_conflict", "orchestrator_runs"),
+            ("rate_limit", {"status": "rate_limited", "phase": "implement",
+                            "pause_reason": "Model quota exhausted"},
+             "rate_limited", "orchestrator_resume"),
+            ("config_authorization",
+             {"status": "needs_fallback_approval", "phase": "implement",
+              "pause_reason": "Configured fallback approval is required"},
+             "approval_required", None),
+        )
+        for label, update, reason, action in fixtures:
+            with self.subTest(fixture=label):
+                self.state.update(update)
+                orc.save(self.rundir, self.state)
+                self._assert_agrees(reason, action)
 
-    def test_lease_fixture(self):
-        self.state.update(status="checkout_conflict", phase="implement",
-                          pause_reason="Checkout ownership conflict")
-        orc.save(self.rundir, self.state)
-        self._assert_agrees("checkout_conflict", "orchestrator_runs")
-
-    def test_authority_fixture(self):
+        # An unapproved plan needs a specific capability, not just an action.
         plan = {"status": "complete", "summary": "p", "invariants": ["x"],
                 "blocker": "", "batches": [
                     {"title": "one", "goal": "g", "acceptance": ["x"],
@@ -314,18 +314,6 @@ class DecisionProjectionTests(unittest.TestCase):
         self.assertIn("interactive_operator_terminal", decision["prerequisites"])
         self.assertEqual(preview["decision"]["reason_code"], "approval_required")
         self.assertEqual(recovery["decision"]["reason_code"], "approval_required")
-
-    def test_rate_limit_fixture(self):
-        self.state.update(status="rate_limited", phase="implement",
-                          pause_reason="Model quota exhausted")
-        orc.save(self.rundir, self.state)
-        self._assert_agrees("rate_limited", "orchestrator_resume")
-
-    def test_config_authorization_fixture(self):
-        self.state.update(status="needs_fallback_approval", phase="implement",
-                          pause_reason="Configured fallback approval is required")
-        orc.save(self.rundir, self.state)
-        self._assert_agrees("approval_required")
 
     def test_under_lock_blocker_refuses_dispatch(self):
         # The first decision is the pre-lock preview; the second is the
@@ -361,22 +349,21 @@ class RetryLedgerTests(unittest.TestCase):
         return orc.reserve_stage_attempt(
             self.state, phase="implement", batch_index=0, job_id=job_id)
 
+    def _record(self, attempt, failure_class, reason_code):
+        orc.record_stage_attempt_outcome(
+            self.state, attempt, outcome="failed", failure_class=failure_class,
+            reason_code=reason_code, stopped=True, source_intact=True)
+
     def test_one_transient_redispatch_then_exhausted(self):
         first = self._reserve("job-1")
         self.assertTrue(first["allowed"])
         self.assertFalse(first["automatic"])
-        orc.record_stage_attempt_outcome(
-            self.state, first["attempt"], outcome="failed",
-            failure_class="transient", reason_code="transient_error",
-            stopped=True, source_intact=True)
+        self._record(first["attempt"], "transient", "transient_error")
         second = self._reserve("job-2")
         self.assertTrue(second["allowed"])
         self.assertTrue(second["automatic"])
         self.assertEqual(second["boundary_key"], first["boundary_key"])
-        orc.record_stage_attempt_outcome(
-            self.state, second["attempt"], outcome="failed",
-            failure_class="transient", reason_code="transient_error",
-            stopped=True, source_intact=True)
+        self._record(second["attempt"], "transient", "transient_error")
         third = self._reserve("job-3")
         self.assertFalse(third["allowed"])
         self.assertEqual(third["reason_code"], "retry_exhausted")
@@ -388,10 +375,7 @@ class RetryLedgerTests(unittest.TestCase):
 
     def test_deterministic_failure_gets_zero_redispatch(self):
         first = self._reserve("job-1")
-        orc.record_stage_attempt_outcome(
-            self.state, first["attempt"], outcome="failed",
-            failure_class="deterministic", reason_code="deterministic_error",
-            stopped=True, source_intact=True)
+        self._record(first["attempt"], "deterministic", "deterministic_error")
         second = self._reserve("job-2")
         self.assertFalse(second["allowed"])
         self.assertEqual(second["reason_code"], "retry_exhausted")
@@ -407,29 +391,22 @@ class RetryLedgerTests(unittest.TestCase):
             self.state, phase="implement", batch_index=0)
         self.assertEqual(len(boundary["attempts"]), 1)
 
-    def test_material_revision_change_opens_a_fresh_boundary(self):
+    def test_new_boundary_after_revision_or_operator_reset(self):
         first = self._reserve("job-1")
-        orc.record_stage_attempt_outcome(
-            self.state, first["attempt"], outcome="failed",
-            failure_class="deterministic", reason_code="deterministic_error",
-            stopped=True, source_intact=True)
+        self._record(first["attempt"], "deterministic", "deterministic_error")
         self.assertFalse(self._reserve("job-2")["allowed"])
         self.state["plan_revision"] = int(self.state.get("plan_revision", 0)) + 1
         fresh = self._reserve("job-3")
         self.assertTrue(fresh["allowed"])
         self.assertNotEqual(fresh["boundary_key"], first["boundary_key"])
 
-    def test_explicit_operator_reset_starts_a_fresh_boundary(self):
-        first = self._reserve("job-1")
-        orc.record_stage_attempt_outcome(
-            self.state, first["attempt"], outcome="failed",
-            failure_class="deterministic", reason_code="deterministic_error",
-            stopped=True, source_intact=True)
-        self.assertFalse(self._reserve("job-2")["allowed"])
+        # A new deterministic failure stays exhausted until an operator reset.
+        self._record(fresh["attempt"], "deterministic", "deterministic_error")
+        self.assertFalse(self._reserve("job-4")["allowed"])
         orc.reset_retry_boundary(
             self.state, phase="implement", batch_index=0,
             reason="Operator reviewed the deterministic failure", actor="operator")
-        self.assertTrue(self._reserve("job-3")["allowed"])
+        self.assertTrue(self._reserve("job-5")["allowed"])
 
 
 if __name__ == "__main__":
