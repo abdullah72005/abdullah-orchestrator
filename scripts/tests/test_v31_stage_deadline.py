@@ -279,8 +279,8 @@ class StageDeadlineTests(unittest.TestCase):
             reconciled = orc.read_json(self.rundir / "state.json")
             self.assertIsNone(reconciled.get("active_job"))
             self.assertEqual(reconciled["phase"], "plan")
-
-    def test_worker_timeout_uses_the_remaining_stage_budget(self):
+        # Direct helper contract: an elapsed deadline raises, a live one clips,
+        # and no deadline keeps the configured per-child budget.
         self.cfg["limits"]["max_stage_seconds"] = 0.2
         deadline = orc.stage_deadline(self.cfg)
         with self.assertRaises(TimeoutError):

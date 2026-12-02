@@ -154,55 +154,97 @@ class StageInvariantTests(unittest.TestCase):
             self.rundir, self.state, self.cfg, role, kind,
             "prompt", self.project, host=host)
 
-    def test_clean_stopped_mutation_blocks_without_phantom_reconciliation(self):
+    def reset_repo(self):
+        (self.project / "app.py").write_text("value = 1\n")
+        (self.project / "tracked_new.py").write_text("tracked = 1\n")
+        new_file = self.project / "new_file.py"
+        if new_file.exists():
+            new_file.unlink()
+        subprocess.run(["git", "add", "-A"], cwd=self.project, check=True,
+                       capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "reset", "--allow-empty"],
+                       cwd=self.project, check=True, capture_output=True)
+
+    def reset_state(self):
+        self.state["completed_jobs"] = []
+        self.state["failed_jobs"] = []
+        self.state["active_job"] = None
+        self.state["active_check"] = None
+        orc.save(self.rundir, self.state)
+
+    def test_source_mutation_blocks_and_preserves_evidence(self):
+        for mode, error in (("tracked", (orc.SourceMutationError, RuntimeError)),
+                            ("exit1", RuntimeError)):
+            with self.subTest(mode=mode):
+                self.reset_repo()
+                self.reset_state()
+                os.environ["FAKE_MUTATION"] = mode
+                with self.assertRaises(error) as raised:
+                    self.dispatch("plan")
+                job = self.state["failed_jobs"][-1]
+                self.assertEqual(job["status"], "blocked")
+                self.assertIsNone(self.state["active_job"])
+                self.assertIn("# mutated by read-only stage",
+                              (self.project / "app.py").read_text())
+                if mode == "tracked":
+                    self.assertTrue((Path(job["path"]) / "report.json").is_file())
+                    self.assertTrue((Path(job["path"]) / "source-mutation.json").is_file())
+                    self.assertEqual(
+                        raised.exception.diagnostics["paths"][0]["path"], "app.py")
+                    self.assertFalse(self.state["completed_jobs"])
+        # An unchanged pre-existing dirty tree is allowed.
+        self.reset_repo()
+        (self.project / "app.py").write_text("value = 2\n")
+        self.reset_state()
+        os.environ["FAKE_MUTATION"] = "none"
+        report, job = self.dispatch("plan")
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(job["status"], "complete")
+        self.assertEqual((self.project / "app.py").read_text(), "value = 2\n")
+        # stage_run reports the read-only refusal shape and keeps the work.
+        self.reset_repo()
+        self.reset_state()
         os.environ["FAKE_MUTATION"] = "tracked"
-        with self.assertRaises(orc.SourceMutationError):
-            self.dispatch("plan")
-        job = self.state["failed_jobs"][-1]
-        self.assertEqual(job["status"], "blocked")
-        self.assertIsNone(self.state["active_job"])
-        self.assertIn("# mutated by read-only stage", (self.project / "app.py").read_text())
-
-    def test_escaped_child_with_valid_report_is_cleaned_or_retained_as_uncertain(self):
-        os.environ["FAKE_MUTATION"] = "escaped_valid"
-        with self.assertRaises((orc.SourceMutationError, RuntimeError)):
-            self.dispatch("plan")
-        job = self.state["failed_jobs"][-1]
-        self.assertIn(job["status"], {"blocked", "uncertain"})
-        if job["status"] == "blocked":
-            self.assertIsNone(self.state["active_job"])
-            self.assertFalse(self._child_alive(), "blocked ownership must have no survivor")
-        else:
-            self.assertIsNotNone(self.state["active_job"],
-                                 "unproven containment must retain exact ownership")
-            self.assertEqual(self.state["active_job"]["id"], job["id"])
-        self.assertIn("# mutated by read-only stage", (self.project / "app.py").read_text())
-
-    def test_escaped_child_with_malformed_report_is_cleaned_or_retained(self):
-        os.environ["FAKE_MUTATION"] = "escaped_malformed"
         result = orc.stage_run(self.state["id"])
         self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "plan")
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("read-only", (result["pause_reason"] or "").lower())
         state = orc.read_json(self.rundir / "state.json")
-        job = state["failed_jobs"][-1]
-        self.assertIn(job["status"], {"blocked", "uncertain"})
-        if job["status"] == "blocked":
-            self.assertIsNone(state["active_job"])
-            self.assertFalse(self._child_alive())
-        else:
-            self.assertEqual(state["active_job"]["id"], job["id"])
-            self.assertEqual(state["status"], "uncertain")
+        self.assertIsNone(state["active_job"])
+        self.assertTrue(state["failed_jobs"])
 
-    def test_escaped_child_with_nonzero_exit_is_cleaned_or_retained(self):
-        os.environ["FAKE_MUTATION"] = "escaped_exit1"
-        with self.assertRaises(RuntimeError):
-            self.dispatch("plan")
-        job = self.state["failed_jobs"][-1]
-        self.assertIn(job["status"], {"blocked", "uncertain"})
-        if job["status"] == "blocked":
-            self.assertIsNone(self.state["active_job"])
-            self.assertFalse(self._child_alive())
-        else:
-            self.assertEqual(self.state["active_job"]["id"], job["id"])
+    def test_escaped_child_containment_is_blocked_or_uncertain(self):
+        cases = [("escaped_valid", "dispatch"), ("escaped_malformed", "stage_run"),
+                 ("escaped_exit1", "dispatch")]
+        for mode, entry in cases:
+            with self.subTest(mode=mode):
+                self._kill_escaped_child()
+                self.reset_repo()
+                self.reset_state()
+                os.environ["FAKE_MUTATION"] = mode
+                if entry == "dispatch":
+                    with self.assertRaises((orc.SourceMutationError, RuntimeError)):
+                        self.dispatch("plan")
+                    state = self.state
+                else:
+                    result = orc.stage_run(state["id"])
+                    self.assertFalse(result["ok"])
+                    state = orc.read_json(self.rundir / "state.json")
+                job = state["failed_jobs"][-1]
+                self.assertIn(job["status"], {"blocked", "uncertain"})
+                if job["status"] == "blocked":
+                    self.assertIsNone(state["active_job"])
+                    self.assertFalse(self._child_alive(),
+                                     "blocked ownership must have no survivor")
+                else:
+                    # Unproven containment retains exact ownership.
+                    self.assertIsNotNone(state["active_job"])
+                    self.assertEqual(state["active_job"]["id"], job["id"])
+                    if mode == "escaped_malformed":
+                        self.assertEqual(state["status"], "uncertain")
+                self.assertIn("# mutated by read-only stage",
+                              (self.project / "app.py").read_text())
 
     def test_failed_cleanup_never_clears_uncertain_ownership(self):
         os.environ["FAKE_MUTATION"] = "escaped_valid"
@@ -217,21 +259,7 @@ class StageInvariantTests(unittest.TestCase):
         self.assertIn("# mutated by read-only stage", (self.project / "app.py").read_text())
 
 
-    def test_plan_mutation_blocks_and_preserves_source_report_and_diagnostics(self):
-        os.environ["FAKE_MUTATION"] = "tracked"
-        with self.assertRaises(orc.SourceMutationError) as raised:
-            self.dispatch("plan")
-        job = self.state["failed_jobs"][-1]
-        self.assertEqual(job["status"], "blocked")
-        self.assertIsNone(self.state["active_job"])
-        self.assertIn("# mutated by read-only stage", (self.project / "app.py").read_text())
-        self.assertTrue((Path(job["path"]) / "report.json").is_file())
-        self.assertTrue((Path(job["path"]) / "source-mutation.json").is_file())
-        self.assertIn("paths", raised.exception.diagnostics)
-        self.assertEqual(raised.exception.diagnostics["paths"][0]["path"], "app.py")
-        self.assertFalse(self.state["completed_jobs"])
-
-    def test_read_only_kinds_and_worker_roles_are_all_blocked(self):
+    def test_read_only_kinds_and_mutation_shapes_are_blocked(self):
         cases = [("diagnose", "architect", "codex"),
                  ("decision", "architect", "codex"),
                  ("integration", "architect", "codex"),
@@ -239,53 +267,32 @@ class StageInvariantTests(unittest.TestCase):
                  ("reviewer", "reviewer", "opencode")]
         for kind, role, host in cases:
             with self.subTest(kind=kind):
-                (self.project / "app.py").write_text("value = 1\n")
-                subprocess.run(["git", "add", "app.py"], cwd=self.project, check=True,
-                               capture_output=True)
-                subprocess.run(["git", "commit", "-qm", "reset", "--allow-empty"], cwd=self.project,
-                               check=True, capture_output=True)
-                self.state["completed_jobs"] = []
-                self.state["failed_jobs"] = []
-                self.state["active_job"] = None
+                self.reset_repo()
+                self.reset_state()
                 os.environ["FAKE_MUTATION"] = "untracked"
                 with self.assertRaises(orc.SourceMutationError):
                     self.dispatch(kind, role, host)
                 self.assertTrue((self.project / "new_file.py").is_file())
-                (self.project / "new_file.py").unlink()
-
-    def test_staged_and_committed_source_mutations_are_detected(self):
         for mode in ("staged", "commit", "untracked_delete", "tracked"):
             with self.subTest(mode=mode):
-                (self.project / "app.py").write_text("value = 1\n")
-                (self.project / "tracked_new.py").write_text("tracked = 1\n")
-                subprocess.run(["git", "add", "app.py", "tracked_new.py"],
-                               cwd=self.project, check=True, capture_output=True)
-                subprocess.run(["git", "commit", "-qm", f"baseline {mode}", "--allow-empty"],
-                               cwd=self.project, check=True, capture_output=True)
-                self.state["completed_jobs"] = []
-                self.state["failed_jobs"] = []
-                self.state["active_job"] = None
+                self.reset_repo()
+                self.reset_state()
                 os.environ["FAKE_MUTATION"] = mode
                 with self.assertRaises(orc.SourceMutationError):
                     self.dispatch("plan")
                 self.assertEqual(self.state["failed_jobs"][-1]["status"], "blocked")
 
-    def test_unchanged_pre_existing_dirty_tree_is_allowed(self):
-        (self.project / "app.py").write_text("value = 2\n")
-        os.environ["FAKE_MUTATION"] = "none"
-        report, job = self.dispatch("plan")
-        self.assertEqual(report["status"], "complete")
-        self.assertEqual(job["status"], "complete")
-        self.assertEqual((self.project / "app.py").read_text(), "value = 2\n")
-
     def test_malformed_report_plus_mutation_blocks_without_silent_replay(self):
         os.environ["FAKE_MUTATION"] = "malformed"
         result = orc.stage_run(self.state["id"])
         self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "plan")
+        self.assertEqual(result["status"], "blocked")
         state = orc.read_json(self.rundir / "state.json")
         job = state["failed_jobs"][-1]
         self.assertEqual(job["status"], "blocked")
         self.assertEqual(state["status"], "blocked")
+        self.assertIsNone(state["active_job"])
         self.assertIn("# mutated by read-only stage", (self.project / "app.py").read_text())
         self.assertTrue((Path(job["path"]) / "source-mutation.json").is_file())
         # A blocked run must not be silently replayed on the modified tree.
@@ -295,28 +302,7 @@ class StageInvariantTests(unittest.TestCase):
         self.assertFalse(again["ok"])
         self.assertEqual(again["next_action"], "orchestrator_resume")
 
-    def test_nonzero_child_exit_with_mutation_is_blocked(self):
-        os.environ["FAKE_MUTATION"] = "exit1"
-        with self.assertRaises(RuntimeError):
-            self.dispatch("plan")
-        job = self.state["failed_jobs"][-1]
-        self.assertEqual(job["status"], "blocked")
-        self.assertIsNone(self.state["active_job"])
-        self.assertIn("# mutated by read-only stage", (self.project / "app.py").read_text())
-
-    def test_stage_run_blocks_a_mutating_plan_and_keeps_work(self):
-        os.environ["FAKE_MUTATION"] = "tracked"
-        result = orc.stage_run(self.state["id"])
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["stage"], "plan")
-        self.assertEqual(result["status"], "blocked")
-        self.assertIn("read-only", (result["pause_reason"] or "").lower())
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertIsNone(state["active_job"])
-        self.assertIn("# mutated by read-only stage", (self.project / "app.py").read_text())
-        self.assertTrue(state["failed_jobs"])
-
-    def test_cached_decision_dispatch_completion_mismatch_is_rejected(self):
+    def test_cached_and_recovered_completion_mutations_are_rejected(self):
         jobdir = self.rundir / "jobs" / "decision-mutated"
         jobdir.mkdir(parents=True)
         before = orc.source_snapshot(self.project)
@@ -335,8 +321,8 @@ class StageInvariantTests(unittest.TestCase):
             last_consumed_job_id=None)
         with self.assertRaises(orc.SourceMutationError):
             orc.cached_job_report(self.rundir, self.state, "decision")
-
-    def test_recovered_plan_report_with_dispatch_completion_mutation_is_rejected(self):
+        # A recovered plan report is rejected when the recorded completion
+        # snapshot differs from the dispatch snapshot it claims.
         jobdir = self.rundir / "jobs" / "plan-recovered"
         jobdir.mkdir(parents=True)
         before = orc.source_snapshot(self.project)

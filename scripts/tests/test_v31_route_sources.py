@@ -215,7 +215,22 @@ class RouteSourceTests(unittest.TestCase):
         return {"$schema": "https://opencode.ai/config.json",
                 "provider" if legacy else "providers": {"opencode-go": entry}}
 
-    def test_v2_custom_global_root_replaces_ordinary_global_and_explicit_follows(self):
+    def reset_sources(self):
+        """Remove every source file/dir a previous scenario may have written."""
+        for path in (self.home / ".config/opencode/opencode.json",
+                     self.home / ".config/opencode/opencode.jsonc",
+                     self.home / ".config/opencode/config.json",
+                     self.project / "opencode.json",
+                     self.project / ".opencode/opencode.json",
+                     self.project / "endpoint.txt"):
+            if path.exists():
+                path.unlink()
+        for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
+                     "OPENCODE_CONFIG_CONTENT", "FAKE_OC_MODE",
+                     "FAKE_OC_ENTRIES", "FAKE_OC_PID"):
+            os.environ.pop(name, None)
+
+    def test_version_aware_sources_and_fingerprint_pins(self):
         self.configure("2.2.7")
         ordinary = self.home / ".config/opencode/opencode.json"
         custom = self.root / "custom/opencode.json"
@@ -242,7 +257,8 @@ class RouteSourceTests(unittest.TestCase):
                                          project=self.project, role="explorer")
         self.assertNotEqual(first, second)
 
-    def test_v1_custom_config_directory_is_additional_late_source(self):
+        # v1: the custom config directory is an additional late source.
+        self.reset_sources()
         self.configure("1.18.35")
         ordinary = self.home / ".config/opencode/opencode.json"
         custom = self.root / "v1-custom/opencode.json"
@@ -259,7 +275,56 @@ class RouteSourceTests(unittest.TestCase):
             observed["endpoint_sha256"],
             orc.hashlib.sha256(b"https://custom.invalid/v1").hexdigest())
 
-    def test_managed_settings_supersede_inline_and_project(self):
+        # v1 also observes the legacy global config.json file.
+        self.reset_sources()
+        self.configure("1.18.35")
+        legacy = self.home / ".config/opencode/config.json"
+        self.write_json(legacy, self.provider("https://legacy-file.invalid/v1",
+                                              legacy=True))
+        observed = orc.opencode_provider_observation(
+            self.route(), project=self.project, cfg=self.cfg, role="explorer")
+        self.assertIn(str(legacy), observed["effective_files"])
+        self.assertEqual(
+            observed["endpoint_sha256"],
+            orc.hashlib.sha256(b"https://legacy-file.invalid/v1").hexdigest())
+
+        # Legacy and native provider keys coexist; native settings win.
+        self.reset_sources()
+        self.configure("2.2.7")
+        document = self.provider("https://legacy.invalid/v1", legacy=True)
+        document["providers"] = {"opencode-go": {
+            "settings": {"baseURL": "https://native.invalid/v1"},
+            "models": {"go-model": {}}}}
+        document["provider"]["opencode-go"]["models"] = {"legacy-only": {}}
+        self.write_json(self.project / "opencode.json", document)
+        route = dict(self.route(), model="opencode-go/go-model")
+        observed = orc.opencode_provider_observation(
+            route, project=self.project, cfg=self.cfg, role="explorer")
+        self.assertEqual(observed["providers"], ["opencode-go"])
+        self.assertEqual(
+            observed["endpoint_sha256"],
+            orc.hashlib.sha256(b"https://native.invalid/v1").hexdigest())
+        self.assertEqual(observed["model_count"], 1)
+
+        # A {file:...} expansion dependency is part of the routing pin.
+        self.reset_sources()
+        self.configure("1.18.35")
+        (self.project / "endpoint.txt").write_text("https://file-a.invalid/v1")
+        self.write_json(self.project / "opencode.json",
+                        self.provider("{file:endpoint.txt}", legacy=True))
+        first = orc.routing_fingerprint(self.route(), self.cfg,
+                                        project=self.project, role="explorer")
+        (self.project / "endpoint.txt").write_text("https://file-b.invalid/v1")
+        second = orc.routing_fingerprint(self.route(), self.cfg,
+                                         project=self.project, role="explorer")
+        self.assertNotEqual(first, second)
+        observed = orc.opencode_provider_observation(
+            self.route(), project=self.project, cfg=self.cfg, role="explorer")
+        self.assertEqual(
+            observed["endpoint_sha256"],
+            orc.hashlib.sha256(b"https://file-b.invalid/v1").hexdigest())
+
+    def test_managed_and_project_sources_obey_precedence_and_optout(self):
         self.configure("1.18.35")
         managed = self.root / "managed/opencode.json"
         self.write_json(managed, self.provider("https://managed.invalid/v1",
@@ -275,27 +340,33 @@ class RouteSourceTests(unittest.TestCase):
         self.assertEqual(
             observed["endpoint_sha256"],
             orc.hashlib.sha256(b"https://managed.invalid/v1").hexdigest())
-
-    def test_legacy_and_native_provider_coexistence_matches_the_normalizer(self):
-        self.configure("2.2.7")
-        document = self.provider("https://legacy.invalid/v1", legacy=True)
-        document["providers"] = {"opencode-go": {
-            "settings": {"baseURL": "https://native.invalid/v1"},
-            "models": {"go-model": {}}}}
-        document["provider"]["opencode-go"]["models"] = {"legacy-only": {}}
-        self.write_json(self.project / "opencode.json", document)
-        route = {"provider": "opencode", "worker_provider": "opencode-go",
-                 "model": "opencode-go/go-model", "effort": "low",
-                 "billing": "go"}
+        # A project-directory .opencode file supplements the direct config.
+        self.reset_sources()
+        self.configure("1.18.35")
+        self.write_json(self.project / "opencode.json",
+                        self.provider("https://root.invalid/v1", legacy=True))
+        self.write_json(self.project / ".opencode" / "opencode.json",
+                        self.provider("https://supplement.invalid/v1",
+                                      legacy=True))
         observed = orc.opencode_provider_observation(
-            route, project=self.project, cfg=self.cfg, role="explorer")
-        self.assertEqual(observed["providers"], ["opencode-go"])
+            self.route(), project=self.project, cfg=self.cfg, role="explorer")
         self.assertEqual(
             observed["endpoint_sha256"],
-            orc.hashlib.sha256(b"https://native.invalid/v1").hexdigest())
-        self.assertEqual(observed["model_count"], 1)
+            orc.hashlib.sha256(b"https://supplement.invalid/v1").hexdigest())
+        # The disable flag excludes project sources entirely.
+        self.reset_sources()
+        self.configure("2.2.7")
+        self.write_json(self.project / "opencode.json",
+                        self.provider("https://project.invalid/v1"))
+        with patch.dict(os.environ, {"OPENCODE_DISABLE_PROJECT_CONFIG": "1"}):
+            observed = orc.opencode_provider_observation(
+                self.route(), project=self.project, cfg=self.cfg,
+                role="explorer")
+        self.assertNotIn(str(self.project / "opencode.json"),
+                         observed["effective_files"])
+        self.assertIsNone(observed.get("endpoint_sha256"))
 
-    def test_masked_endpoint_is_unprovable_not_a_default_route(self):
+    def test_unprovable_or_failed_inspection_is_typed_not_a_fallback(self):
         self.configure("2.2.7")
         os.environ["FAKE_OC_ENTRIES"] = json.dumps([{
             "type": "document",
@@ -307,9 +378,9 @@ class RouteSourceTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["classification"], "unprovable_routing")
         self.assertIn("masked", " ".join(result["reasons"]))
+        os.environ.pop("FAKE_OC_ENTRIES")
 
-    def test_failed_inspector_is_unprovable_not_a_source_adapter_fallback(self):
-        self.configure("2.2.7")
+        # A failed inspector is unprovable, never a source-adapter fallback.
         self.write_json(self.project / "opencode.json",
                         self.provider("https://source.invalid/v1"))
         os.environ["FAKE_OC_MODE"] = "fail"
@@ -324,6 +395,39 @@ class RouteSourceTests(unittest.TestCase):
                                      run_dir=self.rundir)
         self.assertFalse(result["ok"])
         self.assertEqual(result["classification"], "unprovable_routing")
+        os.environ.pop("FAKE_OC_MODE")
+
+        # A missing explicit config file fails closed.
+        with patch.dict(os.environ, {"OPENCODE_CONFIG": str(self.root / "missing.json")}):
+            observed = orc.opencode_provider_observation(
+                self.route(), project=self.project, cfg=self.cfg, role="explorer")
+            self.assertIn("OPENCODE_CONFIG file is missing", observed["error"])
+            result = orc.route_preflight("explorer", self.route(), self.cfg,
+                                         self.project, self.state,
+                                         run_dir=self.rundir)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["classification"], "unprovable_routing")
+
+        # An unresolved endpoint expansion is unprovable too.
+        self.write_json(self.project / "opencode.json",
+                        self.provider("{env:AOR31_UNSET_ENDPOINT}", legacy=True))
+        os.environ.pop("AOR31_UNSET_ENDPOINT", None)
+        result = orc.route_preflight("explorer", self.route(), self.cfg,
+                                     self.project, self.state,
+                                     run_dir=self.rundir)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["classification"], "unprovable_routing")
+        self.assertIn("unresolved", " ".join(result["reasons"]))
+
+        # A normalized entry without object info is unprovable, not ignored.
+        os.environ["FAKE_OC_ENTRIES"] = json.dumps([
+            {"type": "document", "info": None}])
+        observed = orc.opencode_provider_observation(
+            self.route(), project=self.project, cfg=self.cfg, role="explorer")
+        self.assertIn("inspection is unavailable", observed["error"])
+        self.assertEqual(observed["inspection"], "source_adapter")
+        self.assertEqual(observed["inspection_reason"],
+                         "inspector_document_without_object_info")
 
     def test_inspector_is_bounded_and_fully_cleaned_up(self):
         self.configure("2.2.7")
@@ -415,8 +519,7 @@ class RouteSourceTests(unittest.TestCase):
         self.assertFalse((state.get("usage") or {}).get("cheap_calls"))
         ledger = orc.load_grant_ledger(self.rundir)
         self.assertEqual(ledger["grants"], {})
-
-    def test_grant_identity_binds_material_not_only_the_label(self):
+        # Grant identity binds the material fingerprint, not only the label.
         route = self.route()
         label_only = dict(route)
         bound = dict(route, routing_fingerprint="material-a")
@@ -425,97 +528,6 @@ class RouteSourceTests(unittest.TestCase):
                             orc.route_authorization_sha(bound))
         self.assertNotEqual(orc.route_authorization_sha(bound),
                             orc.route_authorization_sha(rebound))
-
-    def test_project_disable_flag_excludes_project_sources(self):
-        self.configure("2.2.7")
-        self.write_json(self.project / "opencode.json",
-                        self.provider("https://project.invalid/v1"))
-        os.environ["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
-        self.addCleanup(lambda: os.environ.pop("OPENCODE_DISABLE_PROJECT_CONFIG", None))
-        observed = orc.opencode_provider_observation(
-            self.route(), project=self.project, cfg=self.cfg, role="explorer")
-        self.assertNotIn(str(self.project / "opencode.json"),
-                         observed["effective_files"])
-        self.assertIsNone(observed.get("endpoint_sha256"))
-
-    def test_project_directory_supplements_direct_project_config(self):
-        self.configure("1.18.35")
-        self.write_json(self.project / "opencode.json",
-                        self.provider("https://root.invalid/v1", legacy=True))
-        self.write_json(self.project / ".opencode" / "opencode.json",
-                        self.provider("https://supplement.invalid/v1",
-                                      legacy=True))
-        observed = orc.opencode_provider_observation(
-            self.route(), project=self.project, cfg=self.cfg, role="explorer")
-        self.assertEqual(
-            observed["endpoint_sha256"],
-            orc.hashlib.sha256(b"https://supplement.invalid/v1").hexdigest())
-
-    def test_expansion_file_dependency_is_part_of_the_pin(self):
-        self.configure("1.18.35")
-        (self.project / "endpoint.txt").write_text("https://file-a.invalid/v1")
-        self.write_json(self.project / "opencode.json",
-                        self.provider("{file:endpoint.txt}", legacy=True))
-        first = orc.routing_fingerprint(self.route(), self.cfg,
-                                        project=self.project, role="explorer")
-        (self.project / "endpoint.txt").write_text("https://file-b.invalid/v1")
-        second = orc.routing_fingerprint(self.route(), self.cfg,
-                                         project=self.project, role="explorer")
-        self.assertNotEqual(first, second)
-        observed = orc.opencode_provider_observation(
-            self.route(), project=self.project, cfg=self.cfg, role="explorer")
-        self.assertEqual(
-            observed["endpoint_sha256"],
-            orc.hashlib.sha256(b"https://file-b.invalid/v1").hexdigest())
-
-    def test_missing_explicit_config_fails_closed(self):
-        self.configure("2.2.7")
-        os.environ["OPENCODE_CONFIG"] = str(self.root / "missing.json")
-        observed = orc.opencode_provider_observation(
-            self.route(), project=self.project, cfg=self.cfg, role="explorer")
-        self.assertIn("OPENCODE_CONFIG file is missing", observed["error"])
-        result = orc.route_preflight("explorer", self.route(), self.cfg,
-                                     self.project, self.state,
-                                     run_dir=self.rundir)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["classification"], "unprovable_routing")
-
-    def test_unresolved_endpoint_expansion_is_unprovable(self):
-        self.configure("1.18.35")
-        self.write_json(self.project / "opencode.json",
-                        self.provider("{env:AOR31_UNSET_ENDPOINT}", legacy=True))
-        os.environ.pop("AOR31_UNSET_ENDPOINT", None)
-        result = orc.route_preflight("explorer", self.route(), self.cfg,
-                                     self.project, self.state,
-                                     run_dir=self.rundir)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["classification"], "unprovable_routing")
-        self.assertIn("unresolved", " ".join(result["reasons"]))
-
-    def test_malformed_normalized_entry_is_unprovable(self):
-        self.configure("2.2.7")
-        self.write_json(self.project / "opencode.json",
-                        self.provider("https://source.invalid/v1"))
-        os.environ["FAKE_OC_ENTRIES"] = json.dumps([
-            {"type": "document", "info": None}])
-        observed = orc.opencode_provider_observation(
-            self.route(), project=self.project, cfg=self.cfg, role="explorer")
-        self.assertIn("inspection is unavailable", observed["error"])
-        self.assertEqual(observed["inspection"], "source_adapter")
-        self.assertEqual(observed["inspection_reason"],
-                         "inspector_document_without_object_info")
-
-    def test_v1_legacy_config_json_global_file_is_observed(self):
-        self.configure("1.18.35")
-        legacy = self.home / ".config/opencode/config.json"
-        self.write_json(legacy, self.provider("https://legacy-file.invalid/v1",
-                                              legacy=True))
-        observed = orc.opencode_provider_observation(
-            self.route(), project=self.project, cfg=self.cfg, role="explorer")
-        self.assertIn(str(legacy), observed["effective_files"])
-        self.assertEqual(
-            observed["endpoint_sha256"],
-            orc.hashlib.sha256(b"https://legacy-file.invalid/v1").hexdigest())
 
     def test_default_legacy_go_stays_a_subscription_without_a_grant(self):
         self.configure("2.2.7")

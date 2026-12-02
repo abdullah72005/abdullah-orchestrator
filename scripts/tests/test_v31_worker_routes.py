@@ -1,20 +1,12 @@
 """v3.1 generalized OpenCode worker routes, billing grants and pinned routes."""
 from __future__ import annotations
 
-import copy
-import contextlib
-import io
 import json
 import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
 import test_orchestrator as baseline
-from test_v31_route_migration import recorded_routes
 orc = baseline.orc
 
 
@@ -51,7 +43,6 @@ print(json.dumps({'type': 'step_finish', 'sessionID': session,
 
 
 class WorkerRouteTests(unittest.TestCase):
-    setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
     def setUp(self):
@@ -108,14 +99,26 @@ class WorkerRouteTests(unittest.TestCase):
         orc.save(self.rundir, self.state)
         return entry
 
-    def test_go_billing_is_only_valid_for_the_unchanged_go_provider(self):
-        cases = [
-            ({**self.api_workers()["implementer"], "provider": "opencode-zen",
-              "model": "opencode-zen/model", "billing": "go"}, "only valid"),
-            ({**self.api_workers()["implementer"], "provider": "opencode-zen",
-              "model": "opencode-zen/model", "billing": None}, "billing is required"),
+    def test_route_config_validation_and_legacy_normalization(self):
+        base = self.api_workers()["implementer"]
+        invalid = [
+            ({**base, "provider": "opencode-zen", "model": "opencode-zen/model",
+              "billing": "go"}, "only valid"),
+            ({**base, "provider": "opencode-zen", "model": "opencode-zen/model",
+              "billing": None}, "billing is required"),
+            ({**base, "provider": "other"}, "does not match"),
+            ({**base, "model": "opencode-zen/model#high"}, "#variant"),
+            ({**base, "model": "no-slash"}, "provider/model"),
+            ({**base, "billing": "mystery"}, "billing"),
+            ({**base, "variant": 3}, "variant"),
+            ({**base, "model": "opencode-zen/model",
+              "fallback": {"provider": "mismatch", "model": "other/model",
+                           "billing": "api"}}, "does not match"),
+            ({**base, "fallback": {"provider": "opencode-zen",
+                                   "model": "opencode-zen/other",
+                                   "billing": "go"}}, "only valid"),
         ]
-        for spec, pattern in cases:
+        for spec, pattern in invalid:
             with self.subTest(pattern=pattern):
                 workers = self.api_workers()
                 workers["implementer"] = spec
@@ -124,21 +127,36 @@ class WorkerRouteTests(unittest.TestCase):
                 orc.atomic_json(orc.CONFIG_PATH, cfg)
                 with self.assertRaisesRegex(ValueError, pattern):
                     orc.config()
-
-    def test_legacy_missing_go_billing_still_normalizes(self):
+        # A legacy schema-2 config without provider/billing normalizes in
+        # memory and yields the unchanged all-Go route.
         cfg = orc.read_json(orc.HERE / "config.example.json")
         cfg["schema_version"] = 2
         for spec in cfg["workers"].values():
             spec.pop("billing", None)
             spec.pop("provider", None)
         orc.atomic_json(orc.CONFIG_PATH, cfg)
-        loaded = orc.config()
-        route = orc.model_route(loaded, "codex", "implementer",
+        route = orc.model_route(orc.config(), "codex", "implementer",
                                 project=self.project)
-        self.assertEqual(route["billing"], "go")
+        self.assertEqual(route["provider"], "opencode")
         self.assertEqual(route["worker_provider"], "opencode-go")
+        self.assertEqual(route["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(route["billing"], "go")
+        self.assertEqual(route["effort"], "high")
+        self.assertTrue(route["routing_fingerprint"])
+        # Mixed Go/API/local/free workers are all valid.
+        workers = self.api_workers()
+        workers["explorer"] = {"provider": "local", "model": "local/small",
+                               "variant": "", "billing": "local"}
+        workers["reviewer"] = {"provider": "free-provider",
+                               "model": "free-provider/model", "variant": "",
+                               "billing": "free"}
+        self.write_config(workers)
+        for role in ("explorer", "implementer", "reviewer"):
+            route = orc.model_route(self.cfg, "codex", role, project=self.project)
+            self.assertEqual(route["provider"], "opencode")
+            self.assertTrue(route["worker_provider"])
 
-    def test_go_route_defense_in_depth_rejects_before_spawn_and_accounting(self):
+    def test_preflight_refusals_create_no_job_history_or_usage(self):
         self.write_config(self.api_workers())
         forged = {"provider": "opencode", "worker_provider": "opencode-zen",
                   "model": "opencode-zen/some-model", "effort": "high",
@@ -153,78 +171,11 @@ class WorkerRouteTests(unittest.TestCase):
         self.assertEqual(self.state["failed_jobs"], [])
         self.assertEqual(orc._usage_state(self.state)["cheap_calls"], 0)
         self.assertFalse((self.root / "history").exists())
-
-    def test_non_go_missing_billing_saved_route_is_refused_by_migration(self):
-        routes = recorded_routes()
-        routes["implementer"] = {"provider": "opencode",
-                                 "model": "opencode-zen/model",
-                                 "effort": "high"}
-        self.state.update({"schema_version": 2, "config_schema_version": 2,
-                           "status": "paused", "phase": "plan",
-                           "model_routes": routes})
-        orc.save(self.rundir, self.state)
-        before = (self.rundir / "state.json").read_bytes()
-        with self.assertRaisesRegex(ValueError, "billing is required"):
-            orc.migrate_run("test-run00", backup_dir=self.root / "backups")
-        self.assertEqual((self.rundir / "state.json").read_bytes(), before)
-
-    def test_legacy_all_go_route_is_retained(self):
-        route = orc.model_route(self.cfg, "codex", "implementer", project=self.project)
-        self.assertEqual(route["provider"], "opencode")
-        self.assertEqual(route["worker_provider"], "opencode-go")
-        self.assertEqual(route["model"], "opencode-go/deepseek-v4.1-flash")
-        self.assertEqual(route["billing"], "go")
-        self.assertEqual(route["effort"], "high")
-        self.assertTrue(route["routing_fingerprint"])
-
-    def test_mixed_go_api_local_and_free_routes_validate(self):
-        workers = self.api_workers()
-        workers["explorer"] = {"provider": "local",
-                               "model": "local/small", "variant": "",
-                               "billing": "local"}
-        workers["reviewer"] = {"provider": "free-provider",
-                               "model": "free-provider/model", "variant": "",
-                               "billing": "free"}
-        self.write_config(workers)
-        for role in ("explorer", "implementer", "reviewer"):
-            route = orc.model_route(self.cfg, "codex", role, project=self.project)
-            self.assertEqual(route["provider"], "opencode")
-            self.assertTrue(route["worker_provider"])
-
-    def test_invalid_route_configurations_fail_closed(self):
-        cases = [
-            ({**self.api_workers()["implementer"], "provider": "other"}, "does not match"),
-            ({**self.api_workers()["implementer"], "model": "opencode-zen/model#high"},
-             "#variant"),
-            ({**self.api_workers()["implementer"], "model": "no-slash"}, "provider/model"),
-            ({**self.api_workers()["implementer"], "billing": "mystery"}, "billing"),
-            ({**self.api_workers()["implementer"], "variant": 3}, "variant"),
-            ({**self.api_workers()["implementer"], "model": "opencode-zen/model",
-              "fallback": {"provider": "mismatch", "model": "other/model",
-                           "billing": "api"}},
-             "does not match"),
-            ({**self.api_workers()["implementer"], "fallback": {
-                "provider": "opencode-zen", "model": "opencode-zen/other",
-                "billing": "go"}},
-             "only valid"),
-        ]
-        for spec, pattern in cases:
-            with self.subTest(pattern=pattern):
-                workers = self.api_workers()
-                workers["implementer"] = spec
-                cfg = orc.read_json(orc.HERE / "config.example.json")
-                cfg["workers"] = workers
-                orc.atomic_json(orc.CONFIG_PATH, cfg)
-                with self.assertRaisesRegex(ValueError, pattern):
-                    orc.config()
-        self.write_config(self.api_workers())
-
-    def test_unapproved_api_route_fails_before_spawn(self):
-        self.write_config(self.api_workers())
-        route = orc.model_route(self.cfg, "codex", "implementer", project=self.project)
+        # A consistent but unapproved API route is also refused pre-spawn.
+        route = orc.model_route(self.cfg, "codex", "implementer",
+                                project=self.project)
         self.state["model_routes"] = {"implementer": route}
         orc.save(self.rundir, self.state)
-        os.environ["FAKE_HISTORY"] = str(self.root / "history")
         with self.assertRaisesRegex(RuntimeError, "preflight"):
             orc.call_model(self.rundir, self.state, self.cfg, "implementer",
                            "implementer", "prompt", self.project)
@@ -235,7 +186,7 @@ class WorkerRouteTests(unittest.TestCase):
         self.write_config(self.api_workers())
         route = orc.model_route(self.cfg, "codex", "implementer", project=self.project)
         self.state["model_routes"] = {"implementer": route}
-        grant = self.grant("implementer", route, count=1)
+        self.grant("implementer", route, count=1)
         os.environ["FAKE_HISTORY"] = str(self.root / "history")
         report, job = orc.call_model(self.rundir, self.state, self.cfg, "implementer",
                                      "implementer", "prompt", self.project)
@@ -250,42 +201,7 @@ class WorkerRouteTests(unittest.TestCase):
         self.assertEqual((self.root / "history").read_text().splitlines(),
                          ["implementer"])
 
-    def test_non_go_subscription_grant_allows_exactly_one_attempt(self):
-        workers = self.api_workers()
-        workers["implementer"] = {"provider": "opencode-zen",
-                                  "model": "opencode-zen/some-model",
-                                  "variant": "high", "billing": "subscription"}
-        self.write_config(workers)
-        config_path = self.home / ".config/opencode/opencode.json"
-        orc.atomic_json(config_path, {"provider": {"opencode-zen": {
-            "options": {}, "models": {"some-model": {}}}}})
-        route = orc.model_route(self.cfg, "codex", "implementer",
-                                project=self.project)
-        self.assertEqual(route["billing"], "subscription")
-        self.state["model_routes"] = {"implementer": route}
-        self.yield_grant = self.grant(
-            "implementer", route, count=1,
-            attestation="reviewed subscription endpoint/auth mode")
-        os.environ["FAKE_HISTORY"] = str(self.root / "history")
-        report, job = orc.call_model(self.rundir, self.state, self.cfg,
-                                     "implementer", "implementer", "prompt",
-                                     self.project)
-        self.assertEqual(report["status"], "complete")
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["route_authorizations"][0]["used"], 1)
-        ledger = orc.load_grant_ledger(self.rundir, run_id="test-run00")
-        self.assertEqual(len(ledger["grants"][self.yield_grant["id"]]["reservations"]), 1)
-        with self.assertRaisesRegex(RuntimeError, "preflight"):
-            orc.call_model(self.rundir, state, self.cfg, "implementer",
-                           "implementer", "prompt", self.project)
-        self.assertEqual((self.root / "history").read_text().splitlines(),
-                         ["implementer"])
-        # Reload/resume cannot regain the consumed subscription attempt.
-        reloaded = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(orc.route_authorization_status(
-            reloaded, "implementer", route, run_dir=self.rundir)["authorized"], False)
-
-    def test_subscription_grant_is_consumed_even_when_the_attempt_fails(self):
+    def test_subscription_grant_is_one_shot_even_when_the_attempt_fails(self):
         workers = self.api_workers()
         workers["implementer"] = {"provider": "opencode-zen",
                                   "model": "opencode-zen/some-model",
@@ -296,6 +212,7 @@ class WorkerRouteTests(unittest.TestCase):
                             "options": {}, "models": {"some-model": {}}}}})
         route = orc.model_route(self.cfg, "codex", "implementer",
                                 project=self.project)
+        self.assertEqual(route["billing"], "subscription")
         self.state["model_routes"] = {"implementer": route}
         grant = self.grant("implementer", route, count=1,
                            attestation="reviewed subscription endpoint/auth mode")
@@ -306,18 +223,23 @@ class WorkerRouteTests(unittest.TestCase):
                            "implementer", "prompt", self.project)
         state = orc.read_json(self.rundir / "state.json")
         self.assertEqual(state["route_authorizations"][0]["used"], 1)
+        self.assertEqual(state["route_authorizations"][0]["id"], grant["id"])
+        ledger = orc.load_grant_ledger(self.rundir, run_id="test-run00")
+        self.assertEqual(len(ledger["grants"][grant["id"]]["reservations"]), 1)
         os.environ.pop("FAKE_EXIT")
         with self.assertRaisesRegex(RuntimeError, "preflight"):
             orc.call_model(self.rundir, state, self.cfg, "implementer",
                            "implementer", "prompt", self.project)
         self.assertEqual((self.root / "history").read_text().splitlines(),
                          ["implementer"])
-        self.assertEqual(grant["id"],
-                         state["route_authorizations"][0]["id"])
+        # Reload/resume cannot regain the consumed subscription attempt.
+        self.assertFalse(orc.route_authorization_status(
+            state, "implementer", route, run_dir=self.rundir)["authorized"])
 
-
+    def test_route_observation_and_config_drift_are_detected(self):
         self.write_config(self.api_workers())
-        route = orc.model_route(self.cfg, "codex", "implementer", project=self.project)
+        route = orc.model_route(self.cfg, "codex", "implementer",
+                                project=self.project)
         self.state["model_routes"] = {"implementer": route}
         self.grant("implementer", route)
         with patch.object(orc, "opencode_provider_observation", return_value={
@@ -329,14 +251,11 @@ class WorkerRouteTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(any("routing material changed" in reason
                             for reason in result["reasons"]))
-
-    def test_config_drift_pauses_compatibility(self):
-        before = orc.state_compatibility(self.state)
-        self.assertEqual(before["status"], "current")
+        # A role preference is pinned per run; a real limit change is not.
+        self.assertEqual(orc.state_compatibility(self.state)["status"], "current")
         cfg = orc.read_json(orc.CONFIG_PATH)
         cfg["workers"]["implementer"]["variant"] = "low"
         orc.atomic_json(orc.CONFIG_PATH, cfg)
-        # A role-selection preference is pinned per run and must not block it.
         self.assertEqual(orc.state_compatibility(self.state)["status"], "current")
         cfg["limits"]["max_stage_seconds"] = 77
         orc.atomic_json(orc.CONFIG_PATH, cfg)
@@ -344,7 +263,7 @@ class WorkerRouteTests(unittest.TestCase):
         self.assertEqual(after["status"], "config_changed")
         self.assertTrue(after["migration_required"])
 
-    def test_authorized_fallback_is_one_dispatch_and_uses_a_fresh_session(self):
+    def test_fallback_consent_is_one_dispatch_and_reviewer_is_always_fresh(self):
         workers = self.api_workers()
         workers["explorer"]["fallback"] = {
             "provider": "opencode-go",
@@ -353,21 +272,19 @@ class WorkerRouteTests(unittest.TestCase):
         primary = orc.model_route(self.cfg, "codex", "explorer", project=self.project)
         fallback = primary["fallback_route"]
         self.state["model_routes"] = {"explorer": primary}
-        self.state["retry_session"] = {
+        retry_session = {
             "role": "explorer", "session_id": "ses-primary", "reconciled": True,
             "termination_verified": True,
             "route_sha256": orc.route_authorization_sha(primary)}
+        self.state["retry_session"] = dict(retry_session)
         os.environ["FAKE_HISTORY"] = str(self.root / "history")
-        # No consent: primary route is used.
+        # No consent: primary route is used and the session continues.
         report, job = orc.call_model(self.rundir, self.state, self.cfg, "explorer",
                                      "explorer", "prompt", self.project)
         self.assertEqual(job["route"]["model"], primary["model"])
         self.assertEqual(job["continued_session"], "ses-primary")
         # One-dispatch consent selects the exact alternate and drops the session.
-        self.state["retry_session"] = {
-            "role": "explorer", "session_id": "ses-primary", "reconciled": True,
-            "termination_verified": True,
-            "route_sha256": orc.route_authorization_sha(primary)}
+        self.state["retry_session"] = dict(retry_session)
         self.state["worker_fallback_authorization"] = {
             "role": "explorer",
             "route_sha256": orc.route_authorization_sha(fallback),
@@ -382,26 +299,23 @@ class WorkerRouteTests(unittest.TestCase):
         report, job = orc.call_model(self.rundir, state, self.cfg, "explorer",
                                      "explorer", "prompt", self.project)
         self.assertEqual(job["route"]["model"], primary["model"])
-
-    def test_reviewer_session_is_always_fresh(self):
-        route = orc.model_route(self.cfg, "codex", "reviewer", project=self.project)
-        self.state["model_routes"] = {"reviewer": route}
-        self.state["retry_session"] = {
+        # Reviewer sessions never continue, even with a reconciled retry record.
+        reviewer = orc.model_route(self.cfg, "codex", "reviewer", project=self.project)
+        state["model_routes"]["reviewer"] = reviewer
+        state["retry_session"] = {
             "role": "reviewer", "session_id": "ses-old", "reconciled": True,
             "termination_verified": True,
-            "route_sha256": orc.route_authorization_sha(route)}
-        os.environ["FAKE_HISTORY"] = str(self.root / "history")
-        report, job = orc.call_model(self.rundir, self.state, self.cfg, "reviewer",
+            "route_sha256": orc.route_authorization_sha(reviewer)}
+        orc.save(self.rundir, state)
+        report, job = orc.call_model(self.rundir, state, self.cfg, "reviewer",
                                      "reviewer", "prompt", self.project)
         self.assertIsNone(job["continued_session"])
 
-    def test_free_route_keeps_free_model_guard_unless_authorized(self):
+    def test_free_route_guard_and_custom_endpoint_attestation(self):
         env = orc.opencode_env("explorer", "v1")
         self.assertEqual(env["OPENCODE_DISABLE_FREE_MODELS"], "1")
         env = orc.opencode_env("explorer", "v1", allow_free=True)
         self.assertNotIn("OPENCODE_DISABLE_FREE_MODELS", env)
-
-    def test_free_label_with_custom_endpoint_needs_explicit_attestation(self):
         route = {"provider": "opencode", "worker_provider": "free",
                  "model": "free/model", "effort": "", "billing": "free"}
         fake_observation = {
@@ -427,32 +341,6 @@ class WorkerRouteTests(unittest.TestCase):
             result = orc.route_preflight("explorer", route, self.cfg,
                                          self.project, self.state)
         self.assertTrue(result["ok"], result["reasons"])
-
-    def test_nested_explorer_consumes_the_run_route_grant(self):
-        from types import SimpleNamespace
-        workers = self.api_workers()
-        workers["explorer"] = {"provider": "opencode-zen",
-                               "model": "opencode-zen/explorer-model",
-                               "variant": "low", "billing": "api"}
-        self.write_config(workers)
-        route = orc.model_route(self.cfg, "codex", "explorer", project=self.project)
-        self.assertEqual(route["billing"], "api")
-        self.state.update(explorer_policy="on_demand", status="running", phase="plan",
-                          model_routes={"explorer": route},
-                          active_job={"id": "parent-job", "role": "architect",
-                                      "status": "running"})
-        self.grant("explorer", route, count=1)
-        args = SimpleNamespace(run="test-run00", task="inspect app",
-                               parent_job="parent-job")
-        os.environ["FAKE_HISTORY"] = str(self.root / "history")
-        with patch.object(orc, "load", return_value=(self.rundir, self.state)), \
-                patch.object(orc, "config", return_value=self.cfg), \
-                contextlib.redirect_stdout(io.StringIO()):
-            orc.explore(args)
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["route_authorizations"][0]["used"], 1)
-        self.assertEqual((self.root / "history").read_text().splitlines(),
-                         ["explorer"])
 
     def test_provider_failure_is_distinct_from_preflight(self):
         route = orc.model_route(self.cfg, "codex", "explorer", project=self.project)

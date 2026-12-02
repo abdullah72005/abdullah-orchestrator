@@ -71,33 +71,37 @@ class RouteMigrationTests(unittest.TestCase):
         return self.state
 
     def test_backup_first_migration_uses_recorded_routes_and_invalidates_approvals(self):
-        self.legacy_state()
-        before_bytes = (self.rundir / "state.json").read_bytes()
-        before = orc.state_compatibility(self.state)
-        self.assertEqual(before["status"], "migration_required")
-        result = orc.migrate_run("test-run00", backup_dir=self.root / "backups")
-        self.assertTrue(result["migrated"])
-        self.assertTrue(Path(result["backup"]).is_file())
-        self.assertEqual(Path(result["backup"]).read_bytes(), before_bytes)
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["schema_version"], orc.STATE_SCHEMA_VERSION)
-        self.assertEqual(state["config_schema_version"], orc.CONFIG_SCHEMA_VERSION)
-        self.assertEqual(state["migration_route_source"], "recorded_routes")
-        for role in ("explorer", "implementer", "reviewer"):
-            self.assertEqual(state["model_routes"][role]["worker_provider"], "opencode-go")
-        self.assertIsNone(state["verification"])
-        self.assertIsNone(state["review"])
-        self.assertIsNone(state["check_progress"])
-        self.assertIsNone(state["final_verdict"])
-        self.assertEqual(state["phase"], "verify")
-        self.assertIn("decision-1", [job["id"] for job in
-                                     state["migration_invalidated_jobs"]])
-        self.assertNotIn("decision-1", [job["id"] for job in state["completed_jobs"]])
-        self.assertEqual(state["status"], "paused")
-        self.assertEqual(state["accepted_batches"], [{"index": 0}])
-        self.assertEqual(orc.state_compatibility(state)["status"], "current")
+        for phase, expected_phase in (("accept", "verify"), ("integrate", "integrate")):
+            with self.subTest(phase=phase):
+                self.legacy_state(phase=phase, batch_index=2)
+                before_bytes = (self.rundir / "state.json").read_bytes()
+                before = orc.state_compatibility(self.state)
+                self.assertEqual(before["status"], "migration_required")
+                result = orc.migrate_run("test-run00", backup_dir=self.root / "backups")
+                self.assertTrue(result["migrated"])
+                self.assertTrue(Path(result["backup"]).is_file())
+                self.assertEqual(Path(result["backup"]).read_bytes(), before_bytes)
+                state = orc.read_json(self.rundir / "state.json")
+                self.assertEqual(state["schema_version"], orc.STATE_SCHEMA_VERSION)
+                self.assertEqual(state["config_schema_version"], orc.CONFIG_SCHEMA_VERSION)
+                self.assertEqual(state["migration_route_source"], "recorded_routes")
+                for role in ("explorer", "implementer", "reviewer"):
+                    self.assertEqual(state["model_routes"][role]["worker_provider"],
+                                     "opencode-go")
+                self.assertIsNone(state["verification"])
+                self.assertIsNone(state["review"])
+                self.assertIsNone(state["check_progress"])
+                self.assertIsNone(state["final_verdict"])
+                self.assertEqual(state["phase"], expected_phase)
+                self.assertIn("decision-1", [job["id"] for job in
+                                             state["migration_invalidated_jobs"]])
+                self.assertNotIn("decision-1", [job["id"] for job in
+                                                state["completed_jobs"]])
+                self.assertEqual(state["status"], "paused")
+                self.assertEqual(state["accepted_batches"], [{"index": 0}])
+                self.assertEqual(orc.state_compatibility(state)["status"], "current")
 
-    def test_corrupt_backup_never_mutates_destination_or_requires_phantom_audit(self):
+    def test_restore_refuses_corrupt_or_mismatched_backup_and_active_destination(self):
         self.legacy_state()
         before = (self.rundir / "state.json").read_bytes()
         bad = self.root / "bad-backup.json"
@@ -105,12 +109,7 @@ class RouteMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid JSON"):
             orc.restore_run("test-run00", bad, "restore")
         self.assertEqual((self.rundir / "state.json").read_bytes(), before)
-        self.assertFalse((self.rundir / "restores").exists())
-
-    def test_wrong_identity_or_active_backup_is_refused(self):
-        self.legacy_state()
         valid = orc.read_json(self.rundir / "state.json")
-        before = (self.rundir / "state.json").read_bytes()
         cases = [
             ({**valid, "id": "other-run"}, "identity"),
             ({**valid, "project": str(self.root / "other-project")}, "project"),
@@ -127,17 +126,15 @@ class RouteMigrationTests(unittest.TestCase):
                 with self.assertRaisesRegex((ValueError, RuntimeError), pattern):
                     orc.restore_run("test-run00", path, "restore")
                 self.assertEqual((self.rundir / "state.json").read_bytes(), before)
-
-    def test_active_destination_refuses_restore_before_reading_backup(self):
-        self.legacy_state()
-        valid = self.root / "valid-backup.json"
-        orc.atomic_json(valid, orc.read_json(self.rundir / "state.json"))
-        before = (self.rundir / "state.json").read_bytes()
+        self.assertFalse((self.rundir / "restores").exists())
+        # An active/uncertain destination is refused before the backup is read.
+        active_backup = self.root / "valid-backup.json"
+        orc.atomic_json(active_backup, valid)
         self.state["active_job"] = {"id": "live", "status": "uncertain"}
         self.state["status"] = "uncertain"
         orc.save(self.rundir, self.state)
         with self.assertRaisesRegex(RuntimeError, "active or uncertain"):
-            orc.restore_run("test-run00", valid, "restore")
+            orc.restore_run("test-run00", active_backup, "restore")
         state = orc.read_json(self.rundir / "state.json")
         self.assertEqual(state["active_job"]["id"], "live")
         self.assertNotEqual(before, (self.rundir / "state.json").read_bytes())
@@ -163,7 +160,7 @@ class RouteMigrationTests(unittest.TestCase):
         self.assertTrue(audits[0].is_file())
         self.assertEqual(orc.read_json(backup)["id"], "test-run00")
 
-    def test_valid_restore_records_pre_restore_state_and_backup_provenance(self):
+    def test_valid_restore_records_provenance_and_reverses_the_migration(self):
         self.legacy_state()
         migrated = orc.migrate_run("test-run00", backup_dir=self.root / "backups")
         post_migration = (self.rundir / "state.json").read_bytes()
@@ -179,29 +176,48 @@ class RouteMigrationTests(unittest.TestCase):
         restored = orc.read_json(self.rundir / "state.json")
         self.assertEqual(restored["restore_backup"], migrated["backup"])
         self.assertEqual(restored["schema_version"], 2)
+        # Rollback restores the exact pre-migration evidence and approvals.
+        self.assertEqual(restored["verification"], {"path": "/old/verification.json",
+                                                    "passed": True})
+        self.assertEqual(restored["review"], {"status": "complete", "findings": []})
+        self.assertIn("decision-1", [job["id"] for job in restored["completed_jobs"]])
+        self.assertEqual(result["compatibility"]["status"], "migration_required")
 
-    def test_rollback_restores_the_pre_migration_state(self):
-        self.legacy_state()
-        result = orc.migrate_run("test-run00", backup_dir=self.root / "backups")
-        restored = orc.restore_run("test-run00", result["backup"], "restore")
-        self.assertTrue(restored["ok"])
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["schema_version"], 2)
-        self.assertEqual(state["verification"], {"path": "/old/verification.json",
-                                                 "passed": True})
-        self.assertEqual(state["review"], {"status": "complete", "findings": []})
-        self.assertIn("decision-1", [job["id"] for job in state["completed_jobs"]])
-        self.assertEqual(restored["compatibility"]["status"], "migration_required")
+    def test_migration_refusals_leave_state_and_backups_untouched(self):
+        inconsistent = recorded_routes()
+        inconsistent["implementer"] = {"provider": "opencode",
+                                       "worker_provider": "other",
+                                       "model": "opencode-zen/model",
+                                       "effort": "high", "billing": "api"}
+        unbillable = recorded_routes()
+        unbillable["implementer"] = {"provider": "opencode",
+                                     "model": "opencode-zen/model",
+                                     "effort": "high"}
+        cases = [
+            ("insufficient routes",
+             {"model_routes": {}, "completed_jobs": []},
+             "Insufficient recorded route"),
+            ("unbillable saved route", {"model_routes": unbillable},
+             "billing is required"),
+            ("active job", {"active_job": {"id": "live"}}, "active or uncertain"),
+            ("running status", {"active_job": None, "status": "running"},
+             "Interrupt and pause"),
+            ("newer schema", {"schema_version": orc.STATE_SCHEMA_VERSION + 1},
+             "newer"),
+            ("inconsistent route", {"model_routes": inconsistent},
+             "contradicts model prefix"),
+        ]
+        for name, updates, pattern in cases:
+            with self.subTest(name=name):
+                self.legacy_state(**updates)
+                before = (self.rundir / "state.json").read_bytes()
+                backups = self.root / f"backups-{name.replace(' ', '-')}"
+                with self.assertRaisesRegex((ValueError, RuntimeError), pattern):
+                    orc.migrate_run("test-run00", backup_dir=backups)
+                self.assertEqual((self.rundir / "state.json").read_bytes(), before)
+                self.assertFalse(backups.exists())
 
-    def test_insufficient_recorded_routes_block_without_writing(self):
-        self.legacy_state(model_routes={}, completed_jobs=[])
-        before = (self.rundir / "state.json").read_bytes()
-        with self.assertRaisesRegex(RuntimeError, "Insufficient recorded route"):
-            orc.migrate_run("test-run00", backup_dir=self.root / "backups")
-        self.assertEqual((self.rundir / "state.json").read_bytes(), before)
-        self.assertFalse((self.root / "backups").exists())
-
-    def test_explicit_route_mapping_is_reviewed_and_applied(self):
+    def test_explicit_and_job_supplied_routes_are_reviewed_and_applied(self):
         self.legacy_state(model_routes={}, completed_jobs=[])
         mapping = recorded_routes()
         mapping["implementer"] = {"provider": "opencode-zen",
@@ -214,8 +230,7 @@ class RouteMigrationTests(unittest.TestCase):
         self.assertEqual(state["model_routes"]["implementer"]["worker_provider"],
                          "opencode-zen")
         self.assertEqual(state["model_routes"]["implementer"]["billing"], "api")
-
-    def test_jobs_supply_routes_when_model_routes_are_missing(self):
+        # Without an explicit map, completed jobs supply the recorded routes.
         routes = recorded_routes()
         jobs = [{"id": role, "kind": role, "role": role, "status": "complete",
                  "route": route} for role, route in routes.items()]
@@ -225,33 +240,12 @@ class RouteMigrationTests(unittest.TestCase):
         self.assertEqual(result["route_source"], "recorded_routes")
         self.assertEqual(state["model_routes"]["architect"]["model"], "gpt-6.1-sol")
 
-    def test_active_or_running_migration_is_refused(self):
-        self.legacy_state(active_job={"id": "live"})
-        with self.assertRaisesRegex(RuntimeError, "active or uncertain"):
-            orc.migrate_run("test-run00", backup_dir=self.root / "backups")
-        self.legacy_state(active_job=None, status="running")
-        with self.assertRaisesRegex(RuntimeError, "Interrupt and pause"):
-            orc.migrate_run("test-run00", backup_dir=self.root / "backups")
-
-    def test_newer_state_schema_is_rejected(self):
-        self.legacy_state(schema_version=orc.STATE_SCHEMA_VERSION + 1)
-        with self.assertRaisesRegex(RuntimeError, "newer"):
-            orc.migrate_run("test-run00", backup_dir=self.root / "backups")
-
-    def test_integrate_migration_stays_integrate_but_clears_evidence(self):
-        self.legacy_state(phase="integrate", batch_index=2)
-        orc.migrate_run("test-run00", backup_dir=self.root / "backups")
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["phase"], "integrate")
-        self.assertIsNone(state["verification"])
-        self.assertIsNone(state["check_progress"])
-        self.assertIsNone(state["final_verdict"])
-
-    def test_legacy_config_is_normalized_in_memory_without_rewriting_it(self):
+    def test_legacy_config_normalization_and_newer_schema_rejection(self):
         cfg = orc.read_json(orc.HERE / "config.example.json")
         cfg["schema_version"] = 2
         for spec in cfg["workers"].values():
             spec.pop("provider", None)
+            spec.pop("billing", None)
         orc.atomic_json(orc.CONFIG_PATH, cfg)
         before = Path(orc.CONFIG_PATH).read_bytes()
         loaded = orc.config()
@@ -260,23 +254,12 @@ class RouteMigrationTests(unittest.TestCase):
         self.assertEqual(route["worker_provider"], "opencode-go")
         self.assertEqual(route["billing"], "go")
         self.assertEqual(Path(orc.CONFIG_PATH).read_bytes(), before)
-
-    def test_newer_config_schema_is_rejected(self):
         cfg = orc.read_json(orc.HERE / "config.example.json")
         cfg["schema_version"] = orc.CONFIG_SCHEMA_VERSION + 1
         orc.atomic_json(orc.CONFIG_PATH, cfg)
         with self.assertRaisesRegex(ValueError, "newer"):
             orc.config()
 
-    def test_inconsistent_recorded_route_is_rejected(self):
-        routes = recorded_routes()
-        routes["implementer"] = {"provider": "opencode",
-                                 "worker_provider": "other",
-                                 "model": "opencode-zen/model",
-                                 "effort": "high", "billing": "api"}
-        self.legacy_state(model_routes=routes)
-        with self.assertRaisesRegex(ValueError, "contradicts model prefix"):
-            orc.migrate_run("test-run00", backup_dir=self.root / "backups")
 
 
 if __name__ == "__main__":
