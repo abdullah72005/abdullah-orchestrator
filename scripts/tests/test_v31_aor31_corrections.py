@@ -225,7 +225,9 @@ class CorrectionTests(unittest.TestCase):
                             "options": {"baseURL": "https://two.invalid/v1"}}}})
         second = orc.routing_fingerprint(route, self.cfg,
                                          project=self.project, role="explorer")
-        self.assertNotEqual(first, second)
+        # QA #16: an unrelated, provably unused provider entry is cosmetic for
+        # this route.  It must not block or alter the selected identity.
+        self.assertEqual(first, second)
 
     def test_v2_parent_above_git_root_is_observed_and_blocks_drift(self):
         self.configure("2.2.7")

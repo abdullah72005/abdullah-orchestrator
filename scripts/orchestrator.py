@@ -3139,9 +3139,13 @@ def _opencode_contain_owned_inspection(record):
     inspection = inspect_execution(record, run_id=None, include_run=False)
     containment = None
     if inspection.get("survivors"):
+        # The attempt's unique job marker locates a candidate; its exact PID and
+        # start time corroborate that candidate for this attempt.  A bare run
+        # marker still never authorizes a signal.
+        evidence = _identity_evidence(
+            record, *(inspection.get("markers") or []))
         containment = _contain_processes(
-            inspection["survivors"], owner=record,
-            evidence=_identity_evidence(record))
+            inspection["survivors"], owner=record, evidence=evidence)
         inspection = inspect_execution(record, run_id=None, include_run=False)
     return inspection, containment
 
@@ -23173,6 +23177,10 @@ def _pending_fallback_route(state, role, cfg, project=None):
     route safely.
     """
     state = state or {}
+    if state.get("status") not in {"needs_fallback_approval", "rate_limited"}:
+        # A historical one-shot approval does not select a route for an ordinary
+        # recovery; only a run actually asking for fallback authority does.
+        return None, None
     host_fallback = state.get("fallback_authorization")
     if isinstance(host_fallback, dict) and host_fallback.get("role") == role:
         material = _host_fallback_material(state, cfg)
@@ -23333,31 +23341,35 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
     worker_approval = state.get("worker_fallback_authorization")
     if (isinstance(worker_approval, dict)
             and worker_approval.get("role") in {"explorer", "implementer",
-                                                "reviewer"}):
-        # A saved one-shot approval still needs a viable slot even when the
-        # role has no other pending exploration work.
+                                                "reviewer"}
+            and state.get("status") in {"needs_fallback_approval",
+                                        "rate_limited"}):
+        # A one-shot approval is current only while the run is actually asking
+        # for fallback authority.  A stale entry on an ordinary recovery must
+        # not block the primary route.
         roles.add(worker_approval["role"])
     effective_routes = {}
     for role in sorted(roles):
         route = routes.get(role)
         if not isinstance(route, dict):
-            # A saved one-shot worker approval still owns this role even when
-            # the whole saved role pin is absent.  Resume must surface the
-            # unresolved slot instead of reporting the run runnable.
-            slot, action, operator = _fallback_requirement_action(state, role)
-            if slot == "worker":
-                _, problem = _pending_fallback_route(state, role, cfg, project)
-                item = {
-                    "kind": "fallback_authorization", "role": role,
-                    "selected_route": "worker", "action": action,
-                    "reason": (problem or
-                               f"No complete fallback route is configured for {role}"),
-                    "resolution": ("Configure the exact saved fallback slot "
-                                   "before any dispatch; the caller's route view "
-                                   "cannot supply it.")}
-                if not operator:
-                    item["operator"] = False
-                add(item, pending_role(role))
+            if state.get("status") in {"needs_fallback_approval",
+                                       "rate_limited"}:
+                # A saved one-shot worker approval owns this role only while
+                # fallback authority is actually being requested.
+                slot, action, operator = _fallback_requirement_action(state, role)
+                if slot == "worker":
+                    _, problem = _pending_fallback_route(state, role, cfg, project)
+                    item = {
+                        "kind": "fallback_authorization", "role": role,
+                        "selected_route": "worker", "action": action,
+                        "reason": (problem or
+                                   f"No complete fallback route is configured for {role}"),
+                        "resolution": ("Configure the exact saved fallback slot "
+                                       "before any dispatch; the caller's route "
+                                       "view cannot supply it.")}
+                    if not operator:
+                        item["operator"] = False
+                    add(item, pending_role(role))
             continue
         blocking = pending_role(role)
         if blocking and role != "architect" and route.get("provider") == "opencode":
@@ -29824,6 +29836,11 @@ def _current_preflight_requirement(state, item, folder):
     """
     kind = str(item.get("kind") or "")
     if kind == "fallback_authorization":
+        if state.get("status") not in {"needs_fallback_approval",
+                                       "rate_limited"}:
+            # A fallback requirement recorded by an earlier incident is not a
+            # current blocker once the run has moved to an ordinary recovery.
+            return None
         role = item.get("role")
         if not isinstance(role, str) or not role:
             return item
