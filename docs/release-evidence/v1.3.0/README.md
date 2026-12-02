@@ -33,6 +33,14 @@ python3 -m unittest discover -s scripts/tests -v
 python3 scripts/run_tests_parallel.py --parallel --timeout 3600
 ```
 
+The default suite is 366 tests (~13 minutes serial). Historical modules live in
+`scripts/tests_archive/` and run only on demand:
+
+```bash
+PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
+  python3 -m unittest discover -s scripts/tests_archive -v
+```
+
 Focused modules for the changed boundaries:
 
 ```bash

@@ -1,0 +1,33 @@
+v1.3.0 candidate — test-suite and verification summary
+
+Baseline: 564ce71ac12c06b92cd2fd8f2b1d6ba1afb72cf7
+Branch: v1.3-qa-remediation
+Platform: Ubuntu 22.04 (WSL2), Python 3.10.12, git 2.34.1
+
+DEFAULT DETERMINISTIC SUITE (after reduction)
+  command: python3 -m unittest discover -s scripts/tests
+  result:  Ran 366 tests in 798.153s
+  status:  OK (skipped=7)
+  wall:    802.48s
+
+BEFORE REDUCTION (same tree, pre-pruning)
+  result:  Ran 1634 tests in 6399.426s
+  status:  FAILED (failures=2, errors=3, skipped=10) — the five failures were
+           fixed before the final clean run; this row is the pre-fix baseline.
+
+ARCHIVED SUITES
+  location: scripts/tests_archive/
+  run on demand:
+    PYTHONPATH=scripts:scripts/tests:scripts/tests_archive \
+      python3 -m unittest discover -s scripts/tests_archive -v
+  These are historical release-era, audit-probe and duplicated TDD modules.
+  They are not part of the default gate.
+
+FOCUSED CHECKS RUN DURING THIS BATCH
+  test_v13_ws1_authority .. test_v13_ws5_mcp_release: 94 tests, OK
+  compileall -q scripts: exit 0
+  git diff --check: clean
+
+LIMITS
+  Live paid routes, deployment, real Docker pulls, Windows desktop and
+  host-mediated MCP elicitation were not run.

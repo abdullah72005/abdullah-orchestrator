@@ -64,6 +64,12 @@ fixtures. Live paid routes, deployment, real Docker pulls, Windows desktop and
 host-mediated MCP elicitation are **not** covered and remain release-evidence
 limits.
 
+The default deterministic suite was reduced from 1,634 tests (~1h47m serial) to
+**366 tests (~13m serial)** by moving release-era, audit-probe and duplicated
+TDD modules to `scripts/tests_archive/`. Historical modules remain runnable on
+demand; current contract and safety coverage stays in `scripts/tests/`. See
+[scripts/tests/README.md](../scripts/tests/README.md).
+
 **Reviewer packet proof (v1.2.2 repair).** `test_v122_reviewer_packet_proof.py`
 builds a disposable linked worktree, records a real writer delta, runs a
 representative three-check verification record, and exercises the effective

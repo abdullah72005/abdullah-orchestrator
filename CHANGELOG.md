@@ -97,6 +97,10 @@ verification evidence `2`.
   Docker image pulls or host-mediated MCP elicitation (unsupported).
 - Windows desktop, live Codex/Claude/Antigravity binaries and DrvFs journal
   semantics are documented release-evidence limits, not claims from this batch.
+- The default deterministic suite is **366 tests (~13 minutes serial)**, down
+  from 1,634 (~1h47m). Release-era, audit-probe and duplicated TDD modules moved
+  to `scripts/tests_archive/` and run only on demand; current contract and
+  safety coverage remains in `scripts/tests/`.
 
 ## [1.2.5] — 2026-12-01
 
