@@ -196,7 +196,11 @@ class HeldLockCancelDeliveryTests(unittest.TestCase):
         self.assertEqual(state["status"], "paused")
         # The scoped request died with its attempt.
         self.assertFalse(orc._run_cancel_requested(self.rundir, "attempt-later"))
-        self.assertFalse((self.rundir / "control.json").exists())
+        self.assertFalse((self.rundir / "attempt-stop.json").exists())
+        # Attempt custody never touched the operator's run-wide control.
+        record = json.loads(
+            (self.rundir / "control.json").read_text(encoding="utf-8"))
+        self.assertEqual(record, {"action": "run"})
 
     def test_eof_cleans_up_without_waiting_on_the_held_lock(self):
         admitted = threading.Event()
@@ -382,10 +386,12 @@ class HeldLockCancelDeliveryTests(unittest.TestCase):
                         "attempt stop waited for the long-held run lock")
         self.assertTrue(result.get("accepted"), result)
         record = json.loads(
-            (self.rundir / "control.json").read_text(encoding="utf-8"))
+            (self.rundir / "attempt-stop.json").read_text(encoding="utf-8"))
         self.assertEqual(record["attempt"], "attempt-blocked")
         self.assertEqual(record["source"], "mcp_cancel")
         self.assertEqual(record["action"], "pause")
+        # Attempt custody never writes the run-wide control record.
+        self.assertEqual(orc.control(self.rundir), "run")
 
     def test_batch_framed_stage_call_is_admitted_and_cancellable(self):
         for index, revision in enumerate(orc.MCP_SUPPORTED_PROTOCOLS):

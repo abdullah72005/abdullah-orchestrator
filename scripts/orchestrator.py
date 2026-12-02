@@ -13264,6 +13264,55 @@ def _control_write_lock(folder, timeout=CONTROL_LOCK_WAIT_SECONDS):
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+# Attempt custody lives in its own file and lock so an attempt publish or
+# cleanup can never create, overwrite or remove the operator's run-wide
+# ``control.json`` record.
+ATTEMPT_STOP_FILE = "attempt-stop.json"
+ATTEMPT_STOP_LOCK_FILE = "attempt-stop.lock"
+ATTEMPT_STOP_LOCK_WAIT_SECONDS = 5.0
+
+
+@contextlib.contextmanager
+def _attempt_stop_write_lock(folder, timeout=ATTEMPT_STOP_LOCK_WAIT_SECONDS):
+    """Serialize the attempt-stop read-modify-write with a dedicated lock."""
+    folder = Path(folder)
+    _secure_dir(folder)
+    path = folder / ATTEMPT_STOP_LOCK_FILE
+    wait = max(0.05, float(timeout))
+    with _held_lock_scope("attempt-stop", str(path.absolute())):
+        with path.open("a+") as stream:
+            try:
+                _bounded_flock(stream, wait)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"attempt-stop lock stayed busy for {wait:.2f}s") from exc
+            try:
+                _secure_file(path)
+                yield
+            finally:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def _attempt_stop_record(folder):
+    """Raw attempt-stop document; an absent or non-object record is empty."""
+    path = Path(folder) / ATTEMPT_STOP_FILE
+    try:
+        data = read_json(path)
+    except FileNotFoundError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _bound_stop_action(record, attempt):
+    """Stop action on a record that binds exactly this attempt, else None."""
+    if not attempt or not isinstance(record, dict):
+        return None
+    action = record.get("action")
+    if action not in CONTROL_STOP_ACTIONS:
+        return None
+    return action if record.get("attempt") == attempt else None
+
+
 def _run_wide_control(record):
     """True when a control document is an operator/run-wide stop."""
     if not isinstance(record, dict):
@@ -13287,29 +13336,33 @@ def _atomic_control_json(folder, payload):
 
 
 def publish_attempt_cancel(folder, attempt, reason, source="mcp_cancel"):
-    """Publish an attempt-scoped stop request without taking the run lock.
+    """Publish an attempt-scoped stop request to the attempt-stop store.
 
-    The write is atomic (tmp + replace) and serialized only by the short
-    control lock.  An existing run-wide operator control is authoritative and
-    is never overwritten or removed by an attempt-scoped request.
+    Attempt custody never writes ``control.json``: the write is atomic (tmp +
+    replace) and serialized only by the dedicated attempt-stop lock, so it can
+    neither block on nor clobber an operator's run-wide control.  An existing
+    run-wide control is authoritative; the request is reported accepted but no
+    attempt record is written.
     """
+    folder = Path(folder)
     result = {"ok": True, "accepted": False, "ignored": None,
               "attempt_id": attempt, "action": "pause",
-              "control": str(Path(folder) / "control.json")}
+              "control": str(folder / ATTEMPT_STOP_FILE)}
     if not attempt:
         result.update(ok=False, ignored="attempt_required")
         return result
+    record = {"action": "pause", "attempt": attempt, "reason": reason,
+              "source": source,
+              "interrupt": {"reason": reason, "at": now()}}
     try:
-        with _control_write_lock(folder):
-            current = _control_record(folder)
-            if _run_wide_control(current):
-                result.update(ignored="run_wide_control")
+        if _run_wide_control(_control_record(folder)):
+            result.update(accepted=True, ignored="run_wide_control")
+            return result
+        with _attempt_stop_write_lock(folder):
+            if _run_wide_control(_control_record(folder)):
+                result.update(accepted=True, ignored="run_wide_control")
                 return result
-            atomic_json(Path(folder) / "control.json",
-                        {"action": "pause", "attempt": attempt,
-                         "reason": reason,
-                         "source": source,
-                         "interrupt": {"reason": reason, "at": now()}})
+            atomic_json(folder / ATTEMPT_STOP_FILE, record)
         result["accepted"] = True
         return result
     except (OSError, ValueError, RuntimeError) as exc:
@@ -13322,26 +13375,37 @@ def consume_attempt_control(folder, attempt):
     if not attempt:
         return False
     folder = Path(folder)
-    try:
-        # Cheap unlocked probe first: a run without any stop record must not
-        # grow a control lock artifact merely because a stage ended.
-        if _control_record(folder).get("attempt") != attempt:
-            return False
-    except (OSError, ValueError):
-        return False
     cleared = False
     try:
-        with _control_write_lock(folder):
-            record = _control_record(folder)
-            if record.get("attempt") != attempt:
-                return False
+        # The attempt store is authoritative; a cheap unlocked probe keeps a
+        # run without any stop record from growing a lock artifact.
+        if _attempt_stop_record(folder).get("attempt") == attempt:
             try:
-                (folder / "control.json").unlink()
-            except FileNotFoundError:
+                with _attempt_stop_write_lock(folder):
+                    if _attempt_stop_record(folder).get("attempt") == attempt:
+                        try:
+                            (folder / ATTEMPT_STOP_FILE).unlink()
+                        except FileNotFoundError:
+                            pass
+                        cleared = True
+            except (OSError, ValueError, RuntimeError):
                 pass
-            cleared = True
-    except (OSError, ValueError, RuntimeError):
-        return False
+        # Backward compatibility: saved runs may still carry an attempt-bound
+        # record inside control.json.  Clear it only when it binds this exact
+        # attempt; a run-wide record is never touched by an attempt cleanup.
+        try:
+            if _bound_stop_action(_control_record(folder), attempt):
+                with _control_write_lock(folder):
+                    if _bound_stop_action(_control_record(folder), attempt):
+                        try:
+                            (folder / "control.json").unlink()
+                        except FileNotFoundError:
+                            pass
+                        cleared = True
+        except (OSError, ValueError, RuntimeError):
+            pass
+    except (OSError, ValueError):
+        return cleared
     if cleared:
         _fsync_directory(folder)
     return cleared
@@ -13350,19 +13414,21 @@ def consume_attempt_control(folder, attempt):
 def _run_cancel_action(run_dir, attempt_id=None):
     """Effective control action for one attempt.
 
-    A control record that names an attempt is authoritative only for that
-    attempt.  Run-wide controls (explicit user interrupt, amendment or
-    permission pause) keep their existing force.
+    The operator/run-wide control is read first and takes precedence over any
+    attempt-scoped stop.  Otherwise an attempt stop in its own store (or a
+    legacy attempt-bound record inside control.json) applies only to the exact
+    attempt it names.
     """
     record = _control_record(run_dir)
-    action = record.get("action", "run")
-    if action not in {"pause", "cancel"}:
-        return "run"
-    bound = record.get("attempt")
-    if bound is None:
-        return action
+    if _run_wide_control(record):
+        return record["action"]
     current = attempt_id if attempt_id is not None else _current_attempt()
-    return action if current and current == bound else "run"
+    if not current:
+        return "run"
+    legacy = _bound_stop_action(record, current)
+    if legacy:
+        return legacy
+    return _bound_stop_action(_attempt_stop_record(run_dir), current) or "run"
 
 
 def _run_cancel_requested(run_dir, attempt_id=None):
@@ -35558,10 +35624,14 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         snapshot = stage_snapshot(folder, state)
         if (snapshot.get("attempt_id") != expected_attempt
                 or not snapshot.get("active")):
-            return _stale_attempt_result(
-                run_id, state, expected_attempt,
-                "The admitted attempt is no longer current; no unrelated "
-                "execution was interrupted.")
+            if not _run_wide_control(_control_record(folder)):
+                return _stale_attempt_result(
+                    run_id, state, expected_attempt,
+                    "The admitted attempt is no longer current; no unrelated "
+                    "execution was interrupted.")
+            # A run-wide operator stop covers every attempt; keep the request
+            # truthful (accepted, not verified) and let the bounded probe below
+            # compute any real termination evidence.
     if state.get("status") in FINAL_STATES and not state.get("active_job") and not state.get("active_check"):
         live = _state_containment_survivors(state, run_id)
         if live:
@@ -35584,18 +35654,6 @@ def interrupt_run(run_id, reason="User requested interruption", *,
     else:
         published = publish_attempt_cancel(folder, expected_attempt, reason,
                                            source="mcp_cancel")
-        if published.get("ignored") == "run_wide_control":
-            # The operator's run-wide stop already covers this attempt; never
-            # overwrite or downgrade it.
-            return {"ok": True, "run_id": run_id, "status": state.get("status"),
-                    "accepted": True, "ignored": "run_wide_control",
-                    "attempt_id": expected_attempt,
-                    "termination": {"stopped": True, "details": [],
-                                    "method": "run_wide_control"},
-                    "next_action": next_action_for(state),
-                    "message": ("An explicit run-wide control already stops every "
-                                "attempt; the attempt-scoped request was not "
-                                "written.")}
         if not published.get("accepted"):
             return {"ok": False, "run_id": run_id, "status": state.get("status"),
                     "accepted": False, "ignored": published.get("ignored"),
@@ -35603,6 +35661,9 @@ def interrupt_run(run_id, reason="User requested interruption", *,
                     "error": published.get("error"),
                     "next_action": "orchestrator_status",
                     "message": "The stop request could not be published; retry status."}
+        # A pending request (including one covered by an existing run-wide
+        # control) proves intent, never termination.  Continue to the bounded
+        # run-lock probe so ``stopped`` is computed from real evidence.
     if expected_attempt is None:
         lock_wait = 30.0
     elif _lock_wait is not None:
@@ -35617,13 +35678,16 @@ def interrupt_run(run_id, reason="User requested interruption", *,
                                  args=(run_id, expected_attempt, reason),
                                  daemon=True).start()
             return {"ok": True, "run_id": run_id, "status": state.get("status"),
-                    "accepted": True, "attempt_id": expected_attempt,
+                    "accepted": True, "ignored": published.get("ignored"),
+                    "attempt_id": expected_attempt,
                     "pending_finalize": True,
                     "termination": {"stopped": False, "details": [],
                                     "method": "request_published"},
                     "next_action": "orchestrator_status",
                     "message": ("Stop request published to the owning attempt; "
-                                "custody finalizes when it yields the run lock.")}
+                                "stopped is not yet verified.  Custody finalizes "
+                                "when the owner yields the run lock; call "
+                                "orchestrator_status to verify.")}
         return {"ok": False, "run_id": run_id, "status": "uncertain",
                 "termination": {"stopped": False, "remaining": [], "method": "lock_timeout"},
                 "next_action": "orchestrator_status",
@@ -35632,30 +35696,37 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         folder, state = load(run_id)
         if expected_attempt is not None:
             snapshot = stage_snapshot(folder, state)
-            if (snapshot.get("attempt_id") != expected_attempt
-                    or not snapshot.get("active")):
+            record = _control_record(folder)
+            run_wide = _run_wide_control(record)
+            if ((snapshot.get("attempt_id") != expected_attempt
+                 or not snapshot.get("active")) and not run_wide):
                 # A replacement attempt must never inherit this stop record.
                 consume_attempt_control(folder, expected_attempt)
                 return _stale_attempt_result(
                     run_id, state, expected_attempt,
                     "The admitted attempt changed before the interruption "
                     "could be verified; no further execution was signalled.")
-            record = _control_record(folder)
-            if _run_wide_control(record):
-                # An operator's run-wide stop won the race; leave it in force.
+            if run_wide:
+                # An operator's run-wide stop won the race; leave it in force
+                # and never bind an attempt to it.  It covers every attempt, so
+                # finalization may proceed regardless of ownership drift.
                 published = {"accepted": True, "ignored": "run_wide_control"}
-            elif record.get("attempt") == expected_attempt:
+            elif _bound_stop_action(_attempt_stop_record(folder),
+                                    expected_attempt):
                 journal_event(folder, state, "interrupt_requested", reason=reason,
                               attempt=expected_attempt, source="mcp_cancel")
             else:
                 # The published request was cleared while we waited; republish
-                # for this exact attempt now that ownership is re-proven.
-                atomic_json(folder / "control.json",
-                            {"action": "pause", "attempt": expected_attempt,
-                             "reason": reason, "source": "mcp_cancel",
-                             "interrupt": {"reason": reason, "at": now()}})
-                journal_event(folder, state, "interrupt_requested", reason=reason,
-                              attempt=expected_attempt, source="mcp_cancel")
+                # for this exact attempt through the same attempt-store path so
+                # the run-wide control is never created or overwritten.
+                republished = publish_attempt_cancel(
+                    folder, expected_attempt, reason, source="mcp_cancel")
+                if republished.get("ignored") == "run_wide_control":
+                    published = {"accepted": True, "ignored": "run_wide_control"}
+                elif republished.get("accepted"):
+                    journal_event(folder, state, "interrupt_requested",
+                                  reason=reason, attempt=expected_attempt,
+                                  source="mcp_cancel")
             pre = _terminate_state_identities(state, grace=5)
 
         _usage_state(state)["human_interventions"] += 1
@@ -35787,6 +35858,9 @@ def interrupt_run(run_id, reason="User requested interruption", *,
             # consumed so no later attempt can inherit it.
             consume_attempt_control(folder, expected_attempt)
         return {"ok": True, "run_id": run_id, "status": state["status"],
+                "accepted": True,
+                "ignored": (published or {}).get("ignored"),
+                "attempt_id": expected_attempt,
                 "termination": {"stopped": stopped, "details": terminations},
                 "pause_reason": state.get("pause_reason"),
                 "next_action": next_action_for(state),
