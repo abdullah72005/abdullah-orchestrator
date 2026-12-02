@@ -15,11 +15,11 @@ does not claim live production acceptance.
 
 ## The working gate
 
-Tested revision: `0e0cfca9a2d510fbba8fff4e2d6ad9992fd0ec52` (tree
-`764f7944ddff5312ddbd5768063a675d765dd995`), Python 3.10.12 on WSL2. The
-409-test deterministic suite ran in 512.7 s and the 6-test restored job in
-134.3 s, both exit 0. This evidence commit adds only release-evidence files,
-their logs and a validation note; the code/test tree is unchanged.
+Tested revision: `82fda2e` (tree `f791f8f6d05822bbc7317b5b19ab9acfe14ba681`),
+Python 3.10.12 on WSL2. The 475-test deterministic suite ran in 896.3 s and the
+6-test restored job in 235.0 s, both exit 0. This evidence commit adds only
+release-evidence files, their logs and documentation notes; the code/test tree
+is unchanged.
 
 CI has two required jobs:
 

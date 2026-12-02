@@ -1,3 +1,67 @@
+test_cli_approve_plan_accepts_only_the_bound_challenge (test_b01_r01_approval.ApprovalBindingTests) ... ok
+test_current_exact_confirmation_is_accepted_once (test_b01_r01_approval.ApprovalBindingTests) ... ok
+test_interrupt_and_resume_preserve_the_open_gate (test_b01_r01_approval.ApprovalBindingTests) ... ok
+test_legacy_or_empty_approval_never_admits_a_worker (test_b01_r01_approval.ApprovalBindingTests) ... ok
+test_material_amendment_reopens_consultation_for_the_new_proposal (test_b01_r01_approval.ApprovalBindingTests) ... ok
+test_ordinary_run_without_a_gate_dispatches (test_b01_r01_approval.ApprovalBindingTests) ... ok
+test_revision_and_lease_mismatch_are_refused (test_b01_r01_approval.ApprovalBindingTests) ... ok
+test_stale_confirmation_after_a_different_proposal_is_refused (test_b01_r01_approval.ApprovalBindingTests) ... ok
+test_imported_handoff_needs_the_bound_confirmation (test_b01_r01_approval.ImportedHandoffBindingTests) ... ok
+test_backup_first_recovery_requires_proof_and_preserves_bytes (test_b01_r01_identity_lease.LeaseRegistryCustody) ... ok
+test_concurrent_owner_and_stale_generation_are_refused (test_b01_r01_identity_lease.LeaseRegistryCustody) ... ok
+test_corrupt_registry_refuses_acquisition_remount_and_admission (test_b01_r01_identity_lease.LeaseRegistryCustody) ... ok
+test_guard_cleanup_stops_an_owned_disposable_child (test_b01_r01_identity_lease.SignalIdentityCustody) ... ok
+test_lost_leader_and_ambiguous_identity_are_never_signalled (test_b01_r01_identity_lease.SignalIdentityCustody) ... ok
+test_marker_only_survivor_reconciles_after_it_is_gone (test_b01_r01_identity_lease.SignalIdentityCustody) ... ok
+test_pid_reassignment_between_enumeration_and_signal_rounds (test_b01_r01_identity_lease.SignalIdentityCustody) ... ok
+test_effective_record_is_reloaded_twice (test_b01_r01_installer.AntigravityInstallerTests) ... ok
+test_registration_records_environment_and_repairs_stale_entry (test_b01_r01_installer.AntigravityInstallerTests) ... ok
+test_selection_requires_explicit_or_deterministic_single_target (test_b01_r01_installer.AntigravityInstallerTests) ... ok
+test_unverifiable_reload_is_a_non_success (test_b01_r01_installer.AntigravityInstallerTests) ... ok
+test_already_correct_record_is_a_noop (test_b01_r01_installer.ClaudeInstallerTests) ... ok
+test_ambient_claude_config_dir_is_honoured (test_b01_r01_installer.ClaudeInstallerTests) ... ok
+test_fresh_registration_applies_timeout_foreground_and_environment (test_b01_r01_installer.ClaudeInstallerTests) ... ok
+test_missing_cli_and_short_timeout_are_clear_non_successes (test_b01_r01_installer.ClaudeInstallerTests) ... ok
+test_other_scope_failed_add_and_unverified_rollback_are_non_successes (test_b01_r01_installer.ClaudeInstallerTests) ... ok
+test_stale_user_entry_is_repaired_with_backup_and_unrelated_preserved (test_b01_r01_installer.ClaudeInstallerTests) ... ok
+test_already_correct_record_is_a_noop_verified_twice (test_b01_r01_installer.CodexInstallerTests) ... ok
+test_custom_abdullah_config_is_recorded_as_required_environment (test_b01_r01_installer.CodexInstallerTests) ... ok
+test_fresh_registration_writes_and_verifies_timeout_and_environment (test_b01_r01_installer.CodexInstallerTests) ... ok
+test_inspection_error_is_not_treated_as_missing (test_b01_r01_installer.CodexInstallerTests) ... ok
+test_missing_cli_and_failed_add_are_clear_non_successes (test_b01_r01_installer.CodexInstallerTests) ... ok
+test_stale_entry_is_repaired_with_private_backup_preserving_unrelated (test_b01_r01_installer.CodexInstallerTests) ... ok
+test_timeout_is_finite_and_wired_to_the_seconds_setting (test_b01_r01_installer.CodexInstallerTests) ... ok
+test_boundary_ambiguous_antigravity_target_is_not_auto_selected (test_b01_r01_installer.InstallerBoundaryTests) ... ok
+test_boundary_missing_cli_exits_nonzero_with_manual_setup (test_b01_r01_installer.InstallerBoundaryTests) ... ok
+test_boundary_registers_claude_store_and_foreground_settings (test_b01_r01_installer.InstallerBoundaryTests) ... ok
+test_boundary_registers_codex_and_creates_config_at_abdullah_config (test_b01_r01_installer.InstallerBoundaryTests) ... ok
+test_boundary_rejects_short_timeout_before_any_registration (test_b01_r01_installer.InstallerBoundaryTests) ... ok
+test_boundary_single_and_explicit_antigravity_targets_register (test_b01_r01_installer.InstallerBoundaryTests) ... ok
+test_cancel_and_eof_bind_only_to_the_admitted_attempt (test_b01_r01_mcp_attempt.McpAttemptBindingTests) ... ok
+test_cancelling_a_contender_never_interrupts_a_caller_run_id (test_b01_r01_mcp_attempt.McpAttemptBindingTests) ... ok
+test_malformed_envelopes_never_reach_a_mutating_call (test_b01_r01_mcp_attempt.McpAttemptBindingTests) ... ok
+test_utf8_stdio_and_supported_revisions_are_explicit (test_b01_r01_mcp_attempt.McpAttemptBindingTests) ... ok
+test_non_opencode_route_still_requires_the_projection (test_b01_r01_readonly_projection.FallbackProjectionPreflightTests) ... ok
+test_both_read_only_roles_keep_useful_tools_and_no_secrets (test_b01_r01_readonly_projection.ProjectionAdapterSemanticsTests) ... ok
+test_dispatch_cwd_is_the_projection_for_both_read_only_roles (test_b01_r01_readonly_projection.ProjectionDispatchBoundaryTests) ... ok
+test_projection_keeps_safe_source_and_evidence_only (test_b01_r01_readonly_projection.SourceBoundProjectionTests) ... ok
+test_projection_preflight_blocks_a_missing_checkout (test_b01_r01_readonly_projection.SourceBoundProjectionTests) ... ok
+test_projection_refuses_in_checkout_or_unowned_destinations (test_b01_r01_readonly_projection.SourceBoundProjectionTests) ... ok
+test_abrupt_exit_without_completion_is_reconciled_then_one_retry (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_deterministic_refusal_does_not_become_a_resume_loop (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_existing_correction_budget_is_not_reset (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_lost_result_with_durable_completion_is_recovered_without_call (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_no_active_job_pending_record_is_unresolved_not_stranded (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_stage_dispatches_once_and_closes_the_reservation (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_status_uses_typed_source_evidence_not_pause_prose (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_two_attempt_ceiling_and_real_operator_resolution (test_b01_r01_retry.RetryRecoveryTests) ... ok
+test_acceptance_accepts_only_the_bound_container_and_image (test_b01_r01_verification.DockerIdentityTests) ... ok
+test_exact_operator_exception_reaches_spawn_once (test_b01_r01_verification.MockedSpawnBoundaryTests) ... ok
+test_unclassified_argv_is_refused_before_spawn (test_b01_r01_verification.MockedSpawnBoundaryTests) ... ok
+test_automatic_routine_proposal_is_not_authority (test_b01_r01_verification.PolicyAdmissionTests) ... ok
+test_hard_denied_categories_survive_every_relaxation (test_b01_r01_verification.PolicyAdmissionTests) ... ok
+test_legacy_acknowledgement_and_wide_config_regex_cannot_admit (test_b01_r01_verification.PolicyAdmissionTests) ... ok
+test_valid_exact_operator_exception_allows_and_stale_ones_do_not (test_b01_r01_verification.PolicyAdmissionTests) ... ok
 test_checkout_conflict_refused_across_entry_points (test_batch1_corrections.Batch1Corrections) ... ok
 test_checkout_recover_refusals (test_batch1_corrections.Batch1Corrections) ... ok
 test_checkout_recover_releases_final_owner_and_orphan (test_batch1_corrections.Batch1Corrections) ... ok
@@ -279,7 +343,8 @@ test_hard_denied_argv_cannot_be_exceptioned_or_acknowledged (test_v13_ws3_verifi
 test_safe_local_recipes_are_allowed (test_v13_ws3_verification.CommandRecipeTests) ... ok
 test_credentials_are_scrubbed_from_env_diagnostics_and_installer (test_v13_ws3_verification.CredentialScrubTests) ... ok
 test_attestation_breaking_docker_overrides_are_neither_recipes_nor_attestable (test_v13_ws3_verification.DockerEvidenceTests) ... ok
-test_compose_run_records_actual_image_id (test_v13_ws3_verification.DockerEvidenceTests) ... ok
+test_compose_run_binds_the_actual_one_off_container (test_v13_ws3_verification.DockerEvidenceTests) ... ok
+test_compose_run_refuses_a_different_executed_image_identity (test_v13_ws3_verification.DockerEvidenceTests) ... ok
 test_fake_or_incomplete_compose_proof_is_rejected_at_acceptance (test_v13_ws3_verification.DockerEvidenceTests) ... ok
 test_read_only_profiles_deny_env_and_allow_example (test_v13_ws3_verification.ReadOnlyProfileTests) ... ok
 test_safe_named_escaping_symlink_is_a_read_boundary_blocker (test_v13_ws3_verification.ReadOnlyProfileTests) ... ok
@@ -305,9 +370,10 @@ test_cosmetic_rewrite_and_unrelated_provider_keep_the_fingerprint (test_v13_ws4_
 test_real_authority_drift_changes_the_fingerprint_and_shows_a_diff (test_v13_ws4_transport.RouteBindingTests) ... ok
 test_stale_host_fallback_is_not_displayed_as_effective (test_v13_ws4_transport.RouteBindingTests) ... ok
 test_missing_cli_and_config_path_fallback (test_v13_ws5_mcp_release.InstallerTests) ... ok
-test_register_verifies_final_record_and_refuses_conflict (test_v13_ws5_mcp_release.InstallerTests) ... ok
+test_register_verifies_final_record_and_repairs_stale_entry (test_v13_ws5_mcp_release.InstallerTests) ... ok
 test_duplicate_request_id_does_not_overwrite_the_first_attempt (test_v13_ws5_mcp_release.McpHandshakeTests) ... ok
 test_initialize_negotiates_only_supported_revisions (test_v13_ws5_mcp_release.McpHandshakeTests) ... ok
+test_malformed_tools_call_envelope_never_reaches_a_mutating_call (test_v13_ws5_mcp_release.McpHandshakeTests) ... ok
 test_notifications_are_silent_and_malformed_envelopes_are_typed (test_v13_ws5_mcp_release.McpHandshakeTests) ... ok
 test_final_progress_is_last_and_elapsed_ticks_are_coalesced (test_v13_ws5_mcp_release.ProgressOrderingTests) ... ok
 test_product_version_and_provenance_are_versioned (test_v13_ws5_mcp_release.ReleaseIdentityTests) ... ok
@@ -332,12 +398,12 @@ test_host_selection_requires_configured_antigravity_authority (test_v31_antigrav
 test_model_configuration_view_and_default_hosts (test_v31_antigravity_hosts.AntigravityHostTests) ... ok
 test_routine_check_exception_is_narrow_and_run_scoped (test_v31_antigravity_hosts.AntigravityHostTests) ... ok
 test_status_environment_and_legacy_run_projection (test_v31_antigravity_hosts.AntigravityHostTests) ... ok
-test_conflicting_registration_is_refused_without_writing (test_v31_antigravity_setup.AntigravitySetupTests) ... ok
 test_desktop_setup_reports_identity_and_blocks_without_prerequisites (test_v31_antigravity_setup.AntigravitySetupTests) ... ok
 test_missing_invalid_or_unsupported_settings_are_not_invented (test_v31_antigravity_setup.AntigravitySetupTests) ... ok
 test_registration_preserves_unrelated_and_is_idempotent (test_v31_antigravity_setup.AntigravitySetupTests) ... ok
+test_stale_registration_is_repaired_with_private_backup (test_v31_antigravity_setup.AntigravitySetupTests) ... ok
 test_timeout_bound_and_manual_snippet_require_headroom (test_v31_antigravity_setup.AntigravitySetupTests) ... ok
-test_conflicting_registrations_are_never_overwritten (test_v31_claude_setup.ClaudeSetupTests) ... ok
+test_conflicting_scope_is_never_overwritten (test_v31_claude_setup.ClaudeSetupTests) ... ok
 test_disposable_settings_and_user_mcp_store_stay_separate (test_v31_claude_setup.ClaudeSetupTests) ... ok
 test_failed_and_unverified_add_roll_back_without_touching_other_servers (test_v31_claude_setup.ClaudeSetupTests) ... ok
 test_fresh_registration_preserves_unrelated_and_repeat_is_a_noop (test_v31_claude_setup.ClaudeSetupTests) ... ok
@@ -412,14 +478,10 @@ test_route_observation_and_config_drift_are_detected (test_v31_worker_routes.Wor
 test_subscription_grant_is_one_shot_even_when_the_attempt_fails (test_v31_worker_routes.WorkerRouteTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 409 tests in 512.720s
+Ran 475 tests in 896.313s
 
 OK (skipped=7)
 Explorer reconciled incomplete; inspect its log and descendants before a new request
 Explorer reconciled incomplete; inspect its log and descendants before a new request
 Explorer reconciled incomplete; inspect its log and descendants before a new request
-
-real	8m32.960s
-user	3m11.726s
-sys	0m50.974s
-EXIT:0
+wall=901.91

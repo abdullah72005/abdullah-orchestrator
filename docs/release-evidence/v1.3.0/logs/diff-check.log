@@ -1,1 +1,2 @@
-EXIT:0
+git diff --check 564ce71..HEAD
+exit=0 (clean)

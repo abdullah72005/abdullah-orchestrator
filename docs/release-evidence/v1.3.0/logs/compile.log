@@ -1,5 +1,2 @@
-
-real	0m0.044s
-user	0m0.036s
-sys	0m0.008s
-EXIT:0
+python3 -m compileall -q scripts
+exit=0
