@@ -82,3 +82,13 @@ Focused verification only on code revision `4589b08` (tree `6a897ec`); the
 | Finding | Disposition | Evidence / remaining limit |
 |---|---|---|
 | 1. Keep an accepted stop bound to its attempt | Fixed | Attempt receipts are attempt-keyed under `attempt-stops/<attempt>.json`; a late publish, finalizer, stale-ownership cleanup or exact consume for A cannot replace, hide or remove B's accepted receipt. Reads consult the run-wide `control.json` first, then the exact attempt's receipt (legacy attempt-bound `control.json` receipts remain owner-scoped). Unsafe attempt ids are refused; aged other receipts are reclaimed without touching a live attempt. `test_b05_r01_attempt_stop_custody` (7 tests) pauses A after its ownership check, admits B, confirms B's stop, resumes A's publication/cleanup and proves B still reads `pause`; it also covers late publish-after-cleanup, finalizer isolation, no inheritance, legacy/run-wide race and safe reclamation. `test_b03_r01_cancel_lock` (8), `test_b04_r01_control_custody` (9), `test_b02_r01_cancel_control` (7), `test_b01_r01_mcp_attempt` (4) and `test_v13_ws5_mcp_release` (8) stay green; tracked finalizers are joined so the held-lock fixture no longer leaves an `ENOTEMPTY` teardown race (20 isolated repeats and 10 B05 repeats clean) |
+
+## Correction 06
+
+Focused verification only on code revision `9200a25` (tree `b2e2a53`); the
+589-test full-suite record in `results.txt` remains historical for `f26ce2c`.
+
+| Finding | Disposition | Evidence / remaining limit |
+|---|---|---|
+| 1. Finalize a matching attempt when the run lock is available | Fixed | The matching-owner recheck now passes the exact attempt id to `_attempt_stop_record`; the lock-available `interrupt_run` path reaches durable interruption/custody instead of raising (and the background finalizer no longer silently suppresses it). `test_b06_r01_attempt_stop_finalization` reaches matching-owner finalization through `interrupt_run` after the real run lock is acquired and observes `status: paused`, a stopped interruption record, cleared receipt and untouched run-wide `control.json`; a second case runs the tracked background finalizer and observes the same durable result. Stale-owner and pending `stopped: false` branches remain covered |
+| 2. Reclaim receipts only when the owner is provably obsolete | Fixed | Cross-attempt age reclamation is removed from publication: a late A publish can no longer delete B's accepted receipt regardless of its age. Only B's exact cleanup clears B. The regression keeps B live, ages B's receipt past the former cutoff, delivers a late A publication, and proves B still reads `pause` until its own consume; the existing no-inheritance proof remains |
