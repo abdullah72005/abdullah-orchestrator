@@ -8,6 +8,7 @@ silently replayed. No external side effects until explicit start/dispatch.
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import copy
 import datetime as dt
@@ -13706,6 +13707,22 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                             if isinstance(state, dict) else None)}
     ownership = ({"run_dir": run_dir, "state": state, "role": role,
                   "stage": kind} if isinstance(state, dict) else None)
+    read_projection = None
+    worker_root = Path(project)
+    if role in READ_ONLY_PROJECTION_ROLES:
+        # The native read/glob/grep permission resources are search patterns,
+        # not canonical paths. Give the read-only worker a supervisor-owned
+        # projection outside the checkout instead of claiming a boundary the
+        # installed adapter cannot enforce.
+        projected = read_only_worker_projection(
+            role, project,
+            Path(tempfile.mkdtemp(prefix="abdr-", dir=tempfile.gettempdir())))
+        if not projected.get("ok"):
+            raise RuntimeError(
+                "Dispatch not attempted (read projection): "
+                + (projected.get("blocker") or "projection unavailable"))
+        read_projection = projected
+        worker_root = Path(projected["root"])
     launch = None
     if not strong:
         cancel_run = (lambda: _run_cancel_requested(control_dir))
@@ -13979,9 +13996,17 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
 
     def assemble_prompt(byte_limit):
         if request_context is None:
-            return prompt
+            rendered = prompt
+            if read_projection is not None:
+                rendered = projection_prompt_paths(
+                    rendered, project, read_projection["root"])
+            return rendered
+        projected_context = (
+            projection_context_paths(
+                request_context, project, read_projection["root"])
+            if read_projection is not None else request_context)
         return render_prompt(
-            request.get("kind") or kind, request_context,
+            request.get("kind") or kind, projected_context,
             include_policy=route["provider"] in set(CONTROLLING_HOSTS),
             parent_job=job_id, byte_limit=byte_limit)
 
@@ -14122,7 +14147,11 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     if not strong:
         # The guarded child's cwd is the checkout; bind PWD to the same
         # resolved project so the CLI cannot chdir back to an ambient parent.
-        env = _opencode_checkout_env(env, project)
+        env = _opencode_checkout_env(env, worker_root)
+    elif read_projection is not None:
+        # Native host fallbacks also honour PWD; bind it to the projection so
+        # a fallback cannot resolve project files outside the read boundary.
+        env = _opencode_checkout_env(env, worker_root)
     if state is not None:
         env["ABDULLAH_RUN_ID"] = str(state.get("id") or state.get("run_id") or "")
         env["ABDULLAH_JOB_ID"] = job_id
@@ -14338,6 +14367,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
            "launch_file": str(jpath / "launch.json"),
            "dispatch_evidence": dispatch_evidence,
            "review_packet_binding": review_packet,
+           "read_projection": read_projection,
            "continued_session": continuation}
     if reservation is not None:
         # Durable pre-spawn intent: after this point a crash retains the slot as
@@ -14418,7 +14448,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 retry_attempt["dispatched"] = True
                 retry_attempt["launched_at"] = now()
                 save(run_dir, state)
-            proc, lease_fd = _spawn_guarded(cmd, project, env, log,
+            proc, lease_fd = _spawn_guarded(cmd, worker_root, env, log,
                                             launch_file=launch_file,
                                             error_stream=diagnostics_stream,
                                             stdin_data=stdin_data)
@@ -14884,6 +14914,15 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 _kill_owned_process(proc, job)
+        if read_projection is not None:
+            # The projection exists only for this dispatch; safe source and
+            # evidence have already been consumed by the child.
+            root = read_projection.get("root")
+            shutil.rmtree(root or "", ignore_errors=True)
+            try:
+                _READ_PROJECTION_ROOTS.remove(Path(root))
+            except (ValueError, TypeError):
+                pass
 
 
 def _compose_image_identity(value):
@@ -23687,6 +23726,260 @@ def _read_boundary_problem(project):
     return None
 
 
+READ_ONLY_PROJECTION_ROLES = frozenset({"explorer", "reviewer"})
+READ_ONLY_PROJECTION_MANIFEST = ".abdullah-projection.json"
+READ_ONLY_PROJECTION_MAX_FILES = 20_000
+READ_ONLY_PROJECTION_MAX_BYTES = 512 * 1024 * 1024
+# Bounded process-local cleanup for a projection built before a preflight
+# refusal (the dispatch finally removes the current one deterministically).
+_READ_PROJECTION_ROOTS = []
+
+
+def _track_read_projection(root):
+    path = Path(root)
+    _READ_PROJECTION_ROOTS.append(path)
+    while len(_READ_PROJECTION_ROOTS) > 8:
+        shutil.rmtree(_READ_PROJECTION_ROOTS.pop(0), ignore_errors=True)
+
+
+def _cleanup_read_projections():
+    while _READ_PROJECTION_ROOTS:
+        shutil.rmtree(_READ_PROJECTION_ROOTS.pop(), ignore_errors=True)
+
+
+atexit.register(_cleanup_read_projections)
+
+
+def _projection_path_allowed(relative):
+    """True only for source/templates/evidence a read-only role may see."""
+    parts = Path(relative).parts
+    if not parts:
+        return False
+    if parts[0] == ".git":
+        # Only the supervisor-owned review evidence is projected from Git
+        # metadata; ordinary object/config content never is.
+        return len(parts) >= 3 and parts[1] == REVIEW_PROJECTION_DIR
+    if any(part in RUNTIME_SKIP_PARTS for part in parts):
+        return False
+    if any(_secret_read_name(part) for part in parts):
+        return False
+    return True
+
+
+def _projection_scan(project):
+    """(files, excluded, error) for a source-bound read projection.
+
+    Files are ``(absolute_source, relative)`` pairs. A safe internal symlink is
+    dereferenced to its target; an escaping, broken or secret target is
+    excluded. Secret filenames are counted but never named in the manifest.
+    """
+    root = Path(project).resolve()
+    files = []
+    excluded = {"secret": 0, "unsafe_links": [], "skipped_directories": 0}
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(os.scandir(current), key=lambda item: item.name)
+        except OSError as exc:
+            return None, excluded, f"cannot inspect {current}: {exc}"
+        for entry in entries:
+            if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
+                return None, excluded, (
+                    "too many files to prove the read/search boundary")
+            path = Path(entry.path)
+            try:
+                relative = path.relative_to(root)
+            except ValueError:
+                excluded["unsafe_links"].append(str(path))
+                continue
+            if entry.is_symlink():
+                if not _projection_path_allowed(relative):
+                    excluded["secret"] += 1
+                    continue
+                try:
+                    target = path.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    excluded["unsafe_links"].append(relative.as_posix())
+                    continue
+                if (not target.is_relative_to(root)
+                        or not target.is_file()
+                        or _secret_read_name(target.name)
+                        or not _projection_path_allowed(
+                            target.relative_to(root))):
+                    excluded["unsafe_links"].append(relative.as_posix())
+                    continue
+                files.append((target, relative))
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if relative.parts[0] == ".git":
+                    if len(relative.parts) == 1:
+                        review_evidence = root / ".git" / REVIEW_PROJECTION_DIR
+                        if review_evidence.is_dir():
+                            stack.append(review_evidence)
+                        else:
+                            excluded["skipped_directories"] += 1
+                    elif _projection_path_allowed(relative):
+                        stack.append(path)
+                    else:
+                        excluded["skipped_directories"] += 1
+                    continue
+                if _projection_path_allowed(relative):
+                    stack.append(path)
+                else:
+                    excluded["skipped_directories"] += 1
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if not _projection_path_allowed(relative):
+                if any(_secret_read_name(part) for part in relative.parts):
+                    excluded["secret"] += 1
+                continue
+            files.append((path, relative))
+    return files, excluded, None
+
+
+def source_bound_projection_blocker(project):
+    """Preflight blocker when a read-only source projection cannot be built."""
+    if project is None:
+        return ("a source-bound read projection requires a project checkout; "
+                "the native read/glob/grep rules cannot canonical-path restrict")
+    try:
+        files, _excluded, error = _projection_scan(project)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return f"cannot inspect the read/search boundary: {exc}"
+    if error:
+        return error
+    if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
+        return ("too many files to prove the read/search boundary; reduce the "
+                "checkout or dispatch an operator-approved narrower projection")
+    return None
+
+
+def build_source_bound_projection(project, destination):
+    """Copy only permitted checkout contents into a supervisor-owned root.
+
+    The projection is a real directory outside the checkout. Secret filenames,
+    escaping links and ignored runtime/secret paths are excluded before any
+    read/search, and safe templates plus supervisor review evidence are kept.
+    The returned manifest never contains secret contents or secret filenames.
+    """
+    if project is None:
+        return {"ok": False, "blocker": (
+            "a source-bound read projection requires a project checkout")}
+    root = Path(project).resolve()
+    target_root = Path(destination)
+    try:
+        resolved_destination = target_root.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        return {"ok": False, "blocker": f"cannot resolve projection root: {exc}"}
+    if resolved_destination == root or resolved_destination.is_relative_to(root):
+        return {"ok": False, "blocker": (
+            "a read projection must live outside the live checkout; an "
+            "in-checkout projection leaves the parent readable")}
+    files, excluded, error = _projection_scan(root)
+    if error:
+        return {"ok": False, "blocker": error}
+    if len(files) > READ_ONLY_PROJECTION_MAX_FILES:
+        return {"ok": False, "blocker": (
+            "too many files to prove the read/search boundary")}
+    if target_root.exists():
+        marker = _safe_read(target_root / READ_ONLY_PROJECTION_MANIFEST)
+        try:
+            empty = target_root.is_dir() and not any(target_root.iterdir())
+        except OSError:
+            empty = False
+        if not empty and (not isinstance(marker, dict)
+                          or marker.get("generated_by") != "abdullah-orchestrator"):
+            return {"ok": False, "blocker": (
+                f"{target_root} already exists and is not supervisor-owned; "
+                "refusing to write a read projection over it")}
+        shutil.rmtree(target_root)
+    try:
+        target_root.mkdir(parents=True)
+    except OSError as exc:
+        return {"ok": False, "blocker": f"cannot create projection root: {exc}"}
+    manifest_files = {}
+    total_bytes = 0
+    try:
+        for source, relative in sorted(files, key=lambda item: item[1].as_posix()):
+            destination_path = target_root / relative
+            destination_path.parent.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            size = 0
+            with source.open("rb") as reader, destination_path.open("xb") as writer:
+                for chunk in iter(lambda: reader.read(1024 * 1024), b""):
+                    size += len(chunk)
+                    if total_bytes + size > READ_ONLY_PROJECTION_MAX_BYTES:
+                        raise OSError(
+                            "projected source exceeds the read projection budget")
+                    digest.update(chunk)
+                    writer.write(chunk)
+            total_bytes += size
+            manifest_files[relative.as_posix()] = {
+                "sha256": digest.hexdigest(), "bytes": size}
+        manifest = {
+            "version": 1,
+            "generated_by": "abdullah-orchestrator",
+            "source": str(root),
+            "files": manifest_files,
+            "file_count": len(manifest_files),
+            "bytes": total_bytes,
+            "excluded": {
+                "secret_file_count": excluded["secret"],
+                "unsafe_link_count": len(excluded["unsafe_links"]),
+                "skipped_directory_count": excluded["skipped_directories"]},
+            "policy": ("source-bound read-only projection: permitted source, "
+                       "safe templates and verified review evidence only"),
+        }
+        atomic_json(target_root / READ_ONLY_PROJECTION_MANIFEST, manifest)
+    except (OSError, RuntimeError, ValueError) as exc:
+        shutil.rmtree(target_root, ignore_errors=True)
+        return {"ok": False, "blocker": f"cannot build read projection: {exc}"}
+    _track_read_projection(target_root)
+    return {"ok": True, "blocker": None, "root": str(target_root),
+            "manifest": str(target_root / READ_ONLY_PROJECTION_MANIFEST),
+            "manifest_sha256": hashlib.sha256(json.dumps(
+                manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest(), "files": len(manifest_files),
+            "bytes": total_bytes}
+
+
+def read_only_worker_projection(role, project, destination):
+    """Projection adapter boundary for a read-only role, refusing others."""
+    if role not in READ_ONLY_PROJECTION_ROLES:
+        return {"ok": False, "blocker": (
+            f"{role!r} is not a read-only worker role; no projection applies")}
+    return build_source_bound_projection(project, destination)
+
+
+def projection_prompt_paths(text, project, projection_root):
+    """Rewrite absolute live-checkout references to the projected root."""
+    if not isinstance(text, str) or not text or projection_root is None:
+        return text
+    replacements = {str(Path(project)), str(Path(project).resolve())}
+    for prefix in sorted(replacements, key=len, reverse=True):
+        if prefix:
+            text = text.replace(prefix, str(projection_root))
+    return text
+
+
+def projection_context_paths(value, project, projection_root):
+    """Recursively rewrite checkout path strings before transport bounding."""
+    if isinstance(value, str):
+        return projection_prompt_paths(value, project, projection_root)
+    if isinstance(value, dict):
+        return {key: projection_context_paths(item, project, projection_root)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [projection_context_paths(item, project, projection_root)
+                for item in value]
+    if isinstance(value, tuple):
+        return tuple(projection_context_paths(item, project, projection_root)
+                     for item in value)
+    return value
+
+
 def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
     """Group known missing decisions before they become invisible prompts."""
     state = state or {}
@@ -23786,6 +24079,23 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
                     add(item, pending_role(role))
             continue
         blocking = pending_role(role)
+        if blocking and role in READ_ONLY_PROJECTION_ROLES:
+            # A read-only role cannot be canonical-path restricted by the
+            # native read/glob/grep rules alone. Require a supervised
+            # source-bound projection, or fail before any dispatch.
+            projection_problem = source_bound_projection_blocker(project)
+            if projection_problem:
+                add({
+                    "kind": "read_projection", "role": role,
+                    "action": ("provide a checkout that can be projected, or an "
+                               "operator-approved narrower projection root"),
+                    "reason": projection_problem,
+                    "resolution": ("Read-only Explorer/Reviewer dispatch needs a "
+                                   "supervisor-owned projection containing only "
+                                   "permitted source, safe templates and verified "
+                                   "review evidence. A dialect without proved "
+                                   "enforcement must fail before dispatch.")}, True)
+                continue
         if blocking and role != "architect" and route.get("provider") == "opencode":
             dialect = ((state.get("route_selection") or {}).get("dialect")
                        or state.get("dialect") or "v2")
@@ -23803,19 +24113,6 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
                                    "adapter if the installed dialect cannot enforce "
                                    "the boundary.")}, True)
                 continue
-            if role in {"explorer", "reviewer"}:
-                boundary = _read_boundary_problem(project)
-                if boundary:
-                    add({
-                        "kind": "read_boundary", "role": role,
-                        "action": ("remove the escaping/secret symlink or use a "
-                                   "supervised source-bound projection"),
-                        "reason": boundary,
-                        "resolution": ("A pattern-only read/glob/grep profile "
-                                       "cannot canonical-path-restrict this "
-                                       "checkout. Fix the symlink boundary before "
-                                       "dispatch.")}, True)
-                    continue
         parallel_relevant = False
         if role == "implementer" and ledger_dir is not None:
             parallel_relevant = any(
@@ -32523,9 +32820,20 @@ def _terminate_state_identities(state, grace=6):
     return results
 
 
-def interrupt_run(run_id, reason="User requested interruption"):
+def interrupt_run(run_id, reason="User requested interruption", *,
+                  expected_attempt=None):
     """Persist, propagate and verify an interruption; return only verified state."""
     folder, state = load(run_id)
+    if expected_attempt is not None:
+        snapshot = stage_snapshot(folder, state)
+        if (snapshot.get("attempt_id") != expected_attempt
+                or not snapshot.get("active")):
+            return {"ok": False, "run_id": run_id, "status": state.get("status"),
+                    "ignored": "attempt_not_owned",
+                    "attempt_id": expected_attempt,
+                    "next_action": "orchestrator_status",
+                    "message": ("The admitted attempt is no longer current; no "
+                                "unrelated execution was interrupted.")}
     if state.get("status") in FINAL_STATES and not state.get("active_job") and not state.get("active_check"):
         live = _state_containment_survivors(state, run_id)
         if live:
@@ -32551,6 +32859,18 @@ def interrupt_run(run_id, reason="User requested interruption"):
                 "message": "Interruption was requested but ownership could not be verified; do not launch a duplicate."}
     try:
         folder, state = load(run_id)
+        if expected_attempt is not None:
+            snapshot = stage_snapshot(folder, state)
+            if (snapshot.get("attempt_id") != expected_attempt
+                    or not snapshot.get("active")):
+                return {"ok": False, "run_id": run_id,
+                        "status": state.get("status"),
+                        "ignored": "attempt_not_owned",
+                        "attempt_id": expected_attempt,
+                        "next_action": "orchestrator_status",
+                        "message": ("The admitted attempt changed before the "
+                                    "interruption could be verified; no further "
+                                    "execution was signalled.")}
         _usage_state(state)["human_interventions"] += 1
         terminations = _terminate_state_identities(state, grace=6)
         by_target = {item.get("target"): item for item in terminations}
@@ -34784,13 +35104,30 @@ def mcp_handle(request):
     return _mcp_error(request_id, -32601, f"Unsupported method {method}")
 
 
-def _mcp_send(stream, message, lock):
-    text = json.dumps(message, ensure_ascii=False) + "\n"
-    with lock:
+def _mcp_configure_utf8(instream, outstream):
+    """Force UTF-8 stdio independent of the host locale (best effort)."""
+    for stream in (instream, outstream):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
         try:
-            stream.write(text)
+            reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, TypeError, ValueError, OSError):
+            pass
+
+
+def _mcp_send(stream, message, lock):
+    payload = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+    with lock:
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            buffer.write(payload)
+            buffer.flush()
+            return
+        try:
+            stream.write(payload)
         except TypeError:
-            stream.write(text.encode("utf-8"))
+            stream.write(payload.decode("utf-8"))
         stream.flush()
 
 
@@ -34826,16 +35163,22 @@ def _progress_sink(stream, lock):
             with guard:
                 if state["closed"]:
                     return False
-            payload = json.dumps({
+            payload = (json.dumps({
                 "jsonrpc": "2.0", "method": "notifications/progress",
                 "params": {"progressToken": token, "progress": sequence,
-                           "message": message}}, ensure_ascii=False) + "\n"
-            try:
-                stream.write(payload)
-            except TypeError:
-                # Hosts run the transport on a UTF-8 byte stream.
-                stream.write(payload.encode("utf-8"))
-            stream.flush()
+                           "message": message}}, ensure_ascii=False)
+                + "\n").encode("utf-8")
+            buffer = getattr(stream, "buffer", None)
+            if buffer is not None:
+                buffer.write(payload)
+                buffer.flush()
+            else:
+                try:
+                    stream.write(payload)
+                except TypeError:
+                    # Hosts run the transport on a UTF-8 byte stream.
+                    stream.write(payload.decode("utf-8"))
+                stream.flush()
         return True
 
     def close():
@@ -34917,24 +35260,42 @@ def _emit_stage_progress(send, token, run_id, attempt_state, stop, *,
         wait = interval
 
 
-def _emergency_stop(run_id):
+def _emergency_stop(run_id, expected_attempt=None):
     try:
         folder, state = load(run_id)
+        if expected_attempt is not None:
+            snapshot = stage_snapshot(folder, state)
+            if (snapshot.get("attempt_id") != expected_attempt
+                    or not snapshot.get("active")):
+                return
         atomic_json(folder / "control.json", {"action": "pause"})
         _terminate_state_identities(state, grace=2)
     except (OSError, ValueError, RuntimeError):
         pass
 
 
+def _mcp_attempt_interrupt(run_id, attempt_id, reason):
+    """Interrupt only the exact admitted attempt, never a caller-supplied id."""
+    if not run_id or not attempt_id:
+        return None
+    try:
+        return interrupt_run(run_id, reason, expected_attempt=attempt_id)
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError,
+            subprocess.SubprocessError):
+        return None
+
+
 def mcp_serve(instream=None, outstream=None):
     instream = instream or sys.stdin
     outstream = outstream or sys.stdout
+    _mcp_configure_utf8(instream, outstream)
     write_lock = threading.Lock()
     active = {}
     active_lock = threading.Lock()
+    closing = {"value": False}
+    cancel_reason = "Host cancelled the foreground tool call"
 
-    def worker(request_id, name, arguments, stop=None, progress=None,
-               close_sink=None, admit=None):
+    def worker(request_id, name, arguments, admit=None):
         payload = None
         error = None
         try:
@@ -34943,6 +35304,18 @@ def mcp_serve(instream=None, outstream=None):
                 subprocess.SubprocessError) as exc:
             error = str(exc)
         finally:
+            with active_lock:
+                entry = active.pop(request_id, {}) or {}
+                close_sink = entry.get("progress_close")
+                stop = entry.get("progress_stop")
+                progress = entry.get("progress_thread")
+                admitted = bool(entry.get("admitted"))
+                run_id = entry.get("run_id") if admitted else None
+                attempt_id = entry.get("attempt_id") if admitted else None
+                cancelled = bool(entry.get("cancelled"))
+                cancel_sent = bool(entry.get("cancel_sent"))
+                if cancelled:
+                    entry["cancel_sent"] = True
             # Close the progress sink before the reply is written: a sender
             # waiting on a read or the stream lock is dropped, never reordered.
             if close_sink is not None:
@@ -34951,19 +35324,17 @@ def mcp_serve(instream=None, outstream=None):
                 stop.set()
             if progress is not None:
                 progress.join(timeout=2)
-        with active_lock:
-            entry = active.pop(request_id, {}) or {}
-        run_id = entry.get("run_id") or (arguments or {}).get("run_id")
-        if entry.get("cancelled") and run_id:
-            # Finalize the host cancellation before returning the tool result;
-            # the stage may have observed the kill and returned first.
-            try:
-                interrupt_run(run_id, "Host cancelled the foreground tool call")
-                payload = status_run(run_id)
-                error = None
-            except (KeyError, TypeError, ValueError, RuntimeError, OSError,
-                    subprocess.SubprocessError) as exc:
-                error = str(exc)
+            if cancelled and run_id and attempt_id:
+                if not cancel_sent:
+                    _mcp_attempt_interrupt(run_id, attempt_id, cancel_reason)
+                # Finalize the host cancellation before returning the tool
+                # result; the stage may have observed the kill and returned.
+                try:
+                    payload = status_run(run_id)
+                    error = None
+                except (KeyError, TypeError, ValueError, RuntimeError, OSError,
+                        subprocess.SubprocessError) as exc:
+                    error = str(exc)
         if error is not None:
             response = {"jsonrpc": "2.0", "id": request_id,
                         "result": mcp_result({"ok": False, "error": error}, is_error=True)}
@@ -34982,19 +35353,71 @@ def mcp_serve(instream=None, outstream=None):
             if entry is None:
                 return
             entry["cancelled"] = True
-            run_id = entry.get("run_id")
             close_progress = entry.get("progress_close")
             stop_progress = entry.get("progress_stop")
+            target = None
+            if (entry.get("admitted") and entry.get("run_id")
+                    and entry.get("attempt_id")
+                    and not entry.get("cancel_sent")):
+                entry["cancel_sent"] = True
+                target = (entry["run_id"], entry["attempt_id"])
         # Signalling and containment run outside the request lock and never
-        # wait for a notification write to drain.
+        # wait for a notification write to drain. A cancellation that arrives
+        # before admission is remembered and bound after the attempt owns the
+        # stage; it never interrupts a caller-supplied run id.
         if close_progress is not None:
             close_progress()
         if stop_progress is not None:
             stop_progress.set()
-        if run_id:
-            threading.Thread(target=interrupt_run,
-                             args=(run_id, "Host cancelled the foreground tool call"),
+        if target is not None:
+            threading.Thread(target=_mcp_attempt_interrupt,
+                             args=(target[0], target[1], cancel_reason),
                              daemon=True).start()
+
+    def admit(info, record):
+        target = None
+        closing_now = False
+        with active_lock:
+            record["admitted"] = True
+            record["attempt_id"] = info.get("attempt")
+            record["run_id"] = info.get("run_id")
+            closing_now = closing["value"]
+            cancelled = bool(record.get("cancelled")) or closing_now
+            if cancelled:
+                record["cancelled"] = True
+                if not record.get("cancel_sent"):
+                    record["cancel_sent"] = True
+                    target = (record["run_id"], record["attempt_id"])
+            token = record.get("progress_token")
+            start_progress = bool(
+                token and not record.get("progress_started")
+                and record.get("run_id"))
+            if start_progress:
+                stop = threading.Event()
+                send, close_sink = _progress_sink(outstream, write_lock)
+                record["progress_started"] = True
+                record["progress_stop"] = stop
+                record["progress_close"] = close_sink
+        if start_progress:
+            progress = threading.Thread(
+                target=_emit_stage_progress,
+                args=(send, token, record["run_id"],
+                      {"attempt": record["attempt_id"]}, stop),
+                daemon=True)
+            with active_lock:
+                record["progress_thread"] = progress
+            progress.start()
+        if target is not None and target[0] and target[1]:
+            if closing_now:
+                threading.Thread(
+                    target=_emergency_stop, args=(target[0],),
+                    kwargs={"expected_attempt": target[1]},
+                    daemon=True).start()
+            else:
+                threading.Thread(
+                    target=_mcp_attempt_interrupt,
+                    args=(target[0], target[1], cancel_reason),
+                    daemon=True).start()
 
     try:
         for raw in instream:
@@ -35018,6 +35441,21 @@ def mcp_serve(instream=None, outstream=None):
             if not isinstance(request, dict):
                 _mcp_send(outstream, _mcp_error(None, -32600, "Invalid Request"),
                           write_lock)
+                continue
+            # Envelope validation precedes both the synchronous handler and the
+            # asynchronous tools/call / cancellation bookkeeping. Malformed
+            # input can never reach a mutating call or cancel an attempt.
+            if (request.get("jsonrpc") != "2.0"
+                    or not isinstance(request.get("method"), str)):
+                if "id" in request:
+                    request_id = request.get("id")
+                    _mcp_send(outstream, _mcp_error(
+                        request_id if _valid_jsonrpc_id(request_id) else None,
+                        -32600, "Invalid Request"), write_lock)
+                continue
+            if "id" in request and not _valid_jsonrpc_id(request.get("id")):
+                _mcp_send(outstream, _mcp_error(
+                    None, -32600, "Invalid request id type"), write_lock)
                 continue
             method = request.get("method")
             if method == "notifications/cancelled":
@@ -35050,9 +35488,15 @@ def mcp_serve(instream=None, outstream=None):
                 run_id = arguments.get("run_id")
                 meta = params.get("_meta")
                 token = meta.get("progressToken") if isinstance(meta, dict) else None
-                stop = progress = close_sink = admit = None
-                entry = {"run_id": run_id, "admitted": False,
-                         "progress_stop": None, "progress_close": None}
+                # The caller's run id is never tracked or cancelled. This is a
+                # server-assigned request attempt, bound only by on_admit().
+                entry = {"attempt_id": None, "admitted": False,
+                         "cancelled": False, "cancel_sent": False,
+                         "run_id": None, "progress_token": (
+                             token if (name == "orchestrator_stage" and run_id
+                                       and _valid_progress_token(token)) else None),
+                         "progress_started": False, "progress_stop": None,
+                         "progress_close": None, "progress_thread": None}
                 with active_lock:
                     if request_id in active:
                         duplicate = True
@@ -35064,38 +35508,25 @@ def mcp_serve(instream=None, outstream=None):
                         request_id, -32600,
                         "Duplicate in-flight request id"), write_lock)
                     continue
-                attempt_state = {}
+                admit_callback = None
                 if name == "orchestrator_stage" and run_id:
-                    def admit(info, state=attempt_state, record=entry):
-                        state.update(info)
-                        with active_lock:
-                            record["admitted"] = True
-                            record["run_id"] = (info.get("run_id")
-                                                or record.get("run_id"))
-                if (name == "orchestrator_stage" and run_id
-                        and _valid_progress_token(token)):
-                    stop = threading.Event()
-                    send, close_sink = _progress_sink(outstream, write_lock)
-
-                    progress = threading.Thread(
-                        target=_emit_stage_progress,
-                        args=(send, token, run_id, attempt_state, stop),
-                        daemon=True)
-                    progress.start()
-                    entry["progress_stop"] = stop
-                    entry["progress_close"] = close_sink
+                    def admit_callback(info, record=entry):
+                        admit(info, record)
                 threading.Thread(target=worker, daemon=True,
                                  args=(request_id, name, arguments,
-                                       stop, progress, close_sink, admit)).start()
+                                       admit_callback)).start()
                 continue
             response = mcp_handle(request)
             if response is not None:
                 _mcp_send(outstream, response, write_lock)
     finally:
         # Host connection closed or the stream failed: stop only attempts that
-        # were actually admitted, so an unrelated run is never signalled from a
-        # request that never reached the supervisor.
+        # were actually admitted, bound to the exact server attempt id, so an
+        # unrelated run or a request that never reached the supervisor is never
+        # signalled. Admission racing this boundary sees ``closing`` and stops
+        # its own attempt.
         with active_lock:
+            closing["value"] = True
             entries = list(active.values())
         admitted = []
         for entry in entries:
@@ -35103,10 +35534,11 @@ def mcp_serve(instream=None, outstream=None):
                 entry["progress_close"]()
             if entry.get("progress_stop") is not None:
                 entry["progress_stop"].set()
-            if entry.get("admitted") and entry.get("run_id"):
-                admitted.append(entry["run_id"])
-        for run_id in set(admitted):
-            _emergency_stop(run_id)
+            if (entry.get("admitted") and entry.get("run_id")
+                    and entry.get("attempt_id")):
+                admitted.append((entry["run_id"], entry["attempt_id"]))
+        for run_id, attempt_id in set(admitted):
+            _emergency_stop(run_id, expected_attempt=attempt_id)
 
 
 

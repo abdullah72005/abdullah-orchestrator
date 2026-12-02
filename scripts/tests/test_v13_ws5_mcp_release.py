@@ -81,6 +81,15 @@ class McpHandshakeTests(unittest.TestCase):
         self.assertTrue(any("méthod" in item.get("error", {}).get("message", "")
                             for item in responses))
 
+    def test_malformed_tools_call_envelope_never_reaches_a_mutating_call(self):
+        line = json.dumps({"jsonrpc": "1.0", "id": 6, "method": "tools/call",
+                           "params": {"name": "orchestrator_stage",
+                                      "arguments": {"run_id": "run-1234"}}})
+        with patch.object(orc, "_mcp_tool_call") as tool:
+            responses = _serve(line + "\n")
+        tool.assert_not_called()
+        self.assertEqual(responses[0]["error"]["code"], -32600)
+
     def test_duplicate_request_id_does_not_overwrite_the_first_attempt(self):
         release = time.monotonic() + 0.4
 

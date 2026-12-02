@@ -28,14 +28,15 @@ if '--version' in args:
     sys.exit(0)
 
 def mutate():
-    app = pathlib.Path('app.py')
+    root = pathlib.Path(os.environ.get('FAKE_MUTATION_ROOT', '.'))
+    app = root / 'app.py'
     if mode in {'tracked', 'malformed', 'exit1', 'escaped_valid',
                 'escaped_malformed', 'escaped_exit1'}:
         app.write_text(app.read_text() + '# mutated by read-only stage\n')
     elif mode == 'untracked':
-        pathlib.Path('new_file.py').write_text('value = 9\n')
+        (root / 'new_file.py').write_text('value = 9\n')
     elif mode == 'untracked_delete':
-        pathlib.Path('tracked_new.py').unlink()
+        (root / 'tracked_new.py').unlink()
     elif mode == 'staged':
         app.write_text(app.read_text() + '# staged mutation\n')
         subprocess.run(['git', 'add', 'app.py'], check=True)
@@ -118,6 +119,10 @@ class StageInvariantTests(unittest.TestCase):
         self.addCleanup(env_patch.stop)
         os.environ.pop("FAKE_MUTATION", None)
         self.addCleanup(lambda: os.environ.pop("FAKE_MUTATION", None))
+        # A read-only worker runs in a supervisor projection, so a compromised
+        # adapter is modelled as writing the live checkout by absolute path.
+        os.environ["FAKE_MUTATION_ROOT"] = str(self.project)
+        self.addCleanup(lambda: os.environ.pop("FAKE_MUTATION_ROOT", None))
         self.child_pid_file = self.root / "escaped-child.pid"
         os.environ["FAKE_CHILD_PID"] = str(self.child_pid_file)
         self.addCleanup(lambda: os.environ.pop("FAKE_CHILD_PID", None))
