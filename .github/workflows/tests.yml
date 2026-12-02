@@ -68,18 +68,24 @@ jobs:
         run: python -m compileall -q scripts
 
       # These archived modules hold the only end-to-end patch for the
-      # correction/reconnect lifecycle and the quiet Implementer. They were
-      # moved out of discovery by the v1.3 test reduction, so a required job
-      # keeps them in the gate instead of relying on a manual dispatch.
+      # correction/reconnect lifecycle, the quiet Implementer, interrupted
+      # dispatch recovery and supervisor evidence reuse. They were moved out of
+      # discovery by the v1.3 test reduction, so a required job keeps them in
+      # the gate instead of relying on a manual dispatch.
       - name: Run required correction, reconnect and quiet-Implementer suites
         env:
           PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
         run: |
           python -m unittest -v \
             test_v121_combined_lifecycle.CombinedLifecycleTests \
+            test_v121_evidence_reuse.EvidenceReuseTests \
             test_v124_controlling_chat.ControllingChatLifecycleTests \
             test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
-            test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
+            test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once \
+            test_interactive_recovery.InteractiveWorkflowTests.test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate \
+            test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action \
+            test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
+            test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
 
       - name: Confirm the restored suites are hermetic under exported overrides
         env:
@@ -90,9 +96,14 @@ jobs:
           export ABDULLAH_CONFIG="$RUNNER_TEMP/live-config.json"
           python -m unittest -v \
             test_v121_combined_lifecycle.CombinedLifecycleTests \
+            test_v121_evidence_reuse.EvidenceReuseTests \
             test_v124_controlling_chat.ControllingChatLifecycleTests \
             test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
-            test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once
+            test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once \
+            test_interactive_recovery.InteractiveWorkflowTests.test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate \
+            test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action \
+            test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
+            test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
 
   fallback-authority:
     name: Required fallback authority
