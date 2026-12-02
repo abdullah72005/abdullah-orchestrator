@@ -6089,6 +6089,220 @@ def assert_state_compatible(state):
     return compatibility
 
 
+class CheckoutRecoveryBlocked(RuntimeError):
+    """Typed refusal for an ownership proof that is incomplete or uncertain.
+
+    The registry bytes are untouched when this is raised; callers can inspect
+    ``reason``/``owners`` and follow ``guidance`` instead of guessing.
+    """
+
+    def __init__(self, message, *, reason, owners=None, guidance=None):
+        text = message
+        if guidance:
+            text = f"{message} {guidance}"
+        super().__init__(text)
+        self.reason = reason
+        self.owners = owners or []
+        self.guidance = guidance
+
+
+CHECKOUT_RECOVERY_OWNER_LIMIT = 500
+LEASE_HISTORY_ACTIONS = frozenset({
+    "lease_acquired", "lease_activated", "lease_released", "lease_rebound"})
+
+
+def _checkout_binding_matches(identity, *, key=None, project=None, inode=None):
+    """True when a durable record refers to this checkout identity.
+
+    Any one of key, inode or canonical project path is sufficient: rebinds and
+    WSL/DrvFs remounts legitimately change one while preserving the others.
+    """
+    if isinstance(key, str) and key and key == identity.get("key"):
+        return True
+    if (isinstance(inode, str) and inode and identity.get("inode")
+            and inode == identity["inode"]):
+        return True
+    if project and identity.get("path"):
+        return _same_project_path(project, identity["path"])
+    return False
+
+
+def _checkout_record_matches(identity, record):
+    if not isinstance(record, dict):
+        return False
+    return _checkout_binding_matches(
+        identity, key=record.get("checkout_key"),
+        project=record.get("project"), inode=record.get("inode"))
+
+
+def _checkout_recovery_evidence(identity, owner_id):
+    """Collect every plausible owner of the affected checkout, not just CLI input.
+
+    A corrupt record cannot name its owner, so recovery must infer custody from
+    durable evidence: valid sibling registry records, this key's lease audit
+    history, and run states bound to the checkout (recorded lease or a matching
+    project for the explicitly named owner).  The caller-supplied ID is always
+    represented, but it is never by itself proof of ownership.  A legacy run
+    with no recorded checkout binding is not treated as the author of a
+    registry record; admission still refuses such a live run via
+    ``find_checkout_conflicts``.
+    """
+    owners = {}
+
+    def entry(run_id):
+        return owners.setdefault(run_id, {
+            "run_id": run_id, "state": None, "unreadable": False,
+            "project_mismatch": False, "identities": [],
+            "records": [], "sources": []})
+
+    def add_source(item, source):
+        if source not in item["sources"]:
+            item["sources"].append(source)
+
+    def add_identity(item, value):
+        if isinstance(value, dict) and value.get("pid"):
+            if value not in item["identities"]:
+                item["identities"].append(value)
+
+    owner_id = str(owner_id)
+    caller = entry(owner_id)
+    add_source(caller, "cli")
+
+    # 1. Valid sibling registry records for the same checkout (for example a
+    #    pre-rebind key that still names a live owner).
+    try:
+        registry_entries = sorted(leases_root().iterdir(), key=lambda p: p.name)
+    except OSError:
+        registry_entries = []
+    if len(registry_entries) > CHECKOUT_RECOVERY_OWNER_LIMIT:
+        raise CheckoutRecoveryBlocked(
+            "Checkout recovery refused: the lease registry is too large to "
+            f"prove custody safely ({len(registry_entries)} entries).",
+            reason="evidence_scan_exceeded",
+            guidance="Archive finished runs and stale registry artifacts, then retry.")
+    for child in registry_entries:
+        if not child.is_file() or child.suffix != ".json":
+            continue
+        observed = _read_lease_file(child)
+        record = observed.get("record")
+        if observed["state"] != "valid" or not _checkout_record_matches(identity, record):
+            continue
+        run_id = record.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            continue
+        item = entry(run_id)
+        item["records"].append(record)
+        add_identity(item, record.get("owner_identity"))
+        if record.get("owner_pid"):
+            add_identity(item, {"pid": record.get("owner_pid"),
+                                "pid_start": record.get("owner_pid_start")})
+        add_source(item, "registry")
+
+    # 2. Durable lease history for this registry key.  A run whose state was
+    #    deleted still leaves a recorded identity that can be proven dead.
+    audit_path = leases_root() / "audit" / f"{identity['key']}.jsonl"
+    try:
+        audit_lines = audit_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        audit_lines = []
+    for line in audit_lines[-CHECKOUT_RECOVERY_OWNER_LIMIT:]:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("action") not in LEASE_HISTORY_ACTIONS:
+            continue
+        run_id = event.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            continue
+        item = entry(run_id)
+        add_identity(item, event.get("owner_identity"))
+        add_source(item, "audit")
+
+    # 3. Run states bound to this checkout.  Include any run already named by
+    #    the registry/audit so an unbound legacy-looking state cannot hide.
+    root = Path(DEFAULT_STATE)
+    try:
+        run_dirs = sorted((child for child in root.iterdir() if child.is_dir()),
+                          key=lambda child: child.name)
+    except OSError:
+        run_dirs = []
+    if len(run_dirs) > CHECKOUT_RECOVERY_OWNER_LIMIT:
+        raise CheckoutRecoveryBlocked(
+            "Checkout recovery refused: too many run directories to prove "
+            f"custody safely ({len(run_dirs)} under {root}).",
+            reason="evidence_scan_exceeded",
+            guidance="Archive finished runs before retrying recovery.")
+    for child in run_dirs:
+        state_path = child / "state.json"
+        state = _safe_read(state_path)
+        run_id = (state.get("id") if isinstance(state, dict) else None) or child.name
+        recorded = None
+        if isinstance(state, dict):
+            recorded = _recorded_checkout_identity(
+                state, state.get("project") or "")
+        bound = bool(recorded is not None
+                     and _checkout_binding_matches(
+                         identity, key=recorded.get("key"),
+                         project=recorded.get("path"),
+                         inode=recorded.get("inode")))
+        if not (bound or run_id in owners or run_id == owner_id
+                or child.name == owner_id):
+            continue
+        item = entry(run_id)
+        if state is not None:
+            item["state"] = state
+            if ((run_id == owner_id or child.name == owner_id)
+                    and state.get("project")
+                    and not _same_project_path(state.get("project"),
+                                               identity["path"])):
+                item["project_mismatch"] = True
+            add_source(item, "run_state")
+        elif state_path.exists():
+            # An existing but unreadable state is not "absent": it cannot be
+            # proven non-live and must keep recovery blocked.
+            item["unreadable"] = True
+            add_source(item, "run_state_unreadable")
+    return owners
+
+
+def _checkout_recovery_owner_block_reason(owner_id, evidence):
+    """Return why one inferred owner is not proven stopped, or None."""
+    if evidence.get("unreadable"):
+        return "its state file is unreadable or corrupt"
+    if evidence.get("project_mismatch"):
+        return "its recorded project is not this checkout"
+    state = evidence.get("state")
+    if state is not None:
+        for target in ("active_job", "active_check"):
+            item = state.get(target)
+            if not isinstance(item, dict) or not item:
+                continue
+            inspection = inspect_execution(item, run_id=owner_id, include_run=False)
+            if not inspection["stopped"]:
+                return (f"active or uncertain execution "
+                        f"({target}: {_containment_detail(inspection)})")
+        if state.get("status") not in FINAL_STATES:
+            return "the run is not final"
+        if state.get("active_job") or state.get("active_check"):
+            return "the run still records active work"
+    else:
+        identities = evidence.get("identities") or []
+        if not identities:
+            return "there is no readable state and no recorded process identity"
+        for identity in identities:
+            if _identity_alive(identity):
+                return (f"recorded owner process {identity.get('pid')} "
+                        "is still alive")
+    live = _state_containment_survivors(state or {}, owner_id)
+    if live:
+        return ("processes still carry this run's identity: "
+                + ", ".join(str(item["pid"]) for item in live))
+    return None
+
+
 def _checkout_recovery_proof(owner_id, owner_state, record):
     """Positive-proof gate shared by normal and backup-first recovery.
 
@@ -6131,33 +6345,63 @@ def _recover_uncertain_checkout_lease(identity, path, observed, owner_id,
                                       acknowledge):
     """Backup-first recovery for an invalid/unreadable registry record.
 
-    The exact bytes are preserved before removal, and the transition is only
-    applied while the same registry state/digest is re-observed under the
-    checkout lock.  Admission remains refused until this explicit proof gate.
+    The caller's owner ID is not accepted as proof.  Every durable owner bound
+    to this checkout must be provably stopped, and the exact registry bytes are
+    preserved before removal.  The transition is only applied while the same
+    registry state/digest is re-observed under the checkout lock.  Admission
+    remains refused until this explicit proof gate.
     """
+    owner_id = str(owner_id)
     if owner_state_path.exists() and _safe_read(owner_state_path) is None:
-        raise RuntimeError(
+        raise CheckoutRecoveryBlocked(
             f"Owner run {owner_id!r} has an unreadable or corrupt state file; "
-            "inspect it before clearing checkout ownership (registry unchanged)")
+            "inspect it before clearing checkout ownership (registry unchanged).",
+            reason="owner_state_unreadable", owners=[owner_id],
+            guidance="Inspect or restore that state file, then retry recovery.")
+    owner_lock_held = owner_dir.is_dir()
     owner_lock = (exclusive(owner_dir, blocking=True)
-                  if owner_dir.is_dir() else contextlib.nullcontext())
+                  if owner_lock_held else contextlib.nullcontext())
     with owner_lock:
-        owner_state = _safe_read(owner_state_path)
         with _lease_lock(identity["key"]):
             path = _lease_path(identity["key"])
             current = _read_lease_file(path)
             if (current["state"] not in {"invalid", "unreadable"}
                     or current.get("state") != observed.get("state")
                     or current.get("sha256") != observed.get("sha256")):
-                raise RuntimeError(
-                    "Checkout registry changed during recovery; inspect and retry")
-            _checkout_recovery_proof(owner_id, owner_state,
-                                     observed.get("record") or {})
+                raise CheckoutRecoveryBlocked(
+                    "Checkout registry changed during recovery; inspect and retry "
+                    "(registry bytes were not removed).",
+                    reason="registry_changed", owners=[owner_id],
+                    guidance="Run `checkout-status` and retry with the current bytes.")
+            evidence = _checkout_recovery_evidence(identity, owner_id)
+            blocked = []
+            for run_id in sorted(evidence):
+                blocker = _checkout_recovery_owner_block_reason(
+                    run_id, evidence[run_id])
+                if blocker is not None:
+                    blocked.append({"run_id": run_id, "reason": blocker,
+                                    "sources": sorted(evidence[run_id]["sources"])})
+            if blocked:
+                raise CheckoutRecoveryBlocked(
+                    "Checkout recovery refused: independent ownership proof is "
+                    "incomplete; no owner was removed. " + "; ".join(
+                        f"{item['run_id']}: {item['reason']}"
+                        for item in blocked),
+                    reason="owners_not_proven_stopped",
+                    owners=[item["run_id"] for item in blocked],
+                    guidance=(
+                        "Inspect `runs`/`checkout-status`; retire or reconcile "
+                        "each listed owner and prove its processes stopped, then retry. "
+                        "An acknowledgement is not ownership proof."))
+            caller_state = evidence.get(owner_id, {}).get("state")
             raw = path.read_bytes()
             digest = hashlib.sha256(raw).hexdigest()
             if digest != observed.get("sha256"):
-                raise RuntimeError(
-                    "Checkout registry bytes changed during recovery; inspect and retry")
+                raise CheckoutRecoveryBlocked(
+                    "Checkout registry bytes changed during recovery; inspect and "
+                    "retry (registry unchanged).",
+                    reason="registry_changed", owners=sorted(evidence),
+                    guidance="Run `checkout-status` and retry with the current bytes.")
             backup_dir = leases_root() / "recovered"
             _secure_dir(backup_dir)
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S")
@@ -6166,10 +6410,24 @@ def _recover_uncertain_checkout_lease(identity, path, observed, owner_id,
                 f"{observed['state']}.json")
             with backup.open("xb") as stream:
                 stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
             _secure_file(backup)
             if hashlib.sha256(backup.read_bytes()).hexdigest() != digest:
-                raise RuntimeError(
-                    "Checkout registry backup failed digest validation; registry unchanged")
+                raise CheckoutRecoveryBlocked(
+                    "Checkout registry backup failed digest validation; registry unchanged.",
+                    reason="backup_validation_failed", owners=sorted(evidence),
+                    guidance="Check free space and permissions, then retry.")
+            _fsync_directory(backup_dir)
+            # Re-check immediately before unlink: a generation/byte change
+            # after the backup leaves both the registry and the backup intact.
+            late = path.read_bytes()
+            if (hashlib.sha256(late).hexdigest() != digest or late != raw):
+                raise CheckoutRecoveryBlocked(
+                    "Checkout registry changed while the backup was written; "
+                    "inspect and retry (registry not removed).",
+                    reason="registry_changed", owners=sorted(evidence),
+                    guidance="Run `checkout-status` and retry with the current bytes.")
             path.unlink()
             audit_path = _append_lease_audit(identity, {
                 "action": "checkout_recover", "at": now(),
@@ -6178,14 +6436,23 @@ def _recover_uncertain_checkout_lease(identity, path, observed, owner_id,
                 "record": observed.get("record"),
                 "registry_state": observed["state"],
                 "registry_sha256": digest, "backup": str(backup),
-                "owner_state_summary": ({key: owner_state.get(key) for key in
+                "owners": sorted(evidence),
+                "owner_lock": "held" if owner_lock_held else "absent",
+                "owner_proof": [
+                    {"run_id": run_id,
+                     "sources": sorted(evidence[run_id]["sources"]),
+                     "status": ((evidence[run_id].get("state") or {}).get("status")),
+                     "project": ((evidence[run_id].get("state") or {}).get("project"))}
+                    for run_id in sorted(evidence)],
+                "owner_state_summary": ({key: caller_state.get(key) for key in
                                          ("id", "status", "phase", "project", "updated_at",
                                           "active_job", "active_check")}
-                                        if isinstance(owner_state, dict) else None),
+                                        if isinstance(caller_state, dict) else None),
                 "registry": str(path)})
     return {"ok": True, "project": identity["path"], "owner": owner_id,
             "lease_state": observed["state"], "backup": str(backup),
-            "audit": audit_path}
+            "audit": audit_path, "owners": sorted(evidence),
+            "owner_lock": "held" if owner_lock_held else "absent"}
 
 
 def checkout_recover(project, owner_id, reason, acknowledge):
@@ -6198,8 +6465,11 @@ def checkout_recover(project, owner_id, reason, acknowledge):
     only for reads before it.
 
     A corrupt or unreadable registry record is never treated as absent: the
-    backup-first path preserves the exact bytes and still requires positive
-    proof that no active owner remains.
+    backup-first path preserves the exact bytes and infers every plausible
+    owner from durable registry, audit and checkout-bound run evidence.  The
+    caller-supplied owner ID and the acknowledgement are never accepted as
+    ownership proof by themselves; any live, unreadable or unproven owner keeps
+    recovery blocked.
     """
     _operator_action_allowed("checkout-recover")
     reason = (reason or "").strip()
