@@ -19,6 +19,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -199,6 +200,31 @@ class ExecTranslationTests(b02.FakeDockerCase):
                         self.probes())
         self.assertEqual(executed[0], docker)
 
+    def test_inner_command_is_recorded_and_policy_disagreement_is_refused(self):
+        self.two_running_instances()
+        env = self.check_env()
+        argv = ["docker", "compose", "exec", "--index", "2", "web", "pytest"]
+        with patch.dict(os.environ, {"PATH": env["PATH"]}):
+            policy = orc.verification_command_policy(
+                argv, self.cfg, project=self.project)
+        self.assertTrue(policy["allowed"], policy)
+        self.assertEqual(policy["container_command"]["operation"], "exec")
+        self.assertEqual(policy["container_command"]["service"], "web")
+        self.assertEqual(policy["container_command"]["argv"], ["pytest"])
+        # The inner container command is not a host executable.
+        self.assertEqual([entry["requested"] for entry in policy["executables"]],
+                         ["docker"])
+        proof, executed = self.prepare(argv, env=env, policy=policy)
+        self.assertEqual(proof["execution"]["container_command"],
+                         policy["container_command"])
+        self.assertEqual(proof["execution"]["argv"], executed)
+        # A policy whose recorded inner command differs from the argv about to
+        # run is refused before execution even though host docker is unchanged.
+        tampered = copy.deepcopy(policy)
+        tampered["container_command"]["argv"] = ["pytest", "-q"]
+        with self.assertRaisesRegex(RuntimeError, "container command"):
+            self.prepare(argv, env=env, policy=tampered)
+
     def test_untranslatable_exec_options_are_refused_before_spawn(self):
         self.two_running_instances()
         for option, pattern in (("--detach", "detach"), ("-d", "detach"),
@@ -280,6 +306,11 @@ class RunAndReuseTests(b02.FakeDockerCase):
         self.assertIn("attempt label", orc._docker_evidence_problem(
             dict(command, source_proof=unlabelled), self.project))
 
+        other_command = copy.deepcopy(finished)
+        other_command["execution"]["container_command"]["argv"] = ["pytest", "-q"]
+        self.assertIn("container command", orc._docker_evidence_problem(
+            dict(command, source_proof=other_command), self.project))
+
     def test_exec_reuse_requires_the_admitted_container_id(self):
         self.write_state([
             self.instance("1" * 64, number="1", name="demo_web_1"),
@@ -332,6 +363,16 @@ class GuardedSpawnBoundaryTests(unittest.TestCase):
         script.chmod(0o755)
         self.state_path = self.fake_home / "state.json"
         self.log_path = self.fake_home / "docker.log"
+        # The fixture needs git (source snapshot) and Python (the fake docker
+        # shebang) but no host checkers.  Symlink only those into a private
+        # bin so the test cannot depend on whether this host has pytest.
+        self.tool_bin = self.fake_home / "tools"
+        self.tool_bin.mkdir()
+        for name in ("python3", "git"):
+            target = shutil.which(name)
+            if not target:
+                self.skipTest(f"{name} is required for the spawn-boundary fixture")
+            (self.tool_bin / name).symlink_to(target)
         self.state_path.write_text(json.dumps({
             "image_id": b02.IMAGE_ID, "image_ref": b02.IMAGE_REF,
             "config": {
@@ -355,7 +396,11 @@ class GuardedSpawnBoundaryTests(unittest.TestCase):
             "FAKE_DOCKER_LOG": str(self.log_path),
             "DOCKER_HOST": "unix:///run/user/1000/admitted.sock",
             "DOCKER_CONTEXT": "admitted-context",
-            "PATH": str(self.valid_bin) + os.pathsep + os.environ.get("PATH", ""),
+            # Deterministic, self-contained PATH: the fake docker plus exactly
+            # the interpreters the fixture needs.  A host pytest (or a
+            # ``/home/*/.local/bin`` entry) is deliberately not resolvable, so
+            # the inner container command must never be resolved on the host.
+            "PATH": str(self.valid_bin) + os.pathsep + str(self.tool_bin),
         }
 
     def test_run_checks_spawns_the_admitted_exec_argv_and_context(self):
@@ -384,15 +429,31 @@ class GuardedSpawnBoundaryTests(unittest.TestCase):
             raise SpawnBoundary
 
         with patch.dict(os.environ, self.docker_env):
-            with patch.object(orc, "_spawn_guarded", side_effect=fake_spawn):
-                with self.assertRaises(SpawnBoundary):
-                    orc.run_checks(self.rundir, self.state, b02.shipped_config(),
-                                   self.project,
-                                   {"title": "docker", "checks": [argv]})
+            real_policy = orc.verification_command_policy
+
+            def record_policy(*args, **kwargs):
+                decision = real_policy(*args, **kwargs)
+                captured["policy"] = decision
+                return decision
+
+            with patch.object(orc, "verification_command_policy",
+                              side_effect=record_policy):
+                with patch.object(orc, "_spawn_guarded", side_effect=fake_spawn):
+                    with self.assertRaises(SpawnBoundary):
+                        orc.run_checks(self.rundir, self.state,
+                                       b02.shipped_config(), self.project,
+                                       {"title": "docker", "checks": [argv]})
 
         docker = os.path.realpath(self.valid_bin / "docker")
         self.assertEqual(captured["command"],
                          [docker, "exec", "2" * 64, "pytest"])
+        # The admitted policy distinguishes the host executable from the
+        # container command; the inner token is never host-resolved.
+        policy = captured["policy"]
+        self.assertEqual(policy["container_command"]["operation"], "exec")
+        self.assertEqual(policy["container_command"]["argv"], ["pytest"])
+        self.assertEqual(
+            [entry["requested"] for entry in policy["executables"]], ["docker"])
         self.assertEqual(captured["env"]["DOCKER_HOST"],
                          "unix:///run/user/1000/admitted.sock")
         self.assertEqual(captured["env"]["DOCKER_CONTEXT"], "admitted-context")
@@ -401,6 +462,52 @@ class GuardedSpawnBoundaryTests(unittest.TestCase):
         # The approved plan argv stays recorded separately from the effective
         # executable argv.
         self.assertEqual(self.state["active_check"]["argv"], argv)
+
+    def admitted_policy(self, argv):
+        with patch.dict(os.environ, self.docker_env):
+            return orc.verification_command_policy(
+                argv, b02.shipped_config(), project=self.project)
+
+    def test_policy_keeps_the_inner_command_off_the_host_path(self):
+        decision = self.admitted_policy(
+            ["docker", "compose", "exec", "--index", "2", "web", "pytest"])
+        self.assertTrue(decision["allowed"], decision)
+        self.assertEqual(decision["container_command"]["operation"], "exec")
+        self.assertEqual(decision["container_command"]["service"], "web")
+        self.assertEqual(decision["container_command"]["argv"], ["pytest"])
+        self.assertTrue(decision["container_command"]["argv_sha256"])
+        self.assertEqual(
+            [entry["requested"] for entry in decision["executables"]], ["docker"])
+        with patch.dict(os.environ, self.docker_env):
+            self.assertTrue(orc.revalidate_command_policy(decision))
+
+    def test_host_docker_identity_change_still_refuses_before_spawn(self):
+        decision = self.admitted_policy(
+            ["docker", "compose", "exec", "web", "pytest"])
+        self.assertTrue(decision["allowed"], decision)
+        with patch.dict(os.environ, self.docker_env):
+            orc.revalidate_command_policy(decision)
+            script = self.valid_bin / "docker"
+            script.write_text(FAKE_DOCKER + "\n# replaced after admission\n")
+            script.chmod(0o755)
+            with self.assertRaisesRegex(RuntimeError,
+                                        "executable identity changed"):
+                orc.revalidate_command_policy(decision)
+
+    def test_container_command_digest_or_argv_change_is_refused(self):
+        decision = self.admitted_policy(
+            ["docker", "compose", "exec", "web", "pytest"])
+        self.assertTrue(decision["allowed"], decision)
+        with patch.dict(os.environ, self.docker_env):
+            tampered = copy.deepcopy(decision)
+            tampered["container_command"]["argv"] = ["pytest", "-q"]
+            with self.assertRaisesRegex(RuntimeError, "container command"):
+                orc.revalidate_command_policy(tampered)
+            changed_argv = copy.deepcopy(decision)
+            changed_argv["argv"] = ["docker", "compose", "exec", "web",
+                                    "python", "-m", "unittest"]
+            with self.assertRaisesRegex(RuntimeError, "container command"):
+                orc.revalidate_command_policy(changed_argv)
 
     def probes(self):
         if not self.log_path.exists():

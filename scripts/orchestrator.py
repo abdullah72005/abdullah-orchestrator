@@ -8499,8 +8499,14 @@ def _recipe_path_problem(args, project, value_options=()):
     return None
 
 
-def _local_recipe_decision(argv, project):
-    """Return ``(recipe, executable_indices, problems)`` for local recipes."""
+def _local_recipe_scan(argv, project):
+    """Return ``(recipe, executable_indices, problems)`` for local recipes.
+
+    ``executable_indices`` name *host* executables only.  A container command
+    (the inner argv of ``docker compose run|exec``) is classified here for its
+    recipe but is never returned as a host executable; see
+    :func:`_local_recipe_decision`.
+    """
     if not argv:
         return None, [], ["empty argv"]
     root = Path(str(argv[0])).name.casefold()
@@ -8595,73 +8601,14 @@ def _local_recipe_decision(argv, project):
             return None, [0], [f"make target {unsafe[0]!r} is not a local check"]
         return done("make")
     if root == "docker":
-        if len(argv) < 3 or Path(str(argv[1])).name.casefold() != "compose":
-            return None, [0], ["Only docker compose run/exec is a local recipe"]
-        args = [str(item) for item in argv[2:]]
-        index = 0
-        service_index = None
-        op = None
-        while index < len(args):
-            token = args[index]
-            if (token in COMPOSE_ATTESTATION_BREAKING_OPTIONS and token != "-p") \
-                    or any(token.startswith(option + "=")
-                           for option in COMPOSE_ATTESTATION_BREAKING_OPTIONS
-                           if option != "-p"):
-                return None, [0], [
-                    f"Compose option {token!r} breaks attestation"]
-            if token in {"run", "exec"}:
-                op = token
-                index += 1
-                break
-            if token in COMPOSE_GLOBAL_VALUE_OPTIONS:
-                value = args[index + 1] if index + 1 < len(args) else ""
-                if token in {"-f", "--file"} and value:
-                    problem = _recipe_path_problem([value], project)
-                    if problem:
-                        problems.append(problem)
-                        return None, [0], problems
-                index += 2
-                continue
-            if token.startswith("-"):
-                return None, [0], [f"Unsupported Compose global option {token!r}"]
-            return None, [0], ["Compose command must be run or exec"]
-        if op is None:
-            return None, [0], ["Only docker compose run/exec is a local recipe"]
-        while index < len(args):
-            token = args[index]
-            if token in COMPOSE_ATTESTATION_BREAKING_OPTIONS or any(
-                    token.startswith(option + "=")
-                    for option in COMPOSE_ATTESTATION_BREAKING_OPTIONS):
-                return None, [0], [
-                    f"Compose option {token!r} breaks attestation"]
-            if token in COMPOSE_SAFE_VALUE_OPTIONS:
-                index += 2
-                continue
-            if token in COMPOSE_SAFE_RUN_OPTIONS:
-                index += 1
-                continue
-            if token == "--":
-                index += 1
-                service_index = index
-                index += 1
-                break
-            if token.startswith("-"):
-                return None, [0], [f"Unsupported Compose option {token!r}"]
-            service_index = index
-            index += 1
-            break
-        if service_index is None or service_index >= len(args):
-            return None, [0], ["Compose service is missing"]
-        inner = args[index:]
-        if not inner:
-            return None, [0], ["Compose run/exec must name a local check argv"]
-        recipe, indices, nested_problems = _local_recipe_decision(inner, project)
-        if nested_problems:
-            problems.extend(nested_problems)
-        if recipe is None:
+        op, service, inner, inner_recipe, problems = _compose_recipe_parts(
+            argv, project)
+        if inner_recipe is None:
             return None, [0], problems or ["Compose inner argv is not a recipe"]
-        return (f"docker-compose-{op}-{recipe}",
-                [0] + [index + 2 + item for item in indices], problems)
+        # Only the Docker CLI is a host executable; ``inner`` runs inside the
+        # container and is recorded as the container command by
+        # :func:`_local_recipe_decision`.
+        return f"docker-compose-{op}-{inner_recipe}", [0], problems
     if root == "git":
         if "--version" in lowered:
             return done("git")
@@ -8723,6 +8670,148 @@ def _local_recipe_decision(argv, project):
         return None, [0], [
             "relative/project-local executables need an explicit exception"]
     return None, [0], [f"{root!r} is not a recognized local verification recipe"]
+
+
+def _compose_recipe_parts(argv, project):
+    """Classify the inner command of an admitted ``docker compose run|exec``.
+
+    Returns ``(operation, service, inner_argv, inner_recipe, problems)``.  The
+    inner argv is a *container* command: it is classified argument-aware by the
+    same local recipe rules, but it is never resolved as a host executable.
+    """
+    if len(argv) < 3 or Path(str(argv[1])).name.casefold() != "compose":
+        return None, None, [], None, [
+            "Only docker compose run/exec is a local recipe"]
+    args = [str(item) for item in argv[2:]]
+    problems = []
+    index = 0
+    service_index = None
+    op = None
+    while index < len(args):
+        token = args[index]
+        if (token in COMPOSE_ATTESTATION_BREAKING_OPTIONS and token != "-p") \
+                or any(token.startswith(option + "=")
+                       for option in COMPOSE_ATTESTATION_BREAKING_OPTIONS
+                       if option != "-p"):
+            return None, None, [], None, [
+                f"Compose option {token!r} breaks attestation"]
+        if token in {"run", "exec"}:
+            op = token
+            index += 1
+            break
+        if token in COMPOSE_GLOBAL_VALUE_OPTIONS:
+            value = args[index + 1] if index + 1 < len(args) else ""
+            if token in {"-f", "--file"} and value:
+                problem = _recipe_path_problem([value], project)
+                if problem:
+                    return None, None, [], None, [problem]
+            index += 2
+            continue
+        if token.startswith("-"):
+            return None, None, [], None, [
+                f"Unsupported Compose global option {token!r}"]
+        return None, None, [], None, ["Compose command must be run or exec"]
+    if op is None:
+        return None, None, [], None, [
+            "Only docker compose run/exec is a local recipe"]
+    while index < len(args):
+        token = args[index]
+        if token in COMPOSE_ATTESTATION_BREAKING_OPTIONS or any(
+                token.startswith(option + "=")
+                for option in COMPOSE_ATTESTATION_BREAKING_OPTIONS):
+            return None, None, [], None, [
+                f"Compose option {token!r} breaks attestation"]
+        if token in COMPOSE_SAFE_VALUE_OPTIONS:
+            index += 2
+            continue
+        if any(token.startswith(option + "=")
+               for option in COMPOSE_SAFE_VALUE_OPTIONS):
+            index += 1
+            continue
+        if token in COMPOSE_SAFE_RUN_OPTIONS:
+            index += 1
+            continue
+        if token == "--":
+            index += 1
+            service_index = index
+            index += 1
+            break
+        if token.startswith("-"):
+            return None, None, [], None, [
+                f"Unsupported Compose option {token!r}"]
+        service_index = index
+        index += 1
+        break
+    if service_index is None or service_index >= len(args):
+        return None, None, [], None, ["Compose service is missing"]
+    service = args[service_index]
+    inner = args[index:]
+    if not inner:
+        return None, None, [], None, [
+            "Compose run/exec must name a local check argv"]
+    recipe, _indices, nested_problems = _local_recipe_scan(inner, project)
+    if nested_problems:
+        problems.extend(nested_problems)
+    if recipe is None:
+        return op, service, inner, None, problems or [
+            "Compose inner argv is not a recipe"]
+    return op, service, inner, recipe, problems
+
+
+def _container_command_record(*, operation, service, argv):
+    """Stable identity of the command a container runs, never host-resolved."""
+    argv = [str(item) for item in argv]
+    payload = json.dumps(
+        {"operation": str(operation), "service": str(service), "argv": argv},
+        ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return {"operation": str(operation), "service": str(service), "argv": argv,
+            "argv_sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest()}
+
+
+def _local_recipe_decision(argv, project):
+    """Return ``(recipe, host_indices, problems, container_command)``.
+
+    A ``docker compose run|exec`` argv names exactly one host executable, the
+    Docker CLI at index 0.  Its inner argv is a container command: it gets the
+    same argument-aware recipe classification but is recorded verbatim as
+    ``container_command`` instead of being resolved on the host check PATH.
+    """
+    recipe, indices, problems = _local_recipe_scan(argv, project)
+    if not recipe or not recipe.startswith("docker-compose-"):
+        return recipe, indices, problems, None
+    op, service, inner, _inner_recipe, _problems = _compose_recipe_parts(
+        argv, project)
+    if not op or not service or not inner:
+        return recipe, indices, problems, None
+    return recipe, [0], problems, _container_command_record(
+        operation=op, service=service, argv=inner)
+
+
+def _container_command_problem(policy, recorded):
+    """Prove an admitted container command record was not altered.
+
+    The inner argv is compared to its own digest and to the admitted policy
+    argv.  No host resolution happens here: a container command does not
+    identify a host executable.
+    """
+    if not isinstance(recorded, dict):
+        return "container command record is malformed"
+    operation = recorded.get("operation")
+    service = recorded.get("service")
+    argv = [str(item) for item in recorded.get("argv") or []]
+    if operation not in {"run", "exec"} or not service or not argv:
+        return "container command names no operation, service or argv"
+    expected = _container_command_record(
+        operation=operation, service=service, argv=argv)
+    if recorded.get("argv_sha256") != expected["argv_sha256"]:
+        return "container command digest does not match its argv"
+    admitted_argv = [str(item) for item in policy.get("argv") or []]
+    project = (policy.get("execution_context") or {}).get("project")
+    _recipe, _indices, _problems, derived = _local_recipe_decision(
+        admitted_argv, project)
+    if derived != recorded:
+        return "container command does not match the admitted argv"
+    return None
 
 
 def verification_command_policy(cmd, cfg=None, project=None, state=None):
@@ -8844,7 +8933,8 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
                 ".cjs", ".ts", ".rb", ".pl", ".php", ".ps1", ".bat", ".cmd"}:
             arbitrary_script = True
     hard_denial = _hard_deny_decision(argv)
-    recipe, recipe_indices, recipe_problems = _local_recipe_decision(argv, project)
+    recipe, recipe_indices, recipe_problems, container_command = (
+        _local_recipe_decision(argv, project))
     policy_path = _policy_environment_path()
     indices = sorted({index for index in (recipe_indices or [0])
                       if 0 <= index < len(argv)})
@@ -8945,6 +9035,7 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
             "arbitrary_script": bool(arbitrary_script), "env_wrapper": bool(env_wrapper),
             "malformed": bool(malformed),
             "recipe": recipe,
+            "container_command": container_command,
             "hard_denied": bool(hard_denial),
             "executables": executable_identities,
             "execution_context": {
@@ -8992,6 +9083,16 @@ def revalidate_command_policy(policy):
             raise RuntimeError(
                 "Verification executable identity changed between admission "
                 f"and spawn: {requested!r}")
+    # A container command is not a host executable: re-prove the recorded
+    # identity against its own argv and the admitted policy, without resolving
+    # any inner token on the host PATH.
+    container = policy.get("container_command")
+    if container is not None:
+        problem = _container_command_problem(policy, container)
+        if problem:
+            raise RuntimeError(
+                "Verification container command changed between admission and "
+                f"spawn: {problem}")
     return True
 
 
@@ -15940,7 +16041,7 @@ def _translate_compose_exec(args, container_id, docker_bin):
 
 
 def _docker_execution_record(*, binary, env, context, target, plan_argv, argv,
-                             mount):
+                             mount, container_command=None):
     """One admitted record of what will actually execute and be observed."""
     return {
         "binary": str(binary),
@@ -15950,6 +16051,8 @@ def _docker_execution_record(*, binary, env, context, target, plan_argv, argv,
         "plan_argv": [str(item) for item in plan_argv],
         "argv": [str(item) for item in argv],
         "mount": dict(mount or {}),
+        "container_command": (dict(container_command)
+                              if container_command is not None else None),
     }
 
 
@@ -16004,6 +16107,29 @@ def _execution_record_problem(proof, plan_argv):
             return ("Compose execution target is not bound to the attempt label")
         if str(target.get("label")) not in argv:
             return "Compose execution argv does not carry the attempt label"
+    container = execution.get("container_command")
+    if container is None:
+        if proof.get("binding_version", 1) >= 2:
+            return "Compose execution record names no container command"
+    elif not isinstance(container, dict):
+        return "Compose execution record container command is malformed"
+    else:
+        inner = [str(item) for item in container.get("argv") or []]
+        expected = _container_command_record(
+            operation=container.get("operation"),
+            service=container.get("service"), argv=inner)
+        if not inner or container.get("argv_sha256") != expected["argv_sha256"]:
+            return ("Compose execution record container command digest does "
+                    "not match its argv")
+        if container.get("operation") != operation:
+            return ("Compose execution container command operation disagrees "
+                    "with the attested operation")
+        if container.get("service") != proof.get("service"):
+            return ("Compose execution container command service disagrees "
+                    "with the attested service")
+        if argv[-len(inner):] != inner:
+            return ("Compose execution argv does not carry the admitted "
+                    "container command")
     mount = execution.get("mount") or {}
     source_mount = proof.get("source_mount") or {}
     if source_mount and mount.get("source") != source_mount.get("source"):
@@ -16511,6 +16637,14 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
             break
     if not service:
         raise RuntimeError("Cannot determine compose service from command")
+    parts_op, parts_service, inner_argv, _inner_recipe, _parts_problems = (
+        _compose_recipe_parts(cmd, project))
+    if parts_op != op or parts_service != service or not inner_argv:
+        raise RuntimeError(
+            "Cannot identify the container command of the Compose "
+            "verification argv; refusing unattested Docker evidence")
+    container_command = _container_command_record(
+        operation=op, service=service, argv=inner_argv)
     if op == "run" and "--rm" not in args:
         option_roles.setdefault("--rm", "not_requested")
     for item in prefix:
@@ -16663,7 +16797,8 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
         context=compose_project,
         target=({"kind": "container", "id": container_id}
                 if op == "exec" else {"kind": "run", "label": attempt_label}),
-        plan_argv=cmd, argv=executed_argv, mount=source_mount)
+        plan_argv=cmd, argv=executed_argv, mount=source_mount,
+        container_command=container_command)
     return {"kind": f"compose-{op}", "attested": attested,
             "pending_container_binding": op == "run",
             "binding_version": binding_version,
@@ -16801,6 +16936,20 @@ def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
             raise RuntimeError(
                 "Docker admission produced no executable argv for the resolved "
                 "docker binary; the check was not started.")
+        container = execution.get("container_command")
+        policy_container = (admitted.get("container_command")
+                            if isinstance(admitted, dict) else None)
+        if policy_container is not None:
+            if container != policy_container:
+                raise RuntimeError(
+                    "Docker admission's recorded container command disagrees "
+                    "with the inner argv about to run; the check was not "
+                    "started.")
+        inner = [str(item) for item in (container or {}).get("argv") or []]
+        if inner and [str(item) for item in executed[-len(inner):]] != inner:
+            raise RuntimeError(
+                "Docker execution argv does not carry the admitted container "
+                "command; the check was not started.")
         return proof, executed
     return proof, argv
 
