@@ -68,13 +68,18 @@ COMPILATION / WHITESPACE
   git diff --check 564ce71..HEAD: clean, exit 0
   raw logs: logs/compile.log, logs/diff-check.log
 
-RETAINED DIAGNOSTIC LOGS
-  logs/focused.log, logs/restored-modules.log and logs/parallel-attempt.log
-  were captured on the byte-identical scripts/tests tree at 9960218 before the
-  correction-03 production changes. Their modules are all included in the
-  571-test gate above on the final tree. The parallel attempt requested 2
-  workers and was admitted 1 (Windows host-memory headroom unavailable under
-  WSL); it is recorded as a serial fallback, not a parallel result.
+FOCUSED AND BOUNDED-PARALLEL CHECKS (final tree)
+  test_v121_parallel_writers + ProgressOrderingTests + the 7 deterministic
+  fallback cases: 33 tests in 116.379s, OK, exit 0, wall 116.95s
+    raw log: logs/focused.log
+  test_parallel_test_runner + test_structured_output_schemas:
+    55 tests in 6.874s, OK, exit 0
+    raw log: logs/restored-modules.log
+  python3 scripts/run_tests_parallel.py --parallel     --module test_v121_parallel_writers --timeout 900
+    requested 2 workers, admitted 1 (serial fallback: Windows host-memory
+    headroom unavailable under WSL); 25/25 accounted, 0 failures, exit 0,
+    wall 138.20s
+    raw log: logs/parallel-attempt.log
 
 CHECKSUM REPRODUCIBILITY
   The evidence bundle is verified from a clean archive of the commit:
