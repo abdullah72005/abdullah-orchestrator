@@ -430,7 +430,13 @@ class FallbackAuthorityTests(progress.ProgressFixture):
                     "classification": "subscription",
                     "route_sha256": orc.route_authorization_sha(route)}
 
-        with patch.object(orc, "route_preflight", side_effect=fake_preflight), \
+        # This fixture tests grant/route selection.  Read-only path confinement
+        # is a separate required boundary (test_b02_r01_projection_boundary and
+        # the default-suite projection tests); a Codex reviewer is deliberately
+        # admitted here so the grant assertion can reach the mocked spawn.
+        with patch.object(orc, "read_only_adapter_boundary_blocker",
+                          return_value=None), \
+                patch.object(orc, "route_preflight", side_effect=fake_preflight), \
                 patch.object(orc, "_spawn_guarded",
                              side_effect=RuntimeError("stop before launch")):
             with self.assertRaisesRegex(RuntimeError, "stop before launch"):
@@ -638,7 +644,11 @@ class FallbackAuthorityTests(progress.ProgressFixture):
                         "classification": "api",
                         "route_sha256": orc.route_authorization_sha(route)}
 
-            with patch.object(orc, "_opencode_validated_dialect",
+            # Grant/route fixture only; confinement is covered by the required
+            # projection boundary suite.
+            with patch.object(orc, "read_only_adapter_boundary_blocker",
+                              return_value=None), \
+                    patch.object(orc, "_opencode_validated_dialect",
                               return_value={"dialect": None}), \
                     patch.object(orc, "_route_identity_recheck",
                                  return_value=None), \
@@ -659,6 +669,13 @@ class FallbackAuthorityTests(progress.ProgressFixture):
                               (caller is primary, captured))
 
     def test_saved_worker_approval_requires_an_authoritative_slot(self):
+        # The subject is the worker fallback slot, not read-only confinement.
+        # Codex is admitted so resume/stage reach the grant decision; the
+        # confinement refusal has its own required regressions.
+        boundary = patch.object(orc, "read_only_adapter_boundary_blocker",
+                                return_value=None)
+        boundary.start()
+        self.addCleanup(boundary.stop)
         primary = {"provider": "codex", "model": "fixture-review-primary",
                    "effort": "low", "billing": "subscription"}
         saved = {"provider": "codex", "model": "fixture-review-fallback",
