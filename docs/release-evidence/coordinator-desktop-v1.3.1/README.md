@@ -235,17 +235,17 @@ Confirm your real `~/.local/state/abdullah-orchestrator`, normal config and
 
 ## Recorded CLI validation of this fixture
 
-Both scenarios were run at `2fb43ca` through `codex exec` (Codex CLI
+Both scenarios were run at `26b4691` through `codex exec` (Codex CLI
 `0.169.1`) with the fake worker released by an operator stand-in. Sanitized
 tool-result traces are `scenario-a-trace.json` and `scenario-b-trace.json`.
 
-- **A** — run `20261203T044955-dedb3073`, attempt `0e767c2ca7434dfb`:
-  implement blocked 17.9 s in the foreground → verify → review → accept; one
-  Implementer job `implementer-4434567033bf`.
-- **B** — run `20261203T050545-7d947b75`, attempt `f7b2bdf47b494d7c`: two
-  consecutive `pending: true` waits on the same attempt, then `pending: false`
-  → verify → review → accept; one Implementer job
-  `implementer-d556cf144c62`, zero replacement launches.
+- **A** — run `20261203T054502-3d5d3ca1`, attempt `7ad96165b5784cab`:
+  implement blocked 11.9 s in the foreground → verify → review → accept; one
+  Implementer job `implementer-0e8c4978d024`.
+- **B** — run `20261203T054648-b427635e`, attempt `bb761e7559004686`: two
+  consecutive `pending: true` waits on the same attempt, then the terminal
+  `pending: false` result → verify → review → accept; one Implementer job
+  `implementer-8e3faff524fb`, zero replacement launches.
 - `check_trial.py` without a Desktop trace: `supervisor_verification: PASS`,
   `desktop_acceptance: NOT_ASSESSED` (27 and 28 checks).
 
