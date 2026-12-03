@@ -60,6 +60,14 @@ the Desktop surface itself remains unverified.
   job that produced them. A prior job cannot label a current attempt, and a
   malformed optional receipt cannot suppress the matching `stage_end`. Unexplained
   exits stay unattributed.
+- Terminal ownership is one durable transition. A durable admission marker is
+  cleared by the same state save that precedes `stage_end`, so an old anchor and a
+  live supervisor PID can never resurrect a finished attempt. If the optional
+  terminal projection cannot be written and the journal rows later rotate out,
+  status and `orchestrator_wait` derive the real outcome and next action from
+  bounded state evidence; unrecoverable state surfaces
+  `terminal_source: unavailable` with `recovery_required` and stays out of the
+  live-wait path.
 
 ## [1.3.0] — 2026-12-01
 

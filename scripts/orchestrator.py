@@ -33256,13 +33256,51 @@ def _record_anchor_terminal(folder, attempt_id, event):
         return
 
 
-def _attempt_markers(folder, records):
+def _derived_terminal(started, state, force=False):
+    """A bounded, durable terminal projection when optional metadata is lost.
+
+    The anchor and a live supervisor PID are never sufficient proof that an
+    attempt is still running: the admission marker is authoritative, and if it
+    was cleared the attempt has finalized. A legacy run without the marker
+    falls back to the recorded phase. The outcome and continuation come from
+    the same durable state the supervisor uses, not from a stale anchor.
+    """
+    stage = started.get("stage")
+    phase = state.get("phase") if isinstance(state, dict) else None
+    status = state.get("status") if isinstance(state, dict) else None
+    if not force and stage and phase == stage:
+        # The workflow is still in this stage; durable ownership decides.
+        return None
+    if stage and phase:
+        return {
+            "attempt": started.get("attempt"),
+            "stage": stage,
+            "outcome": stage_outcome(status),
+            "next_action": next_action_for(state),
+            "derived_from": "state",
+            "at": now(),
+        }
+    # Corrupt or incomplete durable state: surface a typed unknown terminal so
+    # the attempt stays out of the live-wait path until an operator looks.
+    return {
+        "attempt": started.get("attempt"),
+        "stage": stage,
+        "outcome": "unknown",
+        "next_action": "orchestrator_status",
+        "derived_from": "unavailable",
+        "at": now(),
+    }
+
+
+def _attempt_markers(folder, records, state=None):
     """Newest start/end pair, paired by attempt identity when it is recorded.
 
     A compact durable attempt anchor survives heartbeat-driven journal-tail
     rotation, so a live attempt keeps its identity for the whole budget. Once
     its matching terminal is recorded, the same anchor supplies that result
-    instead of appearing live again.
+    instead of appearing live again. If the optional terminal projection was
+    lost, bounded state evidence supplies a truthful typed terminal instead of
+    trusting the old anchor.
     """
     started = ended = None
     ends = []
@@ -33291,8 +33329,16 @@ def _attempt_markers(folder, records):
     terminal = anchor.get("terminal")
     if (isinstance(terminal, dict)
             and terminal.get("attempt") == anchor.get("attempt")):
-        ended = terminal
-    return anchor, ended
+        return anchor, terminal
+    if isinstance(state, dict) and "active_attempt" in state:
+        # One durable admission marker, cleared in the same state save that
+        # precedes the authoritative end. An old anchor and a live supervisor
+        # PID are never enough on their own.
+        if state.get("active_attempt") == anchor.get("attempt"):
+            return anchor, None
+        return anchor, _derived_terminal(anchor, state, force=True)
+    # A pre-marker run: the recorded phase is the only bounded corroboration.
+    return anchor, _derived_terminal(anchor, state)
 
 
 def _attempt_ownership(record):
@@ -34681,7 +34727,7 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
 def stage_snapshot(folder, state):
     """Read-only progress for the most recent stage attempt in a run."""
     records = journal_tail_bounded(folder, 200)
-    started, ended = _attempt_markers(folder, records)
+    started, ended = _attempt_markers(folder, records, state)
     attempt = (started or {}).get("attempt")
     milestone = None
     milestone_source = None
@@ -34767,6 +34813,15 @@ def stage_snapshot(folder, state):
                                       started=started, job=attempt_job)
     next_phase = next_preview.get("phase")
     current_action = next_action_for(state, attempt_owner=attempt_owner)
+    derived_from = (ended or {}).get("derived_from") if ended else None
+    terminal_source = None
+    if ended is not None:
+        terminal_source = ("unavailable" if derived_from == "unavailable"
+                           else "state" if derived_from == "state" else "journal")
+    if derived_from == "unavailable":
+        # Typed recovery: never present an unrecoverable attempt as live and
+        # never let the caller keep waiting on it.
+        current_action = "orchestrator_status"
     final_allowed = final_answer_allowed(state, current_action, active=active)
     outcome = (ended or {}).get("outcome")
     launch = launch_view(state, started=started, ended=ended, job=attempt_job,
@@ -34857,6 +34912,8 @@ def stage_snapshot(folder, state):
             and elapsed >= PROGRESS_LONG_RUNNING_SECONDS else None),
         "informational_only": True,
         "outcome": _safe_progress_text(outcome, 40),
+        "terminal_source": terminal_source,
+        "recovery_required": derived_from == "unavailable",
         "last_stop": state.get("last_stop"),
         # Structured supervisor actions stay complete for stage/status
         # consumers; display surfaces apply their own length bound.
@@ -35603,6 +35660,16 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             atomic_json(folder / ACTIVE_ATTEMPT_FILE, started)
         except (OSError, ValueError):
             pass
+        try:
+            # One durable admission marker. It is cleared by the finalization
+            # save that precedes the authoritative stage_end, so a stale anchor
+            # and a live supervisor PID can never vouch for a finished attempt.
+            state["active_attempt"] = attempt_id
+            save(folder, state)
+        except (OSError, ValueError):
+            # The legacy phase corroboration still applies; never abort an
+            # admitted attempt because the optional marker could not be saved.
+            pass
         journal_event(folder, state, "stage_start", stage=stage, role=role,
                       agent_label=started["agent_label"], task=task,
                       progress_task=started["progress_task"],
@@ -35683,6 +35750,10 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
                                       stop_receipt))
             if stop is not None:
                 state["last_stop"] = stop
+            if state.get("active_attempt") == attempt_id:
+                # Same durable transition as the completion: after this save the
+                # attempt can no longer be presented as live by any reader.
+                state["active_attempt"] = None
             if conflict is None and crash is None:
                 save(folder, state)
             end_event = journal_event(folder, state, "stage_end", stage=stage, role=role,

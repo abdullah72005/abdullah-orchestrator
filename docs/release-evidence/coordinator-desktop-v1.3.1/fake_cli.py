@@ -75,7 +75,7 @@ if role == "implementer":
         "part": {"type": "reasoning"},
     }), flush=True)
     release = pathlib.Path(os.environ["FAKE_RELEASE"])
-    until = time.monotonic() + float(os.environ.get("FAKE_HOLD_SECONDS", "60"))
+    until = time.monotonic() + float(os.environ.get("FAKE_HOLD_SECONDS", "600"))
     while not release.exists():
         if time.monotonic() >= until:
             break

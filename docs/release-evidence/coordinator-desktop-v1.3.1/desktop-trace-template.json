@@ -1,0 +1,34 @@
+{
+  "_instructions": [
+    "Copy this file to <fixture root>/desktop-trace.json and fill every value from the actual Desktop run.",
+    "Do not copy values from the CLI runs; they are a different host.",
+    "Scenario A: keep every host yield of the original foreground call inside turn 1. If the Desktop path genuinely blocks, leave ordered_waits empty and set blocking_foreground_owned_through_completion true. A turn that ended before completion fails A.",
+    "Scenario B: ordered_waits are orchestrator_wait results; at least two pending:true entries must target the same attempt_id. Turn boundaries may be recorded when the Desktop host ends a turn.",
+    "turns[].final_answer must be true only for the single final assistant answer after acceptance."
+  ],
+  "host": "codex-desktop",
+  "host_version": "",
+  "source_revision": "",
+  "run_id": "",
+  "scenario": "A",
+  "mcp_tool_path": "",
+  "turns": [
+    {
+      "index": 1,
+      "ended_before_completion": false,
+      "final_answer": false,
+      "notes": ""
+    }
+  ],
+  "ordered_waits": [],
+  "blocking_foreground_owned_through_completion": null,
+  "implementer_launches": 1,
+  "replacement_launches": 0,
+  "premature_final_answer": false,
+  "user_messages": 0,
+  "result": {
+    "accepted": true,
+    "next_action": "none",
+    "final_allowed": true
+  }
+}

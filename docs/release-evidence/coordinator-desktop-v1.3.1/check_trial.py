@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Check supervisor-side evidence for a completed desktop coordinator trial.
+"""Check a desktop coordinator trial.
 
-This cannot see the Desktop chat transcript, so it verifies everything the
-supervisor owns: one Implementer launch, one start/end per stage, the saved
-final state and (for Scenario B) that the reattached attempt is the one that
-finished. Pass ``--transcript`` to also count recorded orchestrator_wait
-results.
+Two independent verdicts are printed:
+
+* ``supervisor_verification`` — facts the supervisor owns (one Implementer
+  launch, one start/end per stage, accepted final state).
+* ``desktop_acceptance`` — the operator-recorded Desktop trace. It stays
+  ``NOT_ASSESSED`` until ``--desktop-trace`` is supplied; supervisor success is
+  not Desktop acceptance.
 """
 from __future__ import annotations
 
@@ -37,10 +39,91 @@ def _journal(folder):
     return events
 
 
+def _desktop_checks(trace, summary, run_ids):
+    checks = []
+
+    def check(name, ok, detail=""):
+        checks.append({"check": name, "ok": bool(ok), "detail": detail})
+
+    if not isinstance(trace, dict):
+        check("trace is a JSON object", False)
+        return checks
+    host = str(trace.get("host") or "")
+    check("trace records an actual Desktop host",
+          bool(host) and "cli" not in host.lower(), host)
+    check("trace records the tool path",
+          bool(trace.get("mcp_tool_path")), str(trace.get("mcp_tool_path"))[:120])
+    check("trace scenario matches the fixture",
+          trace.get("scenario") == summary.get("scenario"),
+          "%r vs %r" % (trace.get("scenario"), summary.get("scenario")))
+    check("trace run matches a supervisor run",
+          trace.get("run_id") in run_ids, str(trace.get("run_id")))
+    expected_source = summary.get("source_revision")
+    check("trace records the exact source revision",
+          bool(trace.get("source_revision"))
+          and (not expected_source
+               or trace["source_revision"] == expected_source),
+          "%r vs %r" % (trace.get("source_revision"), expected_source))
+    result = trace.get("result") if isinstance(trace.get("result"), dict) else {}
+    check("trace records the accepted result",
+          result.get("accepted") is True
+          and result.get("next_action") == "none"
+          and result.get("final_allowed") is True, json.dumps(result))
+    check("trace records no premature final answer",
+          trace.get("premature_final_answer") is False,
+          str(trace.get("premature_final_answer")))
+    check("trace records exactly one Implementer launch",
+          trace.get("implementer_launches") == 1,
+          str(trace.get("implementer_launches")))
+    check("trace records zero replacement launches",
+          trace.get("replacement_launches") == 0,
+          str(trace.get("replacement_launches")))
+    turns = trace.get("turns") if isinstance(trace.get("turns"), list) else []
+    check("trace records turn boundaries", bool(turns), str(len(turns)))
+    check("trace records one final answer in the last turn",
+          bool(turns)
+          and sum(1 for turn in turns if turn.get("final_answer") is True) == 1
+          and turns[-1].get("final_answer") is True, str(len(turns)))
+
+    waits = trace.get("ordered_waits") if isinstance(
+        trace.get("ordered_waits"), list) else []
+    if summary.get("scenario") == "A":
+        check("A never ended the original turn early",
+              bool(turns)
+              and not any(turn.get("ended_before_completion") is True
+                          for turn in turns))
+        if waits:
+            check("A kept every yield inside the original turn",
+                  all(wait.get("turn") == 1 for wait in waits),
+                  ", ".join(str(wait.get("turn")) for wait in waits))
+        else:
+            check("A records the supported blocking foreground path",
+                  trace.get("blocking_foreground_owned_through_completion")
+                  is True)
+    else:
+        attempt = summary.get("attempt_id")
+        pending = [wait for wait in waits
+                   if wait.get("pending") is True
+                   and (attempt is None or wait.get("attempt_id") == attempt)]
+        check("B records repeated pending waits on the exact attempt",
+              len(pending) >= 2, str(len(pending)))
+        check("B waits never target another attempt",
+              bool(waits) and all(attempt is None
+                                  or wait.get("attempt_id") == attempt
+                                  for wait in waits),
+              str(len(waits)))
+        check("B records no final answer while pending",
+              trace.get("premature_final_answer") is False)
+    return checks
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
-    parser.add_argument("--transcript")
+    parser.add_argument("--desktop-trace",
+                        help="Operator-recorded Desktop turn/result trace")
+    parser.add_argument("--transcript",
+                        help="Optional raw chat transcript (supplementary)")
     options = parser.parse_args()
     root = Path(options.root).expanduser().resolve()
     summary = {}
@@ -61,8 +144,8 @@ def main():
         checks.append({"check": name, "ok": bool(ok), "detail": detail})
 
     run_dirs = sorted(path for path in (root / "state").glob("*") if path.is_dir())
-    check("one or more completed runs exist", bool(run_dirs),
-          ", ".join(path.name for path in run_dirs))
+    run_ids = [path.name for path in run_dirs]
+    check("one or more completed runs exist", bool(run_dirs), ", ".join(run_ids))
     for folder in run_dirs:
         run_id = folder.name
         snapshot = orc.status_run(run_id)
@@ -121,21 +204,37 @@ def main():
         waits = re.findall(r"orchestrator_wait", text)
         pending = re.findall(r'pending\\?"\s*:\s*true', text)
         if summary.get("scenario") == "B":
-            check("transcript records orchestrator_wait", len(waits) >= 1,
+            check("transcript mentions orchestrator_wait", len(waits) >= 1,
                   str(len(waits)))
-            check("transcript records repeated pending waits", len(pending) >= 2,
+            check("transcript mentions a pending wait", len(pending) >= 1,
                   str(len(pending)))
 
-    failed = [item for item in checks if not item["ok"]]
+    supervisor_failed = [item for item in checks if not item["ok"]]
+    desktop_checks = []
+    desktop_result = "NOT_ASSESSED"
+    if options.desktop_trace:
+        trace = json.loads(Path(options.desktop_trace).expanduser().read_text())
+        desktop_checks = _desktop_checks(trace, summary, run_ids)
+        desktop_result = ("PASS" if all(item["ok"] for item in desktop_checks)
+                          else "FAIL")
+    desktop_failed = [item for item in desktop_checks if not item["ok"]]
+
     print(json.dumps({
         "root": str(root),
         "scenario": summary.get("scenario"),
-        "run_ids": [path.name for path in run_dirs],
+        "run_ids": run_ids,
+        "source_revision": summary.get("source_revision"),
+        "supervisor_verification": ("PASS" if not supervisor_failed else "FAIL"),
+        "desktop_acceptance": desktop_result,
         "checks": checks,
-        "result": "PASS" if not failed else "FAIL",
-        "failed": len(failed),
+        "desktop_checks": desktop_checks,
+        "failed": {"supervisor": len(supervisor_failed),
+                   "desktop": len(desktop_failed)},
+        "note": ("Supervisor success is not Desktop acceptance. Supply "
+                 "--desktop-trace from the operator run to assess the UI gate."
+                 if desktop_result == "NOT_ASSESSED" else ""),
     }, indent=2))
-    return 0 if not failed else 1
+    return 0 if not supervisor_failed and not desktop_failed else 1
 
 
 if __name__ == "__main__":

@@ -72,6 +72,13 @@ must not be redispatched; `orchestrator_reconcile` keeps every explicit
 uncertainty; `orchestrator_resume`, `orchestrator_consult` and `operator:` actions
 remain human or consultation gates.
 
+`stage_progress.terminal_source` says where a finished projection came from:
+`journal` (authoritative end record), `state` (bounded recovery after journal
+rotation), or `unavailable`. `recovery_required: true` accompanies
+`terminal_source: unavailable` and `outcome: unknown`; that attempt is never
+presented as live, and `next_action` is `orchestrator_status` until an operator
+inspects the run.
+
 ### Status line (additive, `orchestrator_status`)
 `status_line` is deterministic, read-only and bounded. It is built from the
 current attempt snapshot, the route persisted on the attempt's matching

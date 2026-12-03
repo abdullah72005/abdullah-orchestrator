@@ -34,6 +34,7 @@ class LongRunningActivityTests(unittest.TestCase):
                "session_id": "ses-long",
                "route": {"provider": "opencode"}}
         self.state["active_job"] = job
+        self.state["active_attempt"] = attempt
         orc.atomic_json(self.rundir / orc.ACTIVE_ATTEMPT_FILE, {
             "attempt": attempt, "stage": "implement", "role": "implementer",
             "agent_label": "Implementer", "task": "write code",
@@ -316,6 +317,102 @@ class LongRunningActivityTests(unittest.TestCase):
         newest = orc.stage_snapshot(self.rundir, self.state)
         self.assertEqual(newest["attempt_id"], "attempt-verify-new")
         self.assertTrue(newest["active"])
+
+    def test_failed_terminal_write_cannot_resurrect_completed_attempt(self):
+        self.state["phase"] = "plan"
+        orc.save(self.rundir, self.state)
+        original_atomic = orc.atomic_json
+        failed = {"used": False}
+
+        def flaky_atomic(path, value):
+            if (not failed["used"]
+                    and str(path).endswith(orc.ACTIVE_ATTEMPT_FILE)
+                    and isinstance(value, dict) and "terminal" in value):
+                failed["used"] = True
+                raise OSError("synthetic terminal projection failure")
+            return original_atomic(path, value)
+
+        def finish_after_pressure(folder, state, cfg, deadline=None):
+            # The real admitted attempt survives 180 simulated minutes, then
+            # finishes normally and advances the workflow.
+            admitted = orc.read_json(folder / orc.ACTIVE_ATTEMPT_FILE)["attempt"]
+            for bucket in range(180 * 2):
+                orc._coalesced_heartbeat(folder, state, admitted, bucket * 30)
+            state["phase"] = "implement"
+            orc.save(folder, state)
+
+        with patch.object(orc, "advance", side_effect=finish_after_pressure), \
+                patch.object(orc, "atomic_json", side_effect=flaky_atomic):
+            result = orc.stage_run("test-run00")
+        self.assertTrue(failed["used"], "terminal projection failure not exercised")
+        self.assertEqual(result["stage"], "plan")
+        self.assertEqual(result["outcome"], "complete")
+
+        events = orc.journal_tail_bounded(self.rundir, 200)
+        starts = [event for event in events if event.get("event") == "stage_start"]
+        self.assertEqual(len(starts), 0,
+                         "fixture did not rotate stage_start out of the tail")
+        anchor = orc.read_json(self.rundir / orc.ACTIVE_ATTEMPT_FILE)
+        attempt = anchor["attempt"]
+        self.assertNotIn("terminal", anchor)
+        state = orc.read_json(self.rundir / "state.json")
+        snapshot = orc.stage_snapshot(self.rundir, state)
+        self.assertEqual(snapshot["attempt_id"], attempt)
+        self.assertFalse(snapshot["active"])
+        self.assertEqual(snapshot["outcome"], "complete")
+        self.assertEqual(snapshot["terminal_source"], "journal")
+        self.assertEqual(snapshot["next_action"], "orchestrator_stage")
+
+        # Both the start and the authoritative end leave the bounded tail.
+        for index in range(210):
+            orc.journal_event(self.rundir, self.state, "stage_activity",
+                              attempt="attempt-unrelated",
+                              activity="worker reasoning")
+        recent = orc.journal_tail_bounded(self.rundir, 200)
+        self.assertFalse([event for event in recent
+                          if event.get("event") == "stage_end"],
+                         "fixture did not rotate stage_end out of the tail")
+
+        state = orc.read_json(self.rundir / "state.json")
+        recovered = orc.stage_snapshot(self.rundir, state)
+        self.assertEqual(recovered["attempt_id"], attempt)
+        self.assertFalse(recovered["active"])
+        self.assertEqual(recovered["outcome"], "complete")
+        self.assertEqual(recovered["terminal_source"], "state")
+        self.assertFalse(recovered["recovery_required"])
+        self.assertEqual(recovered["next_action"], "orchestrator_stage")
+        self.assertEqual(recovered["ownership"], "complete")
+
+        waited = orc.wait_run("test-run00", attempt_id=attempt,
+                              timeout_seconds=0.1)
+        self.assertFalse(waited["pending"])
+        self.assertFalse(waited["timed_out"])
+        self.assertEqual(waited["outcome"], "complete")
+        self.assertEqual(waited["next_action"], "orchestrator_stage")
+
+        # The authoritative journal record itself is never rewritten or lost.
+        journal = [json.loads(line) for line
+                   in (self.rundir / orc.JOURNAL_FILE).read_text().splitlines()]
+        ends = [event for event in journal
+                if event.get("event") == "stage_end"
+                and event.get("attempt") == attempt]
+        self.assertEqual(len(ends), 1)
+        self.assertEqual(ends[0]["outcome"], "complete")
+
+    def test_unrecoverable_anchor_is_typed_and_not_live(self):
+        attempt, job, job_dir = self.start_attempt()
+        for bucket in range(210):
+            orc._coalesced_heartbeat(self.rundir, self.state, attempt, bucket * 30)
+        # Durable state lost the phase that could prove completion.
+        state = {"id": "test-run00", "status": "running"}
+        snapshot = orc.stage_snapshot(self.rundir, state)
+        self.assertEqual(snapshot["attempt_id"], attempt)
+        self.assertFalse(snapshot["active"])
+        self.assertEqual(snapshot["outcome"], "unknown")
+        self.assertEqual(snapshot["terminal_source"], "unavailable")
+        self.assertTrue(snapshot["recovery_required"])
+        self.assertEqual(snapshot["next_action"], "orchestrator_status")
+        self.assertFalse(snapshot["final_allowed"])
 
     def test_malformed_stop_receipt_cannot_skip_stage_end(self):
         orc.save(self.rundir, self.state)
