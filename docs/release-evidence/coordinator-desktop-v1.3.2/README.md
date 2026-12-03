@@ -73,14 +73,17 @@ evidence**, not an A pass. Record it under `recovery.mode:
    one `calls[]` entry with the visible announcement and outcome, and for
    verification include `check_progress` and `model_active: false`.
 
-5. Run the v1.3.2 verifier:
+5. Run the unchanged supervisor verifier, then the v1.3.2 Desktop verifier:
 
    ```bash
+   python3 docs/release-evidence/coordinator-desktop-v1.3.1/check_trial.py \
+     --root <ROOT>
    python3 docs/release-evidence/coordinator-desktop-v1.3.2/check_trial.py \
      --root <ROOT> --desktop-trace <ROOT>/desktop-trace.json
    ```
 
-   PASS requires every check. Save the JSON output, the Desktop build/version,
+   The first command supplies the supervisor verdict; the second supplies
+   `desktop_acceptance`. Both must pass. Save the JSON output, the Desktop build/version,
    the tested commit and tree, and the trace beside this README.
 
 6. Remove the trial registration block and restart Desktop. Never point the

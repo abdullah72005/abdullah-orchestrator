@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Check a v1.3.2 Windows Codex Desktop coordinator trial.
+"""Check the v1.3.2 operator-recorded Windows Codex Desktop trace.
 
-Supervisor facts and the operator-recorded Desktop trace remain separate
-verdicts.  This verifier extends the v1.3.1 gate with visible per-stage
-announcements/outcomes, verification check progress, bounded replay identity,
-Reviewer-reset recovery, and negative launch/acceptance checks.
+Run the unchanged v1.3.1 supervisor verifier for supervisor facts; this verifier
+extends the desktop gate with visible per-stage announcements/outcomes,
+verification check progress, bounded replay identity, Reviewer-reset recovery,
+and negative launch/acceptance checks.  Without a trace it reports
+NOT_ASSESSED rather than inferring Desktop acceptance.
 """
 from __future__ import annotations
 
@@ -191,12 +192,19 @@ def _checks(trace, summary, run_ids):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
-    parser.add_argument("--desktop-trace", required=True)
+    parser.add_argument("--desktop-trace")
     options = parser.parse_args()
     root = Path(options.root).expanduser().resolve()
     summary = {}
     if (root / "summary.json").exists():
         summary = json.loads((root / "summary.json").read_text())
+    if not options.desktop_trace:
+        print(json.dumps({
+            "root": str(root), "scenario": summary.get("scenario"),
+            "desktop_acceptance": "NOT_ASSESSED", "checks": [], "failed": 0,
+            "note": "Supply --desktop-trace from the actual Desktop run.",
+        }, indent=2))
+        return 0
     run_ids = [path.name for path in (root / "state").glob("*") if path.is_dir()]
     trace = json.loads(Path(options.desktop_trace).expanduser().read_text())
     checks = _checks(trace, summary, run_ids)
