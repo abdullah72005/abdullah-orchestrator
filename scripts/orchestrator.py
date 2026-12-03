@@ -38982,16 +38982,19 @@ def _recovery_classification_body(state, *, attempt_owner=None):
             return {"class": "human_authorization", "bounded": True,
                     "next_action": "operator:authorize-route",
                     "reason": reason or "Sensitive authorization is required"}
+        # A legacy prose-only authorization state has no typed gate record.
+        # Preserve that genuine stopping condition; the generic legacy
+        # reconcile sentence does not contain these tokens.
+        if "authorization" in reason.casefold() or "grant" in reason.casefold():
+            return {"class": "human_authorization", "bounded": True,
+                    "next_action": "operator:authorize-route",
+                    "reason": reason or "Sensitive authorization is required"}
         if (typed.get("class") == "retry_stage"
                 or typed.get("reason_code") in {"transient_error",
                                                 "retry_transient"}):
             return {"class": "resume", "bounded": True,
                     "next_action": "orchestrator_resume",
                     "reason": reason or "A supported recoverable state; resume without asking"}
-        if "authorization" in reason.casefold() or "grant" in reason.casefold():
-            return {"class": "human_authorization", "bounded": True,
-                    "next_action": "operator:authorize-route",
-                    "reason": reason or "Sensitive authorization is required"}
         return {"class": "resume", "bounded": True,
                 "next_action": "orchestrator_resume",
                 "reason": reason or "A supported recoverable state; resume without asking"}
