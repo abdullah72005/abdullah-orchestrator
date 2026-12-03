@@ -217,8 +217,21 @@ Confirm your real `~/.local/state/abdullah-orchestrator`, normal config and
 
 ## Recorded CLI validation of this fixture
 
-<!-- CLI_RESULTS -->
+Both scenarios were run at `2fb43ca` through `codex exec` (Codex CLI
+`0.169.1`) with the fake worker released by an operator stand-in. Sanitized
+tool-result traces are `scenario-a-trace.json` and `scenario-b-trace.json`.
 
-These confirm the fixture, prompts and verifier on the CLI host only. They are
-**not** Desktop acceptance; the Desktop, in-app Stop and fresh-thread recovery
-gate remains open.
+- **A** — run `20261203T044955-dedb3073`, attempt `0e767c2ca7434dfb`:
+  implement blocked 17.9 s in the foreground → verify → review → accept; one
+  Implementer job `implementer-4434567033bf`.
+- **B** — run `20261203T050545-7d947b75`, attempt `f7b2bdf47b494d7c`: two
+  consecutive `pending: true` waits on the same attempt, then `pending: false`
+  → verify → review → accept; one Implementer job
+  `implementer-d556cf144c62`, zero replacement launches.
+- `check_trial.py` without a Desktop trace: `supervisor_verification: PASS`,
+  `desktop_acceptance: NOT_ASSESSED` (27 and 28 checks).
+
+These confirm the fixture, prompts, release control and verifier on the CLI
+host only. The CLI host cannot produce Desktop turn boundaries or host yields,
+so these are **not** Desktop acceptance; the Desktop, in-app Stop and
+fresh-thread recovery gate remains open.

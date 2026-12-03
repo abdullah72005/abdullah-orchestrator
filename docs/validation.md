@@ -202,7 +202,7 @@ substitute source of authorization.
 ## 1b. v1.3.1 coordinator trial
 
 A disposable Codex CLI `0.169.1` coordinator trial exercised the real MCP tools
-with fake workers at revisions `175726a`, `898d2c1` and the correction-04 head.
+with fake workers at revisions `175726a`, `898d2c1` and `2fb43ca`.
 Scenario A kept the original foreground Implementer call active until its result
 and then advanced through verify/review/accept with one Implementer job. Scenario
 B reattached by run ID and attempt ID, received repeated `orchestrator_wait`
