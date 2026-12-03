@@ -4,16 +4,17 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [1.3.1] — 2026-12-02
+## [1.3.1] — 2026-12-03
 
-**Local candidate; not tagged or published.** The public product version is
-`1.3.1`. Internal identifiers are unchanged: supervisor protocol `3.1.0`,
+**Release tag `v1.3.1`.** The public product version is `1.3.1`. Internal
+identifiers are unchanged: supervisor protocol `3.1.0`,
 state/config schema `3`, worker report contract `2` and verification evidence
 `2`. Sanitized Codex CLI coordinator evidence is recorded in
 [docs/release-evidence/coordinator-pending-v1.3.1/README.md](docs/release-evidence/coordinator-pending-v1.3.1/README.md).
 A disposable Windows Desktop fixture and its operator steps are in
-[docs/release-evidence/coordinator-desktop-v1.3.1/README.md](docs/release-evidence/coordinator-desktop-v1.3.1/README.md);
-the Desktop surface itself remains unverified.
+[docs/release-evidence/coordinator-desktop-v1.3.1/README.md](docs/release-evidence/coordinator-desktop-v1.3.1/README.md).
+Windows Desktop trials were skipped for this release. Same-turn continuation on
+that host remains unverified.
 
 ### Migration safety
 
@@ -1121,7 +1122,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.1...main
+[1.3.1]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.1
 [1.3.0]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3
 [1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...v1.3
 [1.2.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4

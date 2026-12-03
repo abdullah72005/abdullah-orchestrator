@@ -66,7 +66,7 @@ schema ordering.
 | `final-audit-baseline`, `final-hardening-checkpoint` | Internal checkpoints | Preserved; never moved |
 | **`v1.0.0`** | **First public release** | Immutable release tag |
 | **`v1.3`** | **QA remediation: consent, retry budgets, custody, verification proof, transport and reporting** | Release tag and GitHub Release published |
-| `v1.3.1` | Migration route proof, controlling-turn continuity and long-running activity evidence | Local candidate; not tagged or published |
+| `v1.3.1` | Migration route proof, controlling-turn continuity and long-running activity evidence | Public patch release |
 | `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
 | `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
 | `v1.2.3` | Bounded Reviewer handoffs and quiet-Implementer observation | Previous release tag and GitHub Release published |
@@ -80,11 +80,10 @@ must be corrected, publish a new patch tag rather than rewriting an existing one
 
 ## Migrating to 1.3.1
 
-The `1.3.1` public version is a local patch candidate. It does not change the
-supervisor protocol `3.1.0`, state/config schema `3`, worker report contract `2`
-or verification evidence `2`, so no configuration rewrite or state migration is
-required. Existing `1.3.0` runs stay readable. The patch adds stricter migration
-proof for local routes, controlling-turn continuity guidance and advisory
+Version `1.3.1` keeps supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. Existing `1.3.0` runs
+stay readable without a configuration rewrite or state migration. The patch adds
+stricter migration proof for local routes, controlling-turn continuity guidance and advisory
 worker-stream activity evidence; it does not change route selection, billing
 authority or configured caps. Roll back by checking out the prior release plus
 the prior config; do not delete a run's journal or previous generation.
