@@ -399,6 +399,23 @@ class LongRunningActivityTests(unittest.TestCase):
         self.assertEqual(len(ends), 1)
         self.assertEqual(ends[0]["outcome"], "complete")
 
+    def test_legacy_anchor_without_marker_still_uses_phase(self):
+        attempt, job, job_dir = self.start_attempt()
+        for bucket in range(210):
+            orc._coalesced_heartbeat(self.rundir, self.state, attempt, bucket * 30)
+        self.assertFalse([event for event in
+                          orc.journal_tail_bounded(self.rundir, 200)
+                          if event.get("event") == "stage_start"])
+        # A pre-marker run has no active_attempt key; the recorded phase is its
+        # only bounded corroboration and must keep a genuinely live attempt live.
+        state = orc.read_json(self.rundir / "state.json")
+        state.pop("active_attempt", None)
+        state["phase"] = "implement"
+        snapshot = orc.stage_snapshot(self.rundir, state)
+        self.assertEqual(snapshot["attempt_id"], attempt)
+        self.assertTrue(snapshot["active"])
+        self.assertEqual(snapshot["next_action"], "orchestrator_status")
+
     def test_unrecoverable_anchor_is_typed_and_not_live(self):
         attempt, job, job_dir = self.start_attempt()
         for bucket in range(210):
