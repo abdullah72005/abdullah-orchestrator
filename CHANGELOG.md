@@ -4,6 +4,41 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] — 2026-12-04
+
+**Candidate tag `v1.3.2`.** The public product version is `1.3.2`. Internal
+identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema
+`3`, worker report contract `2` and verification evidence `2`.
+
+### Fixed
+
+- A proven-stopped transient Reviewer reset is described as an ordinary MCP
+  resume and retries only the Reviewer with the passing verification preserved.
+  Legacy generic reconcile copy is presented truthfully without rewriting
+  historical state; genuine operator, source, deterministic and exhausted
+  budget gates keep their behavior.
+- Review admission applies the same freshness/integrity predicate acceptance
+  uses before a Reviewer is reserved or launched. An authorized same-selection
+  Reviewer refresh that advances the authority epoch now rewinds to fresh
+  verification before review.
+- Acceptance and integration validate the complete evidence predicate before
+  the Architect is dispatched, while retaining the post-dispatch drift check.
+  This prevents a long acceptance attempt from returning to verification after
+  a paid model call.
+- Stage status reports durable verification check progress (including the
+  interval after the final check), and stage/status/wait expose an ordered,
+  identity-bound `progress` projection with announcement, activity, milestone
+  and outcome events for bounded replay and deduplication.
+
+### Evidence
+
+Supervisor and focused regressions are recorded in this candidate. The
+Windows Codex Desktop gate is **NOT_ASSESSED**: the implementer environment
+cannot drive the Desktop surface. The v1.3.2 fixture, verifier and operator
+steps are in
+[docs/release-evidence/coordinator-desktop-v1.3.2/README.md](docs/release-evidence/coordinator-desktop-v1.3.2/README.md).
+Do not treat CLI or synthetic traces as Desktop acceptance.
+
 ## [1.3.1] — 2026-12-03
 
 **Release tag `v1.3.1`.** The public product version is `1.3.1`. Internal
@@ -1122,7 +1157,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.1...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.2...main
+[1.3.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.2
 [1.3.1]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.1
 [1.3.0]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3
 [1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...v1.3

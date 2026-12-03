@@ -7,7 +7,7 @@ description: Run or resume Abdullah's durable, quota-aware software engineering 
 
 One interactive conversation is the coordinator. The visible model (Luna Medium in Codex) talks to the user and invokes a bundled Python MCP supervisor. The supervisor owns execution state, process lifecycle, checkpoints, verification and recovery; a separate strong Architect (Sol High in Codex) makes consequential decisions. The **original** `abdullah-architect` and `abdullah-implementer` remain untouched.
 
-Public product version **1.3.1**. The internal supervisor protocol remains
+Public product version **1.3.2**. The internal supervisor protocol remains
 `3.1.0`, state/config schema `3`, and report contract `2`; a public tag never
 renumbers them. `python3 scripts/orchestrator.py version` prints all identifiers.
 See `docs/versioning.md` for upgrade and compatibility policy.
@@ -22,8 +22,9 @@ conversation.
 - The strong Architect remains a separate worker; the Python supervisor remains deterministic.
 - Every engineering stage is one visible foreground MCP invocation.
 - Before dispatch, the coordinator sends one short chat line with the worker, model and effort, task and expected output.
-- During the call, native progress appears on clients that render the supervisor's updates. This varies by client and version.
-- When the call returns, the coordinator sends one short chat line with the outcome, measured stage time from `elapsed_seconds`, and next action.
+- During the call, native progress appears on clients that render the supervisor's updates. This varies by client and version. Take announcements, activity and outcomes from the ordered `progress` object carried by stage, status and wait; never compose them from raw logs. `progress.announcement` names the role/supervisor, model and effort when relevant, task and expected output. `progress.events` carries stable `event_id` values ordered for bounded replay; deduplicate repeated reads, waits, reconnects and replay by `event_id` (run/attempt bound), not by text.
+- Verification progress is supervisor work, not a model call. Use `check_progress` (`completed`/`total`/`finished`) and the launch statement ("no model is active") so a check ordinal or completed pass is reported while it happens, including the interval after the final check.
+- When the call returns, the coordinator sends one short chat line with the outcome or verdict, its material reason, measured stage time from `elapsed_seconds`, and the saved next action. Failed and refused attempts get the same treatment; a preflight refusal says zero launches and names the reason and next actor.
 - Every transition names the acting worker or says nobody is active, the current task or outcome, measured elapsed time and the concrete next step. A pending or preflight state says the model has not launched. Verification says no model is active and gives the current safe check ordinal, never check argv. A blocked result states whether the worker launched, the durable reason code, and who acts next; a prelaunch refusal reads as zero launches with an actionable next step.
 - The coordinator proceeds to the next stage within the same conversation without asking the user to continue. Valid plans progress automatically unless the user explicitly requested a consultation.
 

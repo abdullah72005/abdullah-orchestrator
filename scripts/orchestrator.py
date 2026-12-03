@@ -141,7 +141,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.3.1"
+PRODUCT_VERSION = "1.3.2"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -21113,6 +21113,11 @@ def journal_event(run_dir, state, event, **fields):
     before a partial record can be written.
     """
     record = {"at": now(), "event": event,
+              # Stable identity for deduplicating repeated reads, waits,
+              # reconnects and replay.  Readers derive a deterministic legacy
+              # id for rows written before this field existed.
+              "event_id": uuid.uuid4().hex[:16],
+              "seq": time.time_ns(),
               "run_id": state.get("id") if isinstance(state, dict) else None,
               "phase": state.get("phase") if isinstance(state, dict) else None,
               "status": state.get("status") if isinstance(state, dict) else None,
@@ -21561,8 +21566,10 @@ def _review_plan_guard(state):
                 stale.append("plan_revision")
             if int(authority.get("amendment_epoch", -1)) != int(state.get("amendment_epoch", 0)):
                 stale.append("amendment_epoch")
-            if int(authority.get("authority_epoch", -1)) != int(state.get("authority_epoch", 0)):
-                stale.append("authority_epoch")
+            # The plan approval binding deliberately excludes the evidence
+            # authority epoch: a Reviewer refresh must not revoke an otherwise
+            # unchanged approved plan.  Verification eligibility is assessed
+            # separately against the record's own epoch.
         if stale:
             raise VerificationEvidenceRejected(
                 "Plan authority belongs to a superseded revision or amendment "
@@ -21859,6 +21866,45 @@ def review_verification_admission(run_dir, state, cfg, project, current):
             plan_revision=state.get("plan_revision", 0),
             amendment_epoch=state.get("amendment_epoch", 0),
             run_state=state)
+        # The Reviewer consumes the same record acceptance will consume.  Use
+        # the acceptance assessment now, before a model is reserved or
+        # launched, so an authority-epoch or batch/argv/policy mismatch rewinds
+        # to fresh verification instead of paying for a review of stale
+        # evidence.  Phase-specific final-marker rules stay at acceptance.
+        assessment = verification_reference_assessment(
+            run_dir, state, cfg, project, current, state.get("verification"),
+            required=[[str(item) for item in check]
+                      for check in (batch.get("checks") or [])],
+            require_final=False,
+            expected_batch_index=state.get("batch_index", 0))
+        if assessment["reasons"]:
+            dimensions = []
+            markers = (
+                ("authority/recovery epoch changed", "authority_epoch"),
+                ("batch index changed", "batch_index"),
+                ("does not belong to this run", "run_id"),
+                ("required ordered argv is not covered", "checks"),
+                ("command policy changed", "command_policy"),
+                ("containment was not clean", "containment"),
+                ("record bytes changed", "record"),
+                ("no supervisor record digest", "record"),
+                ("legacy evidence", "evidence_version"),
+            )
+            for reason in assessment["reasons"]:
+                marker = next((name for text, name in markers if text in reason),
+                              None)
+                if marker and marker not in dimensions:
+                    dimensions.append(marker)
+            raise VerificationEvidenceRejected(
+                "; ".join(assessment["reasons"]),
+                code="verification_evidence_ineligible", recoverable=True,
+                dimensions=dimensions or ["evidence"],
+                details={
+                    "evidence_version": package.get("evidence_version"),
+                    "batch": package.get("batch"),
+                    "commands": [{"argv": item.get("argv")}
+                                 for item in (package.get("commands") or [])],
+                    "record_sha256": package.get("verification_sha256")})
         return batch, package
     except VerificationEvidenceRejected as exc:
         integrity = (verification_evidence_integrity(state.get("verification"))
@@ -28037,6 +28083,30 @@ def advance(run_dir, state, cfg, deadline=None):
                 state, "Verification evidence is no longer valid: " + str(exc))
             save(run_dir, state)
             return
+        # Apply the same full acceptance predicate before any final check pass
+        # or Architect reservation.  Post-dispatch validation below remains the
+        # final drift check; this boundary prevents paying for a decision on
+        # evidence that is already ineligible (notably an advanced authority
+        # epoch after a same-selection Reviewer refresh).
+        pre_references = [verification_ref]
+        if isinstance(state.get("single_batch_verification"), dict):
+            pre_references.append(state["single_batch_verification"])
+        try:
+            validate_acceptance_references(
+                state, project, pre_references, run_dir=run_dir, cfg=cfg,
+                required=[[str(item) for item in check]
+                          for check in state["plan"]["batches"][
+                              state.get("batch_index", 0)].get("checks", [])],
+                expected_batch_index=state.get("batch_index", 0))
+        except ValueError as exc:
+            _record_invalidated_decision(
+                state, reason=str(exc), kind="acceptance-evidence",
+                job_id=state.get("last_consumed_job_id"))
+            clear_stale_acceptance(
+                state, "Acceptance evidence is not current before the "
+                "Architect: " + str(exc))
+            save(run_dir, state)
+            return
         single = state.get("single_batch_fast_path", False) and len(state["plan"]["batches"]) == 1 and not state.get("accepted_batches")
         final_evidence = None
         raw_cached_decision = cached_job_report(run_dir, state, "decision") if single else None
@@ -28239,6 +28309,25 @@ def advance(run_dir, state, cfg, deadline=None):
                 save(run_dir, state)
                 return
         references = [state["verification"]]
+        # Keep the late drift check after the Architect, but reject evidence
+        # that is already stale before reserving the integration call.
+        try:
+            validate_acceptance_references(
+                state, project, references, run_dir=run_dir, cfg=cfg,
+                required=[[str(item) for item in check]
+                          for check in combined.get("checks", [])])
+        except ValueError as exc:
+            _record_invalidated_decision(
+                state, reason=str(exc), kind="integration-evidence",
+                job_id=state.get("last_consumed_job_id"))
+            state["check_progress"] = None
+            state["verification"] = None
+            state["final_verdict"] = None
+            state["pause_reason"] = (
+                "Integration verification/decision became stale before the "
+                "Architect: " + str(exc) + ". Integration checks will run again.")
+            save(run_dir, state)
+            return
         try:
             verdict = cached_decision_report(run_dir, state, "integration", references)
         except RuntimeError as exc:
@@ -31465,10 +31554,37 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             state["corrections"] = max(0, state.get("corrections", 0) - 1)
             state["correction"] = ""
         pending = state.get("permission_blocked") or state.get("parallel_blocked")
-        state["pause_reason"] = (
-            "Reconciled by operator; approval required before resume"
-            + ("; the pending scoped authorization requirement is retained"
-               if isinstance(pending, dict) else ""))
+        # Derive the copy from the typed disposition and its real
+        # prerequisites.  A proven-stopped transient Reviewer reset is an
+        # ordinary MCP resume with the passing verification preserved; it is
+        # not a fabricated operator approval gate.
+        reviewer_reset = (
+            isinstance(reconciled_job, dict)
+            and reconciled_job.get("role") == "reviewer"
+            and state.get("phase") == "review"
+            and isinstance(state.get("verification"), dict)
+            and not retry_verification
+            and not (reconciled_job.get("source_mutation")
+                     or reconciled_job.get("permission_blocked")))
+        disposition = decision_view(state)
+        reason_code = disposition.get("reason_code")
+        if isinstance(pending, dict):
+            state["pause_reason"] = (
+                "Reconciled the proven-stopped attempt; the pending scoped "
+                "authorization requirement is retained")
+        elif reason_code in {"deterministic_error", "retry_exhausted"}:
+            state["pause_reason"] = (
+                "Reconciled the proven-stopped attempt; no automatic retry "
+                "remains. A material change or scoped operator recovery is "
+                "required before another dispatch.")
+        elif reviewer_reset:
+            state["pause_reason"] = (
+                "Reconciled a proven-stopped Reviewer attempt; resume to retry "
+                "only the Reviewer with the passing verification preserved.")
+        else:
+            state["pause_reason"] = (
+                "Reconciled a proven-stopped attempt; resume to revalidate the "
+                "pending stage.")
         if isinstance(state.get("source_boundary_conflict"), dict):
             state["pause_reason"] += (
                 "; source blocker: the stopped attempt's exact source/checkout "
@@ -33121,7 +33237,8 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
         return {"action": next_action_for(state, attempt_owner=attempt_owner),
                 "phase": state.get("phase"),
                 "agent": None, "agent_label": "Paused",
-                "task": state.get("pause_reason") or "Resume or reconcile the run.",
+                "task": (_display_pause_reason(state)
+                         or "Resume or reconcile the run."),
                 "expected": "A safe, verified next state.", "batch": batch,
                 "started_at": None, "role": None, "model": None, "effort": None,
                 "decision": decision_view(state, attempt_owner=attempt_owner)}
@@ -33171,6 +33288,31 @@ def _boot_identity():
     except OSError:
         return None
     return value or None
+
+
+_LEGACY_RECONCILE_PAUSE = (
+    "Reconciled by operator; approval required before resume")
+
+
+def _display_pause_reason(state, decision=None):
+    """Truthful display copy for a legacy generic reconcile pause.
+
+    Old saved runs stored one generic sentence for every reconciliation,
+    including a proven-stopped transient Reviewer reset that is resumable
+    through ordinary MCP.  The typed decision, not the stored prose, decides
+    whether a human gate exists.  Historical state is not rewritten.
+    """
+    text = state.get("pause_reason")
+    if not isinstance(text, str) or text != _LEGACY_RECONCILE_PAUSE:
+        return text
+    if state.get("active_job") or state.get("active_check"):
+        return text
+    typed = decision if isinstance(decision, dict) else decision_view(state)
+    if (typed.get("action") == "orchestrator_resume"
+            and typed.get("class") == "retry_stage"):
+        return ("Reconciled a proven-stopped attempt; resume to revalidate the "
+                "pending stage.")
+    return text
 
 
 def _supervisor_action_text(value):
@@ -34543,6 +34685,32 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
                      "next_action": "orchestrator_status",
                      "statement": statement, "check": progress})
         return view
+    if (ended is None and status == "running" and attempt_owner == "active"
+            and started and started.get("stage") == "verify"
+            and isinstance(state.get("check_progress"), dict)):
+        # Between checks (including after the final check) there is no
+        # ``active_check``, but the admitted verification attempt still owns
+        # the stage.  Keep the durable check ordinal visible instead of falling
+        # through to "preparing" or a pending dispatch.
+        progress = _verification_check_ordinal(state)
+        finished = bool(state["check_progress"].get("finished"))
+        total = progress.get("total")
+        completed = progress.get("completed") or 0
+        if finished:
+            statement = ("supervisor verification finished · no model is active"
+                         + (f" · checks {completed}/{total} complete"
+                            if total else "")
+                         + " · result pending")
+        else:
+            statement = ("supervisor verification running · no model is active"
+                         + (f" · checks {completed}/{total} complete" if total else "")
+                         + (f" · check {progress['ordinal']}/{total} running"
+                            if progress.get("ordinal") and total else ""))
+        view.update({"state": "verification", "actor": "supervisor",
+                     "actor_label": _LAUNCH_ACTOR_LABELS["supervisor"],
+                     "next_action": "orchestrator_status",
+                     "statement": statement, "check": progress})
+        return view
     if job and ended is None and job_status in {
             "running", "dispatched", "queued", "failed", "blocked", "uncertain"}:
         if job_status == "running" and launched:
@@ -34767,6 +34935,114 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
     return view
 
 
+_PROGRESS_EVENT_KINDS = {
+    "stage_start": "announcement",
+    "stage_activity": "activity",
+    "stage_milestone": "milestone",
+    "stage_end": "outcome",
+}
+
+
+def _progress_event_identity(event):
+    """Stable event id; legacy rows get a deterministic content-derived id."""
+    explicit = event.get("event_id")
+    if isinstance(explicit, str) and explicit:
+        return explicit, False
+    derived = content_hash({
+        "event": event.get("event"), "run_id": event.get("run_id"),
+        "attempt": event.get("attempt"), "at": event.get("at"),
+        "stage": event.get("stage"), "activity": event.get("activity"),
+        "milestone": event.get("milestone"), "outcome": event.get("outcome"),
+        "next_action": event.get("next_action")})
+    return "legacy-" + derived[:16], True
+
+
+def _progress_projection(records, attempt, started, ended, recent_milestones):
+    """Ordered, identity-bound announcement/activity/outcome for one attempt."""
+    rows = []
+    seen = set()
+    for event in records or []:
+        kind = _PROGRESS_EVENT_KINDS.get(event.get("event"))
+        if kind is None:
+            continue
+        if attempt and event.get("attempt") not in (None, attempt):
+            continue
+        event_id, legacy = _progress_event_identity(event)
+        if event_id in seen:
+            continue
+        seen.add(event_id)
+        text = None
+        if kind == "milestone":
+            text = _safe_progress_text(event.get("milestone"), 160)
+        elif kind == "activity":
+            text = _safe_progress_text(event.get("activity"), 80)
+        row = {
+            "event_id": event_id, "legacy_id": legacy, "kind": kind,
+            "event": event.get("event"), "at": event.get("at"),
+            "attempt_id": event.get("attempt") or attempt,
+            "stage": event.get("stage"),
+            "role": event.get("role"),
+            "source": event.get("source"),
+            "text": text,
+            "next_action": _safe_progress_text(event.get("next_action"), 80),
+        }
+        if kind == "announcement":
+            row.update({
+                "agent_label": _safe_progress_text(event.get("agent_label"), 60),
+                "model": _safe_progress_text(event.get("model"), 60),
+                "effort": _safe_progress_text(event.get("effort"), 24),
+                "task": _safe_progress_text(event.get("progress_task")
+                                            or event.get("task"), 200),
+                "expected": _safe_progress_text(event.get("expected"), 200),
+            })
+        elif kind == "outcome":
+            row.update({
+                "outcome": _safe_progress_text(event.get("outcome"), 40),
+                "elapsed_seconds": event.get("elapsed_seconds"),
+                "summary": _safe_progress_text(event.get("summary"), 240),
+                "error": _safe_progress_text(event.get("error"), 240),
+            })
+        rows.append(row)
+    announcement = None
+    if started:
+        announcement = {
+            "event_id": "attempt-" + str(attempt) if attempt else None,
+            "legacy_id": False, "kind": "announcement",
+            "event": "stage_start", "at": started.get("started_at"),
+            "attempt_id": attempt, "stage": started.get("stage"),
+            "role": started.get("role"),
+            "agent_label": _safe_progress_text(started.get("agent_label"), 60),
+            "model": _safe_progress_text(started.get("model"), 60),
+            "effort": _safe_progress_text(started.get("effort"), 24),
+            "task": _safe_progress_text(started.get("progress_task")
+                                        or started.get("task"), 200),
+            "expected": _safe_progress_text(started.get("expected"), 200),
+            "next_action": "orchestrator_stage",
+        }
+    outcome = None
+    if ended:
+        outcome = {
+            "event_id": (ended.get("event_id")
+                         or ("attempt-terminal-" + str(attempt))),
+            "kind": "outcome", "event": "stage_end",
+            "at": ended.get("at"), "attempt_id": attempt,
+            "stage": ended.get("stage"), "role": ended.get("role"),
+            "outcome": _safe_progress_text(ended.get("outcome"), 40),
+            "elapsed_seconds": ended.get("elapsed_seconds"),
+            "summary": _safe_progress_text(ended.get("summary"), 240),
+            "error": _safe_progress_text(ended.get("error"), 240),
+            "next_action": _safe_progress_text(ended.get("next_action"), 80),
+        }
+    # Bounded: retain the announcement and the freshest 15 rows.  Identity is
+    # preserved so a repeated read cannot manufacture a new event.
+    bounded = rows
+    if len(bounded) > 16:
+        bounded = ([rows[0]] if rows else []) + rows[-15:]
+    return {"version": 1, "attempt_id": attempt,
+            "announcement": announcement, "outcome": outcome,
+            "events": bounded, "replay": list(recent_milestones or [])}
+
+
 def stage_snapshot(folder, state):
     """Read-only progress for the most recent stage attempt in a run."""
     records = journal_tail_bounded(folder, 200)
@@ -34774,6 +35050,7 @@ def stage_snapshot(folder, state):
     attempt = (started or {}).get("attempt")
     milestone = None
     milestone_source = None
+    milestone_event_id = None
     assignment = None
     observed_next = None
     quiet = None
@@ -34794,6 +35071,7 @@ def stage_snapshot(folder, state):
             if text:
                 milestone = text
                 milestone_source = event.get("source") or "supervisor"
+                milestone_event_id = _progress_event_identity(event)[0]
                 assignment = _safe_progress_text(event.get("assignment"), 80)
                 observed_next = _safe_progress_text(event.get("next_action"), 80)
                 recent_milestones.append(text)
@@ -34895,6 +35173,17 @@ def stage_snapshot(folder, state):
         launch["statement"] = statement + " · waiting for report"
     elif quiet_age_available:
         heartbeat = f"no new progress for {quiet:.0f}s"
+    ordinal_view = _verification_check_ordinal(state)
+    check_progress_view = None
+    if isinstance(state.get("check_progress"), dict):
+        check_progress_view = {
+            "completed": ordinal_view.get("completed"),
+            "total": ordinal_view.get("total"),
+            "ordinal": ordinal_view.get("ordinal"),
+            "finished": bool(state["check_progress"].get("finished")),
+        }
+    progress = _progress_projection(records, attempt, started, ended,
+                                    recent_milestones)
     return {
         "available": started is not None,
         "run_id": state.get("id"),
@@ -34922,6 +35211,7 @@ def stage_snapshot(folder, state):
         "elapsed_seconds": elapsed, "elapsed_source": elapsed_source,
         "activity": activity,
         "milestone": milestone,
+        "milestone_event_id": milestone_event_id,
         "milestone_source": milestone_source,
         "milestone_reported": bool(milestone and milestone_source != "supervisor"),
         "assignment": assignment,
@@ -34974,6 +35264,8 @@ def stage_snapshot(folder, state):
                  "model": _safe_progress_text(next_preview.get("model"), 60),
                  "effort": _safe_progress_text(next_preview.get("effort"), 24)},
         "launch": launch,
+        "check_progress": check_progress_view,
+        "progress": progress,
         "status": state.get("status"),
     }
 
@@ -35028,6 +35320,9 @@ def wait_run(run_id, attempt_id=None, timeout_seconds=None):
                               else bool(snapshot.get("final_allowed"))),
             "status_line": status_line(snapshot, state),
             "stage_progress": snapshot,
+            "progress": snapshot.get("progress"),
+            "check_progress": snapshot.get("check_progress"),
+            "next": snapshot.get("next"),
             "launch": snapshot.get("launch"),
             "timed_out": False,
         }
@@ -35075,6 +35370,15 @@ def stage_progress_message(snapshot):
         details.append(route)
     if snapshot.get("activity"):
         details.append(_safe_progress_text(snapshot["activity"], 80))
+    check = snapshot.get("check_progress") or {}
+    if check.get("total"):
+        completed, total = check.get("completed") or 0, check.get("total")
+        if check.get("finished"):
+            details.append(f"checks {completed}/{total} complete")
+        else:
+            details.append(
+                f"checks {completed}/{total} complete; check "
+                f"{check.get('ordinal') or min(total, completed + 1)}/{total}")
     worker_age = snapshot.get("worker_stream_age_seconds")
     if worker_age is not None:
         details.append(f"worker stream {int(worker_age)}s ago")
@@ -35260,12 +35564,17 @@ def status_line(snapshot, state=None):
     blocked_action = _safe_progress_text(blocked.get("action"), 120)
     next_stage = next_preview.get("phase")
     next_role = next_preview.get("role")
-    ordinal = total = None
+    ordinal = total = completed = None
     check_elapsed = None
     if check:
         progress = _verification_check_ordinal(state)
         ordinal, total = progress.get("ordinal"), progress.get("total")
+        completed = progress.get("completed")
         check_elapsed = _event_age_seconds(check.get("started_at"))
+    elif isinstance(launch.get("check"), dict):
+        progress = launch["check"]
+        ordinal, total = progress.get("ordinal"), progress.get("total")
+        completed = progress.get("completed")
     lifecycle = "unknown"
     actor = "Coordinator"
     launch_state = launch.get("state")
@@ -35403,6 +35712,17 @@ def status_line(snapshot, state=None):
             age_parts.append(f"worker stream {int(worker_age)}s")
         if age_parts:
             detail_parts.append("Ages: " + ", ".join(age_parts) + ".")
+    if lifecycle == "verifying" and total:
+        if completed is not None and completed >= total:
+            detail_parts.append(
+                f"Checks {completed}/{total} complete; result pending.")
+        else:
+            detail_parts.append(
+                f"Checks {completed or 0}/{total} complete.")
+    milestone = _safe_progress_text(snapshot.get("milestone"), 100)
+    if (milestone and lifecycle in {"running", "verifying", "launching",
+                                    "preparing"}):
+        detail_parts.append("Milestone: " + milestone.rstrip(".") + ".")
     if lifecycle == "blocked" and blocked_action:
         # The rendered line names the exact protected/operator action; the
         # structured reason remains available in the payload.
@@ -35425,6 +35745,10 @@ def status_line(snapshot, state=None):
             else None),
         "worker_age_bucket": snapshot.get("worker_stream_age_bucket"),
         "check_ordinal": ordinal, "check_total": total,
+        "check_completed": completed,
+        "milestone_event": snapshot.get("milestone_event_id"),
+        "milestone": snapshot.get("milestone"),
+        "outcome": snapshot.get("outcome"),
     }
     revision = hashlib.sha256(
         json.dumps(semantic, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -35446,7 +35770,9 @@ def status_line(snapshot, state=None):
         "next_action": snapshot.get("next_action"),
         "route_source": route_source, "run_status": status,
         "attempt_id": snapshot.get("attempt_id"),
-        "check": ({"ordinal": ordinal, "total": total} if check else None),
+        "check": ({"ordinal": ordinal, "total": total,
+                   "completed": completed}
+                  if (check or launch.get("check")) else None),
     }
 
 
@@ -35484,14 +35810,22 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
             "summary": summary,
             "report": compact_report(stage_report(state, stage, folder)),
             "plan_view": plan_view(state, folder) if stage == "plan" else None,
-            "error": error, "pause_reason": state.get("pause_reason"),
+            "error": error, "pause_reason": _display_pause_reason(state),
             "progress_line": progress,
             "next_action": (live_progress.get("next_action")
                             or next_action_for(state, attempt_owner=attempt_owner)),
             "final_allowed": live_progress.get("final_allowed"),
             "launch": live_progress.get("launch"),
             "progress": {
+                "version": 1,
+                "attempt_id": live_progress.get("attempt_id"),
+                "announcement": (live_progress.get("progress") or {}).get(
+                    "announcement"),
+                "outcome": (live_progress.get("progress") or {}).get("outcome"),
+                "events": (live_progress.get("progress") or {}).get("events") or [],
+                "check_progress": live_progress.get("check_progress"),
                 "milestone": live_progress.get("milestone"),
+                "milestone_event_id": live_progress.get("milestone_event_id"),
                 "milestone_source": live_progress.get("milestone_source"),
                 "assignments": live_progress.get("assignments") or [],
                 "replay": live_progress.get("recent_milestones") or [],
@@ -35559,7 +35893,7 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
     if state.get("status") in PAUSED_STATES:
         return stage_payload(folder, state, state.get("phase"), None,
                              "Run is paused", "Resume or reconcile first", 0.0,
-                             error=state.get("pause_reason") or "run is paused")
+                             error=_display_pause_reason(state) or "run is paused")
     if state.get("active_check"):
         return stage_payload(folder, state, state.get("phase"), None,
                              "Inspect the active verification", "Verified process ownership",
@@ -35976,6 +36310,9 @@ def status_run(run_id):
         "batch_identity": batch_identifier(state),
         "host": state.get("host"), "route": route_report(state),
         "stage_progress": progress,
+        "progress": progress.get("progress"),
+        "check_progress": progress.get("check_progress"),
+        "next": progress.get("next"),
         "launch": progress.get("launch"),
         "status_line": status_line(progress, state),
         "last_stage": ({"stage": started_event.get("stage"),
@@ -35989,7 +36326,7 @@ def status_run(run_id):
                         "next_action": (ended_event or {}).get("next_action")}
                        if started_event else None),
         "total_batches": len((state.get("plan") or {}).get("batches", [])),
-        "pause_reason": state.get("pause_reason"),
+        "pause_reason": _display_pause_reason(state),
         "active_job": ({key: job.get(key) for key in
                         ("id", "kind", "role", "status", "pid", "sid", "error", "seconds")}
                        if job else None),
@@ -36215,7 +36552,7 @@ def recap_run(run_id, detail="quick"):
         raise ValueError("Recap detail must be 'quick' or 'developer'")
     facts = _recap_facts(folder, state)
     artifacts = _run_scope_artifacts(folder, state)
-    display_pause = state.get("pause_reason")
+    display_pause = _display_pause_reason(state)
     refusal = _route_refusal_view(state)
     if refusal and refusal.get("state") == "repaired":
         display_pause = ("the earlier route refusal is historical; resume to "
@@ -38630,11 +38967,27 @@ def _recovery_classification_body(state, *, attempt_owner=None):
                 "next_action": "orchestrator_runs",
                 "reason": "Checkout ownership must be resolved explicitly"}
     if action == "orchestrator_resume":
-        reason = str(state.get("pause_reason") or "")
+        typed = decision_view(state, attempt_owner=attempt_owner)
+        reason = str(_display_pause_reason(state, typed) or "")
         if status == "rate_limited":
             return {"class": "retry_stage", "bounded": True,
                     "next_action": "orchestrator_resume",
                     "reason": "A bounded retry is safe; authorization stays unchanged"}
+        # The typed decision owns the gate classification.  Prose is display
+        # only: a legacy generic reconcile sentence must not fabricate a human
+        # authorization requirement, and genuine typed gates keep theirs.
+        if (typed.get("class") == "human_authorization"
+                or "interactive_operator_terminal"
+                in (typed.get("prerequisites") or [])):
+            return {"class": "human_authorization", "bounded": True,
+                    "next_action": "operator:authorize-route",
+                    "reason": reason or "Sensitive authorization is required"}
+        if (typed.get("class") == "retry_stage"
+                or typed.get("reason_code") in {"transient_error",
+                                                "retry_transient"}):
+            return {"class": "resume", "bounded": True,
+                    "next_action": "orchestrator_resume",
+                    "reason": reason or "A supported recoverable state; resume without asking"}
         if "authorization" in reason.casefold() or "grant" in reason.casefold():
             return {"class": "human_authorization", "bounded": True,
                     "next_action": "operator:authorize-route",

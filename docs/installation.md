@@ -70,10 +70,12 @@ git checkout v1.3.1          # the latest tagged release
 python3 scripts/install_wsl.py --register-codex
 ```
 
-> **`v1.3.1` is the latest tagged release.**
+> **`v1.3.1` is the latest tagged release; `v1.3.2` is an unreleased candidate.**
 > Check out `v1.3.1` for a reproducible tagged install, or `main` for the latest
-> state. Install the older `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0`
-> tag only when you specifically need that tagged release.
+> state. Candidate `1.3.2` is not a published tag and must not be presented as
+> one; its Windows Codex Desktop acceptance is pending. Install the older
+> `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0` tag only when you specifically
+> need that tagged release.
 
 What the installer does, and does not do:
 
@@ -421,12 +423,13 @@ followed by a preflight. Your config and run state are separate and untouched.
 cd /path/to/abdullah-orchestrator
 git fetch --tags origin
 git status --short                 # stop if you have local changes you care about
-git checkout v1.3.1                # latest tagged release; use main for latest state
+git checkout v1.3.1                # latest tagged release; v1.3.2 is unreleased
 python3 -m unittest discover -s scripts/tests
 python3 scripts/orchestrator.py doctor --project /absolute/path/to/dev/repo
 ```
 
 Release tags are `v1.0.0`, `v1.2.2`, `v1.2.3`, `v1.2.4`, `v1.3` and `v1.3.1`.
+Version `1.3.2` is a local candidate, not a published tag.
 The [changelog](../CHANGELOG.md#131--2026-12-03) records the current patch,
 its verification limits and earlier releases. `main` may be ahead of the latest
 tag as later documentation or fixes land.

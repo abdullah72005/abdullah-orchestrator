@@ -227,6 +227,33 @@ foreground call, so **Windows desktop, in-app Stop and desktop fresh-thread
 recovery were not exercised and remain an open acceptance gate.** Supervisor
 verification success is reported separately from Desktop acceptance.
 
+## 1c. v1.3.2 coordinator candidate
+
+The v1.3.2 candidate continues the interactive foreground workflow and keeps the
+supervisor protocol, state/config schema, report contract and evidence schema
+unchanged. Focused deterministic regressions cover:
+
+- `scripts/tests/test_v132_coordinator.py` — a proven-stopped transient Reviewer
+  reset is reconciled and resumed through ordinary MCP on the same verification;
+  legacy generic pause copy stays truthful without rewriting state; a second
+  reset keeps the retry-budget gate; a Reviewer-refresh authority epoch rewinds
+  to fresh verification before any Reviewer launch; stale acceptance evidence
+  blocks before a final check pass or Architect call; status/wait expose ordered,
+  identity-bound announcements, milestones and completed check progress.
+- `scripts/tests/test_v132_desktop_trial.py` — positive and negative synthetic
+  traces for visible announcements/outcomes, verification check progress,
+  bounded replay identity, duplicate launches, false acceptance, fabricated
+  approval and early-exit recovery classification.
+- `scripts/tests/test_v122_reviewer_packet_proof.py` — the packet fixture now
+  relocates bound artifacts into its independent run directory so pre-spawn
+  review admission applies the same acceptance predicate.
+
+Windows Codex Desktop acceptance remains **NOT_ASSESSED**: the implementer
+environment cannot drive the Desktop surface. The v1.3.2 fixture and verifier
+are in
+[docs/release-evidence/coordinator-desktop-v1.3.2/](release-evidence/coordinator-desktop-v1.3.2/);
+release approval stays pending on the operator trace.
+
 ## 2. v3.1 internal candidate evidence (historical)
 
 The v3.1 batch was validated entirely offline:

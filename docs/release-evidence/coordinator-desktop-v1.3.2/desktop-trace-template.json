@@ -1,0 +1,45 @@
+{
+  "_instructions": [
+    "Copy this file to <fixture root>/desktop-trace.json and fill every value from the actual Desktop run.",
+    "Do not copy values from CLI or synthetic traces; Desktop acceptance requires this host trace.",
+    "calls[] records one entry per stage: the visible announcement before dispatch and the outcome after it, with measured elapsed_seconds and the saved next_action.",
+    "verify calls must include check_progress {completed,total,finished} and model_active false.",
+    "If live progress was not visible, progress_replay must be shown, identified and bounded; event identities must stay stable across repeated reads.",
+    "Scenario C records the reconciled Reviewer reset: ordinary MCP resume, no fabricated approval, verification preserved and exactly one Reviewer retry.",
+    "Set recovery.mode to early_exit_reattach only for the separate recovery verdict; an early exit never passes Scenario A."
+  ],
+  "host": "codex-desktop",
+  "host_version": "",
+  "source_revision": "",
+  "run_id": "",
+  "scenario": "A",
+  "mcp_tool_path": "",
+  "supervisor_state": "accepted",
+  "turns": [
+    {
+      "index": 1,
+      "ended_before_completion": false,
+      "final_answer": true,
+      "notes": ""
+    }
+  ],
+  "ordered_waits": [],
+  "blocking_foreground_owned_through_completion": null,
+  "implementer_launches": 1,
+  "replacement_launches": 0,
+  "premature_final_answer": false,
+  "user_messages": 0,
+  "live_progress_visible": true,
+  "calls": [
+    {
+      "stage": "plan",
+      "announcement": {"actor": "Architect — strong model", "model": "", "effort": "", "task": "Approve the implementation plan", "expected": "A versioned plan"},
+      "outcome": {"elapsed_seconds": 0, "result": "plan complete", "next_action": "orchestrator_stage"},
+      "model_active": false
+    }
+  ],
+  "check_progress": [],
+  "progress_replay": {"shown": false, "identified": false, "bounded": true, "identity_stable": true},
+  "recovery": {},
+  "result": {"accepted": true, "next_action": "none", "final_allowed": true}
+}

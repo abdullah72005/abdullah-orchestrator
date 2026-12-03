@@ -125,6 +125,39 @@ class ReviewerPacketProofTests(ReleaseFixture):
         self.assertTrue(record["complete"], record)
         orc.save(self.linked_run, self.state)
 
+    def _relocated_scratch(self, name="advance-review"):
+        """Copy this run's bound artifacts into an independent run directory.
+
+        Review admission now applies the acceptance assessment before spawn,
+        so a synthetic scratch run must carry run-local record/log paths rather
+        than pointing back into the original run.
+        """
+        import shutil
+        scratch = self.root / name
+        scratch.mkdir()
+        shutil.copytree(self.linked_run / "jobs", scratch / "jobs",
+                        dirs_exist_ok=True)
+
+        def relocate(value):
+            if isinstance(value, dict):
+                return {key: relocate(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [relocate(item) for item in value]
+            if isinstance(value, str):
+                return value.replace(str(self.linked_run), str(scratch))
+            return value
+
+        state = relocate(json.loads(json.dumps(self.state)))
+        for key in ("verification", "single_batch_verification"):
+            reference = state.get(key)
+            if not isinstance(reference, dict) or not reference.get("path"):
+                continue
+            path = Path(reference["path"])
+            if path.is_file():
+                orc.atomic_json(path, relocate(orc.read_json(path)))
+                reference["record_sha256"] = _sha256_file(path)
+        return scratch, state
+
     def _admit(self):
         batch, package = orc.review_verification_admission(
             self.linked_run, self.state, self.cfg, self.linked,
@@ -328,12 +361,18 @@ class ReviewerPacketProofTests(ReleaseFixture):
             "control": (self.linked_run / "control.json").read_bytes(),
             "journal": (self.linked_run / orc.JOURNAL_FILE).read_bytes(),
         }
-        scratch = self.root / "advance-review"
-        scratch.mkdir()
-        state = json.loads(json.dumps(self.state))
+        scratch, state = self._relocated_scratch()
         state.update(status="running", phase="review", active_job=None,
-                     active_check=None, review=None, review_projection=projection,
-                     verification=state.get("verification"))
+                     active_check=None, review=None)
+        # Rebuild the projection for the relocated run so the assertion binds
+        # the exact packet this run will render.
+        batch, relocated_package = orc.review_verification_admission(
+            scratch, state, self.cfg, self.linked,
+            orc.source_snapshot(self.linked))
+        projection, rejection = orc.prepare_review_projection(
+            scratch, state, self.cfg, self.linked, batch, relocated_package)
+        self.assertIsNone(rejection, rejection)
+        state["review_projection"] = projection
         orc.save(scratch, state)
         orc.atomic_json(scratch / "control.json", {"action": "run"})
         with self._review_spawn_boundary(state) as spawn:

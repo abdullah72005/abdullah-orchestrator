@@ -13,6 +13,13 @@ and where the trust boundary sits.
 - Every stage, status, recap and recovery result carries one `next_action` and a
   typed `decision` with a stable reason code and prerequisites. Callers take that
   action instead of inventing one.
+- Stage, status and wait also carry one ordered `progress` object:
+  `announcement` (role or supervisor, model/effort when relevant, task and
+  expected output), `events` (identity-bound activity, milestones and the
+  outcome), and bounded `replay`. Deduplicate by `event_id` across repeated
+  reads, waits, reconnects and replay; do not derive progress from raw logs.
+  `check_progress` reports verification `completed`/`total`/`finished`, and a
+  verification launch statement always says no model is active.
 - `outcome` describes the attempt; `status` describes the run. A completed
   attempt may leave the run running with a queued next stage.
 - `next_action=orchestrator_status` means observe the live attempt, never dispatch
@@ -77,6 +84,14 @@ approval runs.
 - At most one automatic redispatch is allowed after a proven-stopped transient
   failure with intact source. Deterministic failures get none. Polling, resume, a
   new job ID or changed wording cannot reset the budget.
+- A proven-stopped transient Reviewer reset is an ordinary MCP resume, not an
+  operator approval gate. Resume retries only the Reviewer and preserves a still
+  eligible verification record; the same source, authorization, ownership and
+  budget gates apply. Legacy generic reconcile copy is displayed truthfully from
+  the typed decision without rewriting history.
+- An authorized same-selection Reviewer refresh advances the authority epoch.
+  Existing verification is then ineligible: the next stage rewinds to fresh
+  verification before any Reviewer or Architect launch.
 - An exhausted boundary blocks before dispatch and before an Architect
   acceptance call, and names the material replan or operator-scoped reset that
   would open a fresh boundary.
