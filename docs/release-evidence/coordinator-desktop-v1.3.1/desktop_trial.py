@@ -253,6 +253,19 @@ def main():
                         help="Replace only a root carrying this fixture's marker")
     options = parser.parse_args()
 
+    if options.internal_stage:
+        root = Path(options.root or tempfile.mkdtemp(
+            prefix="abdullah-desktop-trial-", dir="/tmp/opencode")
+        ).expanduser().resolve()
+        os.environ.update(_fixture_env(root))
+        sys.path.insert(0, str(CHECKOUT / "scripts"))
+        import orchestrator as orc  # noqa: E402
+        result = orc.stage_run(options.internal_stage)
+        print(json.dumps({"ok": result.get("ok"),
+                          "stage": result.get("stage"),
+                          "outcome": result.get("outcome")}))
+        return 0
+
     if options.root:
         root = Path(options.root).expanduser().resolve()
         if root.exists() and any(root.iterdir()):
@@ -265,15 +278,6 @@ def main():
     else:
         root = Path(tempfile.mkdtemp(
             prefix="abdullah-desktop-trial-", dir="/tmp/opencode"))
-    if options.internal_stage:
-        os.environ.update(_fixture_env(root))
-        sys.path.insert(0, str(CHECKOUT / "scripts"))
-        import orchestrator as orc  # noqa: E402
-        result = orc.stage_run(options.internal_stage)
-        print(json.dumps({"ok": result.get("ok"),
-                          "stage": result.get("stage"),
-                          "outcome": result.get("outcome")}))
-        return 0
 
     project, env, launcher = _build(root, options.hold_seconds)
     orc, run_id = _start(project, env, options.hold_seconds)

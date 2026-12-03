@@ -183,9 +183,11 @@ python3 docs/release-evidence/coordinator-desktop-v1.3.1/check_trial.py --root <
 
 The output separates:
 
-- `supervisor_verification` — one Implementer job, one start/end per stage,
+- `supervisor_verification` — one Implementer job and launch, a matched
+  start/end for every attempt, stages beginning at plan and ending at acceptance,
   accepted final state, `next_action: none`, `final_allowed: true`; for B the
-  same reattached attempt finished.
+  same reattached attempt finished. Integration may legitimately re-run
+  verify/review/accept, so those stages are not required to appear only once.
 - `desktop_acceptance` — PASS / FAIL / NOT_ASSESSED from the operator trace.
 
 An A trace with `ended_before_completion: true` fails. A B trace with fewer than

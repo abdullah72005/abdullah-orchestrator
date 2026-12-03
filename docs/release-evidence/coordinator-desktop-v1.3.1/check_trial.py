@@ -162,6 +162,8 @@ def main():
                             if event.get("stage") == "implement"]
         implement_ends = [event for event in ends
                           if event.get("stage") == "implement"]
+        implementer_launches = [event for event in launches
+                                if event.get("role") == "implementer"]
 
         check("%s: status complete" % run_id,
               snapshot.get("status") == "complete", snapshot.get("status"))
@@ -176,19 +178,34 @@ def main():
               verdict.get("verdict") == "approved", verdict.get("verdict"))
         check("%s: exactly one Implementer job" % run_id,
               len(jobs) == 1, ", ".join(path.name for path in jobs))
-        for stage in STAGES:
-            count = len([event for event in starts
-                         if event.get("stage") == stage])
-            check("%s: one %s start" % (run_id, stage), count == 1, str(count))
-            end_count = len([event for event in ends
-                             if event.get("stage") == stage])
-            check("%s: one %s end" % (run_id, stage), end_count == 1,
-                  str(end_count))
-        implementer_launches = [event for event in launches
-                                if event.get("role") == "implementer"]
-        check("%s: one Implementer launch" % run_id,
+        check("%s: exactly one Implementer start" % run_id,
+              len(implement_starts) == 1, str(len(implement_starts)))
+        check("%s: exactly one Implementer end" % run_id,
+              len(implement_ends) == 1, str(len(implement_ends)))
+        check("%s: exactly one Implementer launch" % run_id,
               len(implementer_launches) == 1,
               str(len(implementer_launches)))
+        if starts:
+            check("%s: starts at the plan stage" % run_id,
+                  starts[0].get("stage") == "plan", str(starts[0].get("stage")))
+            check("%s: ends at acceptance" % run_id,
+                  ends and ends[-1].get("stage") == "accept",
+                  str(ends[-1].get("stage")) if ends else "none")
+        for stage in STAGES:
+            stage_starts = [event for event in starts
+                            if event.get("stage") == stage]
+            stage_ends = [event for event in ends
+                          if event.get("stage") == stage]
+            check("%s: %s ran" % (run_id, stage), bool(stage_starts),
+                  str(len(stage_starts)))
+            # Integration re-runs verify/review/accept, so only require a
+            # matched start/end pair per attempt, not one per stage overall.
+            check("%s: every %s start has an end" % (run_id, stage),
+                  len(stage_starts) == len(stage_ends),
+                  "%d starts / %d ends" % (len(stage_starts), len(stage_ends)))
+            check("%s: matched %s attempt identities" % (run_id, stage),
+                  sorted(event.get("attempt") for event in stage_starts)
+                  == sorted(event.get("attempt") for event in stage_ends))
         if summary.get("scenario") == "B" and summary.get("attempt_id"):
             attempt = summary["attempt_id"]
             check("%s: reattached attempt finished" % run_id,
