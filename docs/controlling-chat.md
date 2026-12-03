@@ -17,7 +17,17 @@ and where the trust boundary sits.
   attempt may leave the run running with a queued next stage.
 - `next_action=orchestrator_status` means observe the live attempt, never dispatch
   a second stage. `orchestrator_stage` is also refused while a live attempt owns
-  the run.
+  the run; a host-yielded retry returns `pending: true` with the same saved
+  `next_action` instead of a bare error.
+- Reattached without the original foreground handle? `orchestrator_wait` takes
+  the exact `attempt_id` and a bounded timeout (maximum 60 seconds), is read-only,
+  never dispatches or consumes the result, and returns `next_action:
+  orchestrator_wait` while the attempt is live.
+- A pending wait, a live owned attempt, `next_action=orchestrator_stage/status/
+  wait/resume/reconcile`, or `final_allowed: false` forbids a final answer. Keep
+  waiting on the owned foreground invocation, or use `orchestrator_wait` in the
+  same turn when it can no longer be joined, then advance through the saved
+  action.
 - Routine corrections, verification, review and acceptance need no approval. Do
   not wrap several stages in one call.
 
@@ -78,7 +88,12 @@ approval runs.
   `orchestrator_status`, and take the returned action.
 - Silence is not evidence of failure. Observe the same attempt within its
   configured deadline; use `interrupt`/`reconcile` only through their typed
-  results.
+  results. The 45-minute marker, missing milestone/todo, old supervisor
+  timestamp and absent inline progress never authorize interrupt, retry,
+  completion or redispatch. Status exposes supervisor and worker-stream ages
+  separately, both advisory.
+- A host-ended turn is safely reattachable by run ID; a new session observes the
+  same recorded attempt or consumes its durable result without relaunching it.
 - A completed run is historical. Its recap names the durable last stage and
   drops resolved outstanding items.
 

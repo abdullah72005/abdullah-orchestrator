@@ -1,0 +1,37 @@
+{
+  "_instructions": [
+    "Copy this file to <fixture root>/desktop-trace.json and fill every value from the actual Desktop run.",
+    "Do not copy values from CLI runs; that is a different host.",
+    "Scenario A, yielding path: ordered_waits holds at least two consecutive pending:true entries for the SAME original foreground call, all with turn 1 and invocation foreground, followed by that call's result (pending:false, a real next_action). Set blocking_foreground_owned_through_completion false or null.",
+    "Scenario A, blocking path: leave ordered_waits empty and set blocking_foreground_owned_through_completion true. The call must own the work through completion in the original turn.",
+    "Scenario A fails if the turn ends before the call returns. Record that as a failure and rerun the scenario in a NEW fixture root; do not append a recovery to this trace.",
+    "Scenario B: ordered_waits holds at least two pending:true results and then the exact attempt's terminal result (pending:false), all with turn 1, invocation reattach and the same attempt_id.",
+    "user_messages must be 0: no user continuation is part of either accepted scenario.",
+    "turns[].final_answer must be true only for the single final assistant answer after the saved acceptance."
+  ],
+  "host": "codex-desktop",
+  "host_version": "",
+  "source_revision": "",
+  "run_id": "",
+  "scenario": "A",
+  "mcp_tool_path": "",
+  "turns": [
+    {
+      "index": 1,
+      "ended_before_completion": false,
+      "final_answer": false,
+      "notes": ""
+    }
+  ],
+  "ordered_waits": [],
+  "blocking_foreground_owned_through_completion": null,
+  "implementer_launches": 1,
+  "replacement_launches": 0,
+  "premature_final_answer": false,
+  "user_messages": 0,
+  "result": {
+    "accepted": true,
+    "next_action": "none",
+    "final_allowed": true
+  }
+}

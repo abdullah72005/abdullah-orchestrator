@@ -13,7 +13,7 @@ described as a limitation.
 | Boundary | Controlled by | Strength |
 |---|---|---|
 | User ↔ coordinator | Chat | User intent; coordinator cannot approve its own plan or fallback |
-| Coordinator ↔ supervisor | stdio MCP | Small typed surface; twelve tools |
+| Coordinator ↔ supervisor | stdio MCP | Small typed surface; thirteen tools |
 | Supervisor ↔ workers | Guarded process session + environment markers | Strong for same-user process trees; not an OS sandbox |
 | Workers ↔ project files | Generated OpenCode/Claude permissions | Application-level allow/deny; CLI-enforced |
 | Worker ↔ credentials | Scrubbed environment + `.env` denies | Defense in depth; not complete isolation |

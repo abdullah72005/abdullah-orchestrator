@@ -66,14 +66,14 @@ would move work to unexpected API billing.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.3            # the latest tagged release
+git checkout v1.3.1          # the latest tagged release
 python3 scripts/install_wsl.py --register-codex
 ```
 
-> **`v1.3` is the latest tagged release.**
-> Check out `v1.3` for a reproducible tagged install, or `main` for the latest
-> state. Install the older `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0` tag only
-> when you specifically need that tagged release.
+> **`v1.3.1` is the latest tagged release.**
+> Check out `v1.3.1` for a reproducible tagged install, or `main` for the latest
+> state. Install the older `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0`
+> tag only when you specifically need that tagged release.
 
 What the installer does, and does not do:
 
@@ -421,16 +421,15 @@ followed by a preflight. Your config and run state are separate and untouched.
 cd /path/to/abdullah-orchestrator
 git fetch --tags origin
 git status --short                 # stop if you have local changes you care about
-git checkout v1.3                  # latest tagged release; use main for latest state
+git checkout v1.3.1                # latest tagged release; use main for latest state
 python3 -m unittest discover -s scripts/tests
 python3 scripts/orchestrator.py doctor --project /absolute/path/to/dev/repo
 ```
 
-Release tags are `v1.0.0`, `v1.2.2`, `v1.2.3`, `v1.2.4` and `v1.3`. The v1.3 release changes,
-review and evidence are recorded in the
-[changelog](../CHANGELOG.md#130--2026-12-01); v1.2.4 and historical v1.2.3 and
-v1.2.2 notes remain there too, and `main` may be ahead of the latest tag as
-later documentation or fixes land.
+Release tags are `v1.0.0`, `v1.2.2`, `v1.2.3`, `v1.2.4`, `v1.3` and `v1.3.1`.
+The [changelog](../CHANGELOG.md#131--2026-12-03) records the current patch,
+its verification limits and earlier releases. `main` may be ahead of the latest
+tag as later documentation or fixes land.
 
 Finish or migrate active runs before changing versions. `python3
 scripts/orchestrator.py compatibility <RUN>` reports `current`, `legacy`,

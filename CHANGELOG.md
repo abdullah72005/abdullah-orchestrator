@@ -4,6 +4,79 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] — 2026-12-03
+
+**Release tag `v1.3.1`.** The public product version is `1.3.1`. Internal
+identifiers are unchanged: supervisor protocol `3.1.0`,
+state/config schema `3`, worker report contract `2` and verification evidence
+`2`. Sanitized Codex CLI coordinator evidence is recorded in
+[docs/release-evidence/coordinator-pending-v1.3.1/README.md](docs/release-evidence/coordinator-pending-v1.3.1/README.md).
+A disposable Windows Desktop fixture and its operator steps are in
+[docs/release-evidence/coordinator-desktop-v1.3.1/README.md](docs/release-evidence/coordinator-desktop-v1.3.1/README.md).
+Windows Desktop trials were skipped for this release. Same-turn continuation on
+that host remains unverified.
+
+### Migration safety
+
+- Explicit migration now applies the same local-route endpoint prerequisite as
+  dispatch. A recorded primary or fallback billed as `local` without an observed
+  `endpoint_sha256` refuses the whole migration before state, journal or backup
+  is written, naming the role and slot. A provable local route still requires its
+  explicit grant at dispatch.
+- Migration continues to prove each OpenCode worker slot from the same successful
+  observation dispatch uses, save the redacted binding, and refuse unprovable or
+  route-integrity-failing routes atomically.
+
+### Controlling turn continuity
+
+- Added a read-only, bounded `orchestrator_wait` (MCP and CLI) for a reattached
+  turn: it is attempt-scoped, never dispatches or consumes a result, and returns
+  `next_action: orchestrator_wait` while the exact attempt is live. The
+  coordinator keeps waiting on the existing foreground invocation when the host
+  supports it. A second stage call is never a wait primitive.
+- The coordinator keeps waiting on the same foreground worker invocation when a
+  host yields a pending wait, and follows read-only durable status in the same
+  turn when that exact invocation can no longer be joined. It advances from the
+  saved `next_action` through verification, review and acceptance instead of
+  ending the turn while authorized work or a live owned attempt remains.
+- A long attempt that finished after its `stage_start` rotated out of the bounded
+  journal tail now pairs the durable anchor with its exact `stage_end` and returns
+  the real outcome and next action. The committed terminal is also kept beside the
+  anchor so later events cannot make the finished attempt look live again; a
+  newer attempt and a foreign late end are unaffected.
+
+### Long-running OpenCode evidence
+
+- Status and progress expose supervisor lifecycle age separately from the latest
+  valid worker-stream event, both advisory. A durable attempt anchor preserves the
+  exact attempt and worker across heartbeat-driven journal-tail rotation for the
+  whole configured budget. Each event's timestamp and session are bound together;
+  foreign, missing or future times never claim freshness, and age-only changes
+  coalesce while fresh events remain prompt.
+- The 45-minute marker, missing todo, old supervisor timestamp, quiet output or
+  absent inline progress cannot stop a healthy attempt; configured caps,
+  cancellation, containment and terminal report validation are unchanged.
+- Stop diagnostics distinguish explicit interrupt, host cancellation or
+  disconnect, elapsed deadline and provider error only from the exact attempt and
+  job that produced them. A prior job cannot label a current attempt, and a
+  malformed optional receipt cannot suppress the matching `stage_end`. Unexplained
+  exits stay unattributed.
+- Terminal ownership is one durable transition. A durable admission marker is
+  cleared by the same state save that precedes `stage_end`, so an old anchor and a
+  live supervisor PID can never resurrect a finished attempt. Exceptional
+  finalization publishes a minimal identity-bound terminal independently of the
+  workflow-state save and the optional anchor projection, so an unexpected
+  exception keeps its journaled error after rotation without persisting partial
+  workflow state. If the optional projections cannot be recovered, status and
+  `orchestrator_wait` derive from bounded state evidence; unrecoverable state
+  surfaces `terminal_source: unavailable` with `recovery_required` and stays out
+  of the live-wait path.
+- The Desktop trace verifier rejects a single-yield Scenario A without blocking
+  proof, cross-turn or wrong-attempt waits, early turn exits, extra user
+  continuation, a missing exact-attempt terminal result in B, and any final
+  answer before saved acceptance. Supervisor verification and Desktop acceptance
+  remain separate verdicts.
+
 ## [1.3.0] — 2026-12-01
 
 **Published as the `v1.3` tag and GitHub Release, and on `main`.** The changelog
@@ -1049,7 +1122,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.1...main
+[1.3.1]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.1
 [1.3.0]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3
 [1.2.5]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.2.4...v1.3
 [1.2.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.2.4

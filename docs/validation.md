@@ -199,6 +199,34 @@ normalization for a parent config above the Git root and disjoint legacy/native
 provider retention. A failed or unavailable V2 normalizer is intentionally not a
 substitute source of authorization.
 
+## 1b. v1.3.1 coordinator trial
+
+A disposable Codex CLI `0.169.1` coordinator trial exercised the real MCP tools
+with fake workers at revisions `175726a`, `898d2c1`, `2fb43ca` and `26b4691`.
+Scenario A kept the original foreground Implementer call active until its result
+and then advanced through verify/review/accept with one Implementer job. Scenario
+B reattached by run ID and attempt ID, received repeated `orchestrator_wait`
+pending results with no final reply, then followed the same saved result through
+acceptance with zero replacement launches. Regressions also finish a 180-minute
+anchored attempt after its `stage_start` rotated out, complete one whose optional
+terminal projection write failed, and throw an unexpected stage exception after
+the same rotation: the exceptional path publishes a minimal identity-bound
+terminal independently of the workflow-state save, so the journaled error remains
+an error, partial state is not promoted, and status/`orchestrator_wait` never
+return to live or pending. Unrecoverable state is typed as
+`terminal_source: unavailable` and kept out of the wait loop. Sanitized host, tool
+path and limits are recorded in
+[docs/release-evidence/coordinator-pending-v1.3.1/README.md](release-evidence/coordinator-pending-v1.3.1/README.md).
+
+A disposable Windows Codex Desktop fixture with fake workers, an MCP launcher,
+operator-controlled release, copyable same-turn prompts, a Desktop trace schema
+and a two-verdict checker is delivered in
+[docs/release-evidence/coordinator-desktop-v1.3.1/](release-evidence/coordinator-desktop-v1.3.1/).
+The fixture itself was validated through Codex CLI; the CLI host cannot yield a
+foreground call, so **Windows desktop, in-app Stop and desktop fresh-thread
+recovery were not exercised and remain an open acceptance gate.** Supervisor
+verification success is reported separately from Desktop acceptance.
+
 ## 2. v3.1 internal candidate evidence (historical)
 
 The v3.1 batch was validated entirely offline:

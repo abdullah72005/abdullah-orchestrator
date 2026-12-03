@@ -160,13 +160,15 @@ class ProgressOrderingTests(unittest.TestCase):
 
 class ReleaseIdentityTests(unittest.TestCase):
     def test_product_version_and_provenance_are_versioned(self):
-        self.assertEqual(orc.PRODUCT_VERSION, "1.3.0")
+        self.assertEqual(orc.PRODUCT_VERSION, "1.3.1")
         self.assertEqual(orc.SUPERVISOR_VERSION, "3.1.0")
         self.assertEqual(orc.SOURCE_PROVENANCE_VERSION, 4)
         self.assertEqual(orc.VERIFICATION_EVIDENCE_VERSION, 2)
         changelog = (SRC.parent.parent / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [1.3.1]", changelog)
+        # Historical release notes stay present and are never rewritten.
         self.assertIn("## [1.3.0]", changelog)
-        self.assertIn("Public product version **1.3.0**",
+        self.assertIn("Public product version **1.3.1**",
                       (SRC.parent.parent / "SKILL.md").read_text(encoding="utf-8"))
         self.assertTrue((SRC.parent.parent / "docs/controlling-chat.md").is_file())
 

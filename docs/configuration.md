@@ -883,7 +883,17 @@ and check progress (including integration). Completed history is preserved and
 may require new checks/decisions, not retroactive recertification. Explicit
 migration also initializes a current reviewed routing pin for each worker route
 (`routing_pin_source: "migration_observation"`) and records the previous value
-in `migration_routing_pins`.
+in `migration_routing_pins`. It derives the redacted `routing_binding` and
+fingerprint from the same successful OpenCode observation that dispatch uses, and
+validates every recorded primary and configured fallback before writing state.
+An absent, unsupported, unreadable, unprovable or route-integrity-failing
+observation refuses the whole migration with the failing role and slot, leaving
+state, journal, routes, grants and evidence unchanged. Run the retry from the
+intended supervisor environment with the exact OpenCode executable and
+configuration inspectable. Migration never requests, grants or consumes billing
+authority: a route that will need an explicit grant at dispatch stays subject to
+that later gate. If the blocker requires changing the route selection or
+billing, stop and resolve that operator decision before retrying.
 
 Rollback is explicit and uses the exact backup:
 

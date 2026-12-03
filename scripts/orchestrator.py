@@ -141,7 +141,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.3.0"
+PRODUCT_VERSION = "1.3.1"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -3243,6 +3243,31 @@ class InspectionContainmentError(InspectionOwnershipUnproven):
     """The inspector process tree could not be proven stopped."""
 
 
+class RouteMigrationRefused(RuntimeError):
+    """A recorded route cannot be proven in the current supervisor environment.
+
+    Migration must not save a pin that dispatch cannot reproduce.  The report
+    names the exact role and primary/fallback slot so the operator can fix the
+    environment or stop for a route-selection/billing decision.
+    """
+
+    def __init__(self, message, *, run_id, role, slot, reason, reason_code,
+                 classification, retry):
+        super().__init__(message)
+        self.report = {
+            "ok": False,
+            "run_id": run_id,
+            "role": role,
+            "slot": slot,
+            "reason": reason,
+            "reason_code": reason_code,
+            "classification": classification,
+            "retry": retry,
+            "state_changed": False,
+            "billing_authority_consumed": False,
+        }
+
+
 def _opencode_track_descendants(pid, tracked):
     """Record descendant identities before a fast-exiting leader can reparent."""
     for child in _descendant_pids(pid):
@@ -5013,6 +5038,112 @@ def route_material_binding_error(route, cfg, project, role, *, deadline=None):
     return None
 
 
+def _opencode_observation_refusal(observation):
+    """Classify an observation that dispatch would not prove, or return None.
+
+    Shared by dispatch preflight and migration so an operator cannot pin a
+    route that an otherwise unchanged environment would refuse.
+    """
+    observation = observation or {}
+    containment = observation.get("inspection_containment")
+    if containment:
+        return {
+            "classification": "inspection_containment_unproven",
+            "reason_code": "inspection_containment_unproven",
+            "reason": ("OpenCode routing inspection ownership is unproven; "
+                       "reconcile the exact inspection process identity before "
+                       "any dispatch"),
+            "inspection_containment": containment,
+        }
+    if observation.get("error"):
+        return {
+            "classification": "unprovable_routing",
+            "reason_code": "unprovable_routing",
+            "reason": str(observation["error"]),
+        }
+    return None
+
+
+def _opencode_go_refusal(route, observation):
+    """Classify an inspectable Go route that cannot keep legacy Go consent."""
+    if (route or {}).get("billing") != "go":
+        return None
+    qualification = (observation or {}).get("go_route") or {
+        "qualified": True, "reasons": []}
+    if not qualification.get("qualified", True):
+        return {
+            "classification": "unqualified_go_route",
+            "reason_code": "unqualified_go_route",
+            "reason": ("Go route has an inspectable routing override that cannot "
+                       "qualify for legacy Go consent ("
+                       + "; ".join(qualification.get("reasons") or [])
+                       + "); use explicit api/subscription billing with "
+                       "`authorize-route`"),
+        }
+    if (observation or {}).get("endpoint_sha256"):
+        return {
+            "classification": "go_subscription",
+            "reason_code": "unattestable_go_route",
+            "reason": ("Go route points at a custom provider endpoint; "
+                       "subscription billing cannot be attested"),
+        }
+    return None
+
+
+def _opencode_local_refusal(route, observation):
+    """A local route must observe its explicitly reviewed local endpoint."""
+    if (route or {}).get("billing") != "local":
+        return None
+    if (observation or {}).get("endpoint_sha256"):
+        return None
+    return {
+        "classification": "local",
+        "reason_code": "local_endpoint_missing",
+        "reason": ("local route requires an explicitly reviewed local endpoint "
+                   "in OpenCode config"),
+    }
+
+
+def _migration_route_pin(route, cfg, project, role, slot, run_id):
+    """Observe one recorded worker slot exactly as dispatch would.
+
+    Returns the redacted binding and fingerprint derived from the same
+    successful observation.  Never evaluates or consumes billing authority.
+    """
+    retry = f"orchestrator.py migrate-run {run_id}"
+    try:
+        observation = opencode_provider_observation(
+            route, project=project, cfg=cfg, role=role)
+    except InspectionOwnershipUnproven as exc:
+        refusal = {
+            "classification": "inspection_containment_unproven",
+            "reason_code": "inspection_containment_unproven",
+            "reason": str(exc),
+        }
+    else:
+        refusal = (_opencode_observation_refusal(observation)
+                   or _opencode_go_refusal(route, observation)
+                   or _opencode_local_refusal(route, observation))
+    if refusal:
+        reason = refusal["reason"]
+        raise RouteMigrationRefused(
+            "Migration cannot prove the recorded "
+            f"{role} {slot} route in this environment, so the run was not "
+            f"changed: {reason}. Retry `{retry}` from the intended supervisor "
+            "environment after making the exact OpenCode executable and "
+            "configuration inspectable. If the blocker requires changing the "
+            "route selection or billing, stop and resolve that operator "
+            "decision before retrying.",
+            run_id=run_id, role=role, slot=slot, reason=reason,
+            reason_code=refusal["reason_code"],
+            classification=refusal["classification"], retry=retry)
+    binding = routing_binding(
+        route, cfg, project=project, observation=observation, role=role)
+    fingerprint = routing_fingerprint(
+        route, cfg, project=project, observation=observation, role=role)
+    return binding, fingerprint
+
+
 def route_authorization_sha(route):
     """Exact route identity a human grant authorizes.
 
@@ -5660,20 +5791,15 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
     result["routing_binding"] = semantic_binding
     result["routing_diff"] = routing_binding_diff(previous_binding, semantic_binding)
     route["routing_binding"] = semantic_binding
-    if observation.get("inspection_containment"):
-        # Cleaning up an owned preflight/inspection is not a route property.
-        # Refuse as uncertain ownership so the caller keeps the exact owner.
-        result["reasons"].append(
-            "OpenCode routing inspection ownership is unproven; reconcile the "
-            "exact inspection process identity before any dispatch")
-        result["classification"] = "inspection_containment_unproven"
-        result["inspection_containment"] = observation["inspection_containment"]
-        return result
-    if observation.get("error"):
-        # Unreadable or uninspectable effective routing is never a warning: it
-        # would silently grant a Go/subscription bypass.
-        result["reasons"].append(observation["error"])
-        result["classification"] = "unprovable_routing"
+    observation_refusal = _opencode_observation_refusal(observation)
+    if observation_refusal:
+        result["classification"] = observation_refusal["classification"]
+        result["reasons"].append(observation_refusal["reason"])
+        containment = observation_refusal.get("inspection_containment")
+        if containment:
+            # Cleaning up an owned preflight/inspection is not a route property.
+            # Refuse as uncertain ownership so the caller keeps the exact owner.
+            result["inspection_containment"] = containment
         return result
     if observation.get("inspection") == "source_adapter":
         result["warnings"].append(
@@ -5728,22 +5854,12 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
         result["current_routing_fingerprint"] = routing_fingerprint(
             route, cfg, project=project, observation=observation, role=role)
     if billing == "go":
-        qualification = observation.get("go_route") or {
-            "qualified": True, "reasons": []}
-        if not qualification.get("qualified", True):
-            result["classification"] = "unqualified_go_route"
-            result["reasons"].append(
-                "Go route has an inspectable routing override that cannot qualify "
-                "for legacy Go consent ("
-                + "; ".join(qualification.get("reasons") or [])
-                + "); use explicit api/subscription billing with `authorize-route`")
+        go_refusal = _opencode_go_refusal(route, observation)
+        if go_refusal:
+            result["classification"] = go_refusal["classification"]
+            result["reasons"].append(go_refusal["reason"])
             return result
         result["classification"] = "go_subscription"
-        if observation.get("endpoint_sha256"):
-            result["reasons"].append(
-                "Go route points at a custom provider endpoint; subscription billing "
-                "cannot be attested")
-            return result
         result["ok"] = True
         result["warnings"].append(
             "OpenCode Go entitlement is attested by configuration only; no inference request was made.")
@@ -5770,9 +5886,9 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
             result["reasons"].append(
                 f"{billing} route grant lacks an endpoint/auth-mode attestation")
             return result
-        if billing == "local" and not observation.get("endpoint_sha256"):
-            result["reasons"].append(
-                "local route requires an explicitly reviewed local endpoint in OpenCode config")
+        local_refusal = _opencode_local_refusal(route, observation)
+        if local_refusal:
+            result["reasons"].append(local_refusal["reason"])
             return result
         if billing == "free" and observation.get("endpoint_sha256") and \
                 "endpoint" not in attestation.lower():
@@ -13420,7 +13536,7 @@ def _attempt_stop_record(folder, attempt):
         return {}
     try:
         data = read_json(path)
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, ValueError):
         return {}
     if not isinstance(data, dict) or data.get("attempt") != attempt:
         return {}
@@ -13435,6 +13551,62 @@ def _bound_stop_action(record, attempt):
     if action not in CONTROL_STOP_ACTIONS:
         return None
     return action if record.get("attempt") == attempt else None
+
+
+def _stop_attribution(folder, state, attempt, error, receipt):
+    """Attribute a real stop only from evidence that was actually observed."""
+    source = None
+    reason = None
+    if _bound_stop_action(receipt, attempt):
+        source = receipt.get("source") or "attempt_stop"
+        reason = receipt.get("reason") or (receipt.get("interrupt") or {}).get("reason")
+        # A finalizer may republish the same host-disconnect stop through the
+        # generic attempt path; the recorded reason remains the precise source.
+        if source == "mcp_cancel" and reason == MCP_EOF_CANCEL_REASON:
+            source = "mcp_eof"
+    if source is None:
+        control = _control_record(folder)
+        if _run_wide_control(control):
+            source = control.get("source") or "operator_interrupt"
+            reason = ((control.get("interrupt") or {}).get("reason")
+                      or control.get("reason"))
+    failed = {}
+    jobs = state.get("failed_jobs") if isinstance(state, dict) else None
+    if isinstance(jobs, list):
+        for candidate in reversed(jobs):
+            if (isinstance(candidate, dict)
+                    and candidate.get("attempt") == attempt):
+                failed = candidate
+                break
+    active = state.get("active_job") if isinstance(
+        state.get("active_job"), dict) else {}
+    if active.get("attempt") != attempt:
+        active = {}
+    attempt_job = failed or active
+    text = str(error or "")
+    if source is None and text:
+        if ("ran beyond configured" in text
+                or "Whole-stage deadline" in text
+                or "deadline exceeded" in text):
+            source = "execution_deadline"
+        elif failed.get("failure_class") in {
+                "auth_failed", "permission_denied", "rate_limited"}:
+            source = "provider_error"
+        elif attempt_job:
+            source = "unattributed_exit"
+    if source is None:
+        return None
+    execution = attempt_job.get("execution") if isinstance(
+        attempt_job.get("execution"), dict) else {}
+    return {
+        "source": source,
+        "reason": str(reason or error or failed.get("error") or "")[:500],
+        "at": now(),
+        "attempt": attempt,
+        "job_id": attempt_job.get("id"),
+        "failure_class": failed.get("failure_class"),
+        "returncode": execution.get("returncode"),
+    }
 
 
 def _run_wide_control(record):
@@ -15207,6 +15379,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         save(grant_state_dir, authorization_state)
     stdin_data = prompt if output_format in {"codex", "claude", "antigravity"} else None
     job = {"id": job_id, "kind": kind, "role": role, "route": route, "status": "dispatched",
+           "attempt": _current_attempt(),
            "role_generation": _role_generation(state, role),
            "path": str(jpath), "created_at": now(), "pid": None,
            "preflight": preflight,
@@ -20927,6 +21100,8 @@ def pause_with(run_dir, state, reason, phase="blocked"):
 # ---------------------------------------------------------------------------
 
 JOURNAL_FILE = "journal.jsonl"
+ACTIVE_ATTEMPT_FILE = "active-attempt.json"
+ATTEMPT_TERMINAL_FILE = "attempt-terminal.json"
 
 
 def journal_event(run_dir, state, event, **fields):
@@ -30054,22 +30229,29 @@ def migrate_run(run_id, backup_dir=None, route_map=None):
         routes, route_source = _reconstruct_migrated_routes(state, route_map)
         # Initialize reviewed routing pins during this explicit migration.  The
         # previous fingerprint is preserved for audit; dispatch never repins an
-        # existing run silently.
+        # existing run silently.  Each slot is observed exactly as dispatch
+        # would observe it, and an unprovable slot refuses the whole migration
+        # before any backup or state write so the original run stays intact.
         project = Path(state["project"])
+        cfg = config()
         pin_records = {}
         for role in ("explorer", "implementer", "reviewer"):
             route = routes[role]
             previous_pin = route.get("routing_fingerprint")
-            route["routing_fingerprint"] = routing_fingerprint(
-                route, project=project, role=role)
+            binding, fingerprint = _migration_route_pin(
+                route, cfg, project, role, "primary", run_id)
+            route["routing_binding"] = binding
+            route["routing_fingerprint"] = fingerprint
             route["routing_pin_source"] = "migration_observation"
             pin_records[role] = {"previous": previous_pin,
                                  "current": route["routing_fingerprint"]}
             fallback = route.get("fallback_route")
             if isinstance(fallback, dict):
                 previous_fallback = fallback.get("routing_fingerprint")
-                fallback["routing_fingerprint"] = routing_fingerprint(
-                    fallback, project=project, role=role)
+                fallback_binding, fallback_fingerprint = _migration_route_pin(
+                    fallback, cfg, project, role, "fallback", run_id)
+                fallback["routing_binding"] = fallback_binding
+                fallback["routing_fingerprint"] = fallback_fingerprint
                 fallback["routing_pin_source"] = "migration_observation"
                 pin_records[f"{role}.fallback"] = {
                     "previous": previous_fallback,
@@ -30406,6 +30588,12 @@ def status_follow(run_id, out=None, *, interval=0.75, inplace=None,
                        (snapshot.get("launch") or {}).get("state"),
                        (snapshot.get("launch") or {}).get("worker_started"),
                        (snapshot.get("launch") or {}).get("model_active"),
+                       snapshot.get("worker_stream_event_at"),
+                       snapshot.get("worker_stream_age_bucket"),
+                       (int(snapshot["supervisor_activity_age_seconds"]
+                            // PROGRESS_HEARTBEAT_SECONDS)
+                        if snapshot.get("supervisor_activity_age_seconds")
+                        is not None else None),
                        check.get("ordinal"), check.get("total"),
                        check.get("completed"))
             due = current != signature or time.monotonic() - last_print >= heartbeat
@@ -32854,6 +33042,24 @@ def next_action_for(state, *, attempt_owner=None):
     return "orchestrator_stage"
 
 
+def final_answer_allowed(state, next_action, *, active=False):
+    """Whether the current turn may hand a final answer back to the user.
+
+    A live owned attempt/check or a runnable authorized continuation is never a
+    final answer. Explicit operator/prerequisite gates and a completed run are.
+    """
+    if active or state.get("active_job") or state.get("active_check"):
+        return False
+    if next_action == "none":
+        return True
+    if next_action in {"orchestrator_runs", "orchestrator_consult"}:
+        return True
+    if isinstance(next_action, str) and next_action.startswith(
+            ("operator:", "prerequisite:")):
+        return True
+    return False
+
+
 def batch_identifier(state):
     """Stable batch identity for a visible stage announcement."""
     total = len((state.get("plan") or {}).get("batches") or [])
@@ -33011,21 +33217,171 @@ def _safe_stage_task(state, stage, recorded=None):
         return None
 
 
-def _attempt_markers(records):
-    """Newest start/end pair, paired by attempt identity when it is recorded."""
+def _active_attempt_anchor(folder):
+    """The compact durable attempt record, when it names an attempt."""
+    try:
+        anchor = read_json(Path(folder) / ACTIVE_ATTEMPT_FILE)
+    except (OSError, ValueError):
+        return None
+    if isinstance(anchor, dict) and anchor.get("attempt"):
+        return anchor
+    return None
+
+
+def _record_anchor_terminal(folder, attempt_id, event):
+    """Persist the committed terminal beside the anchor.
+
+    Journal-tail rotation can remove both the start and the end of a long
+    attempt; without this the anchor would look live again afterwards. The
+    terminal is a fixed, small projection of the authoritative end record.
+    """
+    try:
+        anchor = _active_attempt_anchor(folder)
+        if anchor is None or anchor.get("attempt") != attempt_id:
+            return
+        anchor["terminal"] = {
+            "event": "stage_end",
+            "at": event.get("at"),
+            "attempt": event.get("attempt"),
+            "stage": event.get("stage"),
+            "role": event.get("role"),
+            "outcome": event.get("outcome"),
+            "next_action": event.get("next_action"),
+            "elapsed_seconds": event.get("elapsed_seconds"),
+            "error": event.get("error"),
+        }
+        atomic_json(Path(folder) / ACTIVE_ATTEMPT_FILE, anchor)
+    except (OSError, ValueError):
+        # The authoritative journal end record still exists; the anchor is an
+        # optimization for bounded reads, never the only evidence.
+        return
+
+
+def _record_attempt_terminal(folder, attempt_id, event):
+    """Publish a minimal identity-bound terminal at the ownership boundary.
+
+    This is deliberately independent of the workflow-state save, which an
+    unexpected exception must not perform. It is also independent of the richer
+    anchor projection, so one optional metadata write can fail without reviving
+    a finished attempt.
+    """
+    record = {
+        "attempt": attempt_id,
+        "event": "stage_end",
+        "source": "ownership",
+        "stage": event.get("stage"),
+        "role": event.get("role"),
+        "outcome": event.get("outcome"),
+        "next_action": event.get("next_action"),
+        "at": event.get("at"),
+        "error": _safe_progress_text(event.get("error"), 200),
+    }
+    try:
+        atomic_json(Path(folder) / ATTEMPT_TERMINAL_FILE, record)
+    except (OSError, ValueError):
+        # A bounded state/phase derivation remains available; never abort the
+        # finalization after the authoritative end row is already committed.
+        return
+
+
+def _attempt_terminal(folder, attempt_id):
+    """The durable ownership terminal for exactly this attempt, if published."""
+    try:
+        record = read_json(Path(folder) / ATTEMPT_TERMINAL_FILE)
+    except (OSError, ValueError):
+        return None
+    if (isinstance(record, dict) and record.get("attempt") == attempt_id
+            and record.get("event") == "stage_end"):
+        return record
+    return None
+
+
+def _derived_terminal(started, state, force=False):
+    """A bounded, durable terminal projection when optional metadata is lost.
+
+    The anchor and a live supervisor PID are never sufficient proof that an
+    attempt is still running: the admission marker is authoritative, and if it
+    was cleared the attempt has finalized. A legacy run without the marker
+    falls back to the recorded phase. The outcome and continuation come from
+    the same durable state the supervisor uses, not from a stale anchor.
+    """
+    stage = started.get("stage")
+    phase = state.get("phase") if isinstance(state, dict) else None
+    status = state.get("status") if isinstance(state, dict) else None
+    if not force and stage and phase == stage:
+        # The workflow is still in this stage; durable ownership decides.
+        return None
+    if stage and phase:
+        return {
+            "attempt": started.get("attempt"),
+            "stage": stage,
+            "outcome": stage_outcome(status),
+            "next_action": next_action_for(state),
+            "derived_from": "state",
+            "at": now(),
+        }
+    # Corrupt or incomplete durable state: surface a typed unknown terminal so
+    # the attempt stays out of the live-wait path until an operator looks.
+    return {
+        "attempt": started.get("attempt"),
+        "stage": stage,
+        "outcome": "unknown",
+        "next_action": "orchestrator_status",
+        "derived_from": "unavailable",
+        "at": now(),
+    }
+
+
+def _attempt_markers(folder, records, state=None):
+    """Newest start/end pair, paired by attempt identity when it is recorded.
+
+    A compact durable attempt anchor survives heartbeat-driven journal-tail
+    rotation, so a live attempt keeps its identity for the whole budget. Once
+    its matching terminal is recorded, the same anchor supplies that result
+    instead of appearing live again. If the optional terminal projection was
+    lost, bounded state evidence supplies a truthful typed terminal instead of
+    trusting the old anchor.
+    """
     started = ended = None
+    ends = []
     for event in records:
         kind = event.get("event")
         if kind == "stage_start":
-            started, ended = event, None
-        elif kind == "stage_end" and started is not None:
+            started, ended, ends = event, None, []
+        elif kind == "stage_end":
+            ends.append(event)
+            if started is None:
+                continue
             start_id = started.get("attempt")
             end_id = event.get("attempt")
             if start_id and end_id and start_id != end_id:
                 # A superseding attempt owns the newer end record, not this one.
                 continue
             ended = event
-    return started, ended
+    if started is not None:
+        return started, ended
+    anchor = _active_attempt_anchor(folder)
+    if anchor is None:
+        return None, None
+    for event in reversed(ends):
+        if event.get("attempt") == anchor.get("attempt"):
+            return anchor, event
+    terminal = anchor.get("terminal")
+    if (isinstance(terminal, dict)
+            and terminal.get("attempt") == anchor.get("attempt")):
+        return anchor, terminal
+    ownership = _attempt_terminal(folder, anchor.get("attempt"))
+    if ownership is not None:
+        return anchor, ownership
+    if isinstance(state, dict) and "active_attempt" in state:
+        # One durable admission marker, cleared in the same state save that
+        # precedes the authoritative end. An old anchor and a live supervisor
+        # PID are never enough on their own.
+        if state.get("active_attempt") == anchor.get("attempt"):
+            return anchor, None
+        return anchor, _derived_terminal(anchor, state, force=True)
+    # A pre-marker run: the recorded phase is the only bounded corroboration.
+    return anchor, _derived_terminal(anchor, state)
 
 
 def _attempt_ownership(record):
@@ -33205,30 +33561,55 @@ def _record_stage_activity(run_dir, state, activity, **fields):
         # Progress visibility is advisory. The durable stage_start/stage_end,
         # artifacts and authoritative events keep their own guarantees.
         return
+    if activity == "worker_launched" and fields.get("job_id"):
+        try:
+            path = Path(run_dir) / ACTIVE_ATTEMPT_FILE
+            anchor = read_json(path)
+            if isinstance(anchor, dict) and anchor.get("attempt") == attempt:
+                anchor["job_id"] = fields["job_id"]
+                atomic_json(path, anchor)
+        except (OSError, ValueError):
+            pass
 
 
-def _worker_stream_activity(folder, job, tail_bytes=64 * 1024, limit=16 * 1024):
-    """Bounded, content-free activity from an existing structured worker stream."""
+def _worker_stream_view(folder, job, tail_bytes=64 * 1024, limit=16 * 1024,
+                        *, now=None):
+    """Bounded, content-free worker activity with an independent event age."""
+    view = {
+        "activity": None,
+        "event_at": None,
+        "age_seconds": None,
+        "timestamp_status": "unavailable",
+        "session_id": None,
+        "session_status": "unavailable",
+        "job_id": (job or {}).get("id") if isinstance(job, dict) else None,
+        "terminal": False,
+    }
     if not isinstance(job, dict):
-        return None
+        return view
     route = job.get("route") if isinstance(job.get("route"), dict) else {}
     if route.get("provider") != "opencode":
         # Codex and Claude workers emit plain text; never parse them as events.
-        return None
+        return view
     path = job.get("path")
     if not path:
-        return None
+        return view
     try:
         base = Path(folder).resolve()
         stream_path = (Path(path) / "events.log").resolve()
         if not stream_path.is_relative_to(base / "jobs"):
-            return None
+            return view
     except (OSError, ValueError):
-        return None
+        return view
     data = _read_tail_bytes(stream_path, tail_bytes)
     if not data:
-        return None
+        return view
     latest = None
+    latest_time = None
+    latest_time_status = "unavailable"
+    session_id = None
+    terminal = False
+    expected_session = job.get("session_id")
     for line in data.decode("utf-8", errors="replace").splitlines():
         if not line or len(line) > limit:
             continue
@@ -33243,8 +33624,76 @@ def _worker_stream_activity(folder, job, tail_bytes=64 * 1024, limit=16 * 1024):
             continue
         label = _WORKER_STREAM_LABELS.get(kind)
         if label:
+            event_session = _opencode_event_session(record)
+            # Bind activity and time to the same validated event.  A foreign or
+            # session-less record cannot lend its timestamp to another event.
+            if expected_session and event_session != expected_session:
+                continue
             latest = label
-    return latest
+            terminal = kind == "step_finish"
+            if event_session:
+                session_id = event_session
+            raw_time = record.get("timestamp")
+            if raw_time is None:
+                part = record.get("part") if isinstance(
+                    record.get("part"), dict) else {}
+                raw_time = part.get("timestamp")
+            moment = _event_moment_utc(raw_time)
+            if moment is not None:
+                latest_time = moment
+                age, latest_time_status = _worker_event_age(raw_time, now=now)
+                view["age_seconds"] = round(age, 1) if age is not None else None
+            # A newer event without usable time keeps the last valid timestamp
+            # rather than inventing freshness or discarding observed evidence.
+    if session_id and expected_session:
+        session_status = ("matched" if session_id == expected_session
+                          else "mismatched")
+    elif session_id:
+        session_status = "unconfirmed"
+    else:
+        session_status = "unavailable"
+    if session_status == "mismatched":
+        # A neighboring session's timestamp cannot prove this job's freshness.
+        latest_time = None
+        latest_time_status = "session_mismatch"
+        view["age_seconds"] = None
+    view.update({"activity": latest,
+                 "event_at": (latest_time.isoformat().replace("+00:00", "Z")
+                              if latest_time else None),
+                 "timestamp_status": latest_time_status,
+                 "session_id": session_id,
+                 "session_status": session_status,
+                 "terminal": terminal})
+    return view
+
+
+def _worker_stream_activity(folder, job, tail_bytes=64 * 1024, limit=16 * 1024):
+    """Bounded, content-free activity from an existing structured worker stream."""
+    return _worker_stream_view(
+        folder, job, tail_bytes=tail_bytes, limit=limit).get("activity")
+
+
+def _attempt_bound_job(folder, records, attempt, candidate):
+    """Only a job explicitly launched by this attempt may supply freshness."""
+    if not attempt or not isinstance(candidate, dict):
+        return None
+    job_id = candidate.get("id")
+    if not job_id:
+        return None
+    for event in records:
+        if (event.get("event") == "stage_activity"
+                and event.get("attempt") == attempt
+                and event.get("activity") == "worker_launched"
+                and event.get("job_id") == job_id):
+            return candidate
+    try:
+        anchor = _active_attempt_anchor(folder)
+    except (OSError, ValueError):
+        anchor = None
+    if (isinstance(anchor, dict) and anchor.get("attempt") == attempt
+            and anchor.get("job_id") == job_id):
+        return candidate
+    return None
 
 
 def _stage_activity(state, started, ended, records, ownership, folder):
@@ -33342,6 +33791,55 @@ def _event_age_seconds(value):
         return max(0.0, (dt.datetime.now(dt.timezone.utc) - moment).total_seconds())
     except (TypeError, ValueError):
         return None
+
+
+def _event_moment_utc(value):
+    """Parse an ISO or epoch seconds/ms/us timestamp; unusable is None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            seconds = float(text)
+        except ValueError:
+            try:
+                moment = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=dt.timezone.utc)
+            return moment.astimezone(dt.timezone.utc)
+        if not math.isfinite(seconds) or seconds <= 0:
+            return None
+    else:
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    # OpenCode emits epoch milliseconds; accept seconds and microseconds too.
+    if seconds > 1e14:
+        seconds /= 1_000_000
+    elif seconds > 1e11:
+        seconds /= 1_000
+    try:
+        return dt.datetime.fromtimestamp(seconds, tz=dt.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _worker_event_age(value, *, now=None):
+    """Worker-stream age and timestamp status; future/garbage time is unknown."""
+    moment = _event_moment_utc(value)
+    if moment is None:
+        return None, "unavailable"
+    now = now or dt.datetime.now(dt.timezone.utc)
+    age = (now - moment).total_seconds()
+    if age < -300:
+        return None, "future"
+    return max(0.0, age), "valid"
 
 
 def _progress_assignments(state, limit=3):
@@ -34272,7 +34770,7 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
 def stage_snapshot(folder, state):
     """Read-only progress for the most recent stage attempt in a run."""
     records = journal_tail_bounded(folder, 200)
-    started, ended = _attempt_markers(records)
+    started, ended = _attempt_markers(folder, records, state)
     attempt = (started or {}).get("attempt")
     milestone = None
     milestone_source = None
@@ -34303,6 +34801,8 @@ def stage_snapshot(folder, state):
     if quiet is None and started:
         quiet = _event_age_seconds(started.get("at"))
     attempt_job = _job_for_attempt(state, records, attempt)
+    stream_job = _attempt_bound_job(folder, records, attempt, attempt_job)
+    worker_stream = _worker_stream_view(folder, stream_job)
     worker = state.get("active_job") or {}
     if milestone is None and worker.get("status") == "running":
         stream_milestone = _structured_worker_milestone(folder, worker)
@@ -34356,6 +34856,17 @@ def stage_snapshot(folder, state):
                                       started=started, job=attempt_job)
     next_phase = next_preview.get("phase")
     current_action = next_action_for(state, attempt_owner=attempt_owner)
+    derived_from = (ended or {}).get("derived_from") if ended else None
+    terminal_source = None
+    if ended is not None:
+        terminal_source = ("unavailable" if derived_from == "unavailable"
+                           else "ownership" if ended.get("source") == "ownership"
+                           else "state" if derived_from == "state" else "journal")
+    if derived_from == "unavailable":
+        # Typed recovery: never present an unrecoverable attempt as live and
+        # never let the caller keep waiting on it.
+        current_action = "orchestrator_status"
+    final_allowed = final_answer_allowed(state, current_action, active=active)
     outcome = (ended or {}).get("outcome")
     launch = launch_view(state, started=started, ended=ended, job=attempt_job,
                          records=records, attempt_owner=attempt_owner)
@@ -34373,6 +34884,14 @@ def stage_snapshot(folder, state):
             else:
                 age = f"{int(quiet)} seconds"
             statement += f" · last supervisor activity {age} ago"
+        worker_age = worker_stream.get("age_seconds")
+        if worker_age is not None:
+            if worker_age >= 60:
+                minutes = int(worker_age // 60)
+                age = f"{minutes} minute" if minutes == 1 else f"{minutes} minutes"
+            else:
+                age = f"{int(worker_age)} seconds"
+            statement += f" · worker stream {age} ago"
         launch["statement"] = statement + " · waiting for report"
     elif quiet_age_available:
         heartbeat = f"no new progress for {quiet:.0f}s"
@@ -34410,18 +34929,40 @@ def stage_snapshot(folder, state):
         "recent_milestones": recent_milestones,
         "observed_next_action": observed_next,
         "quiet_seconds": round(quiet, 1) if quiet is not None else None,
+        "quiet_source": "supervisor_journal",
+        "supervisor_activity_age_seconds": (round(quiet, 1)
+                                            if quiet is not None else None),
+        "worker_stream_activity": worker_stream.get("activity"),
+        "worker_stream_event_at": worker_stream.get("event_at"),
+        "worker_stream_age_seconds": worker_stream.get("age_seconds"),
+        "worker_stream_timestamp_status": worker_stream.get(
+            "timestamp_status"),
+        "worker_stream_age_bucket": (
+            int(worker_stream["age_seconds"] // PROGRESS_HEARTBEAT_SECONDS)
+            if worker_stream.get("age_seconds") is not None else None),
+        "worker_stream_job_id": worker_stream.get("job_id"),
+        "worker_stream_session_status": worker_stream.get("session_status"),
+        "worker_stream_source": "opencode.events",
+        "worker_stream_terminal": bool(worker_stream.get("terminal")),
         "heartbeat": heartbeat,
         "long_running": bool(active and elapsed is not None
                              and elapsed >= PROGRESS_LONG_RUNNING_SECONDS),
         "long_running_marker": (
             "45-minute informational marker: still running; this never restarts "
-            "or redispatches the worker" if active and elapsed is not None
+            "or redispatches the worker. Elapsed time, a missing milestone or "
+            "todo, an old supervisor timestamp and absent inline progress never "
+            "authorize interrupt, retry, completion or redispatch"
+            if active and elapsed is not None
             and elapsed >= PROGRESS_LONG_RUNNING_SECONDS else None),
         "informational_only": True,
         "outcome": _safe_progress_text(outcome, 40),
+        "terminal_source": terminal_source,
+        "recovery_required": derived_from == "unavailable",
+        "last_stop": state.get("last_stop"),
         # Structured supervisor actions stay complete for stage/status
         # consumers; display surfaces apply their own length bound.
         "next_action": _supervisor_action_text(current_action),
+        "final_allowed": final_allowed,
         "recovery_ready": recovery_ready,
         "stopped_owner": stopped_owner,
         "next_preview": next_preview,
@@ -34435,6 +34976,69 @@ def stage_snapshot(folder, state):
         "launch": launch,
         "status": state.get("status"),
     }
+
+
+WAIT_DEFAULT_SECONDS = 20.0
+WAIT_MAX_SECONDS = 60.0
+WAIT_POLL_SECONDS = 0.5
+
+
+def wait_run(run_id, attempt_id=None, timeout_seconds=None):
+    """Read-only, bounded wait for the exact saved attempt.
+
+    Never takes the run lock, writes state, dispatches or consumes a result.
+    A reattached coordinator uses this instead of a second stage call.
+    """
+    try:
+        limit = float(timeout_seconds if timeout_seconds is not None
+                      else WAIT_DEFAULT_SECONDS)
+    except (TypeError, ValueError):
+        raise ValueError("timeout_seconds must be a finite positive number")
+    if not math.isfinite(limit) or limit <= 0:
+        raise ValueError("timeout_seconds must be a finite positive number")
+    limit = min(limit, WAIT_MAX_SECONDS)
+    deadline = time.monotonic() + limit
+    while True:
+        folder, state = load(run_id)
+        snapshot = stage_snapshot(folder, state)
+        current = snapshot.get("attempt_id")
+        live = bool(snapshot.get("active"))
+        if attempt_id is not None and current != attempt_id:
+            return {
+                "ok": True, "pending": False, "attached": False,
+                "run_id": run_id, "timeout_seconds": limit,
+                "attempt_id": attempt_id, "current_attempt_id": current,
+                "status": snapshot.get("status"),
+                "next_action": snapshot.get("next_action"),
+                "final_allowed": bool(snapshot.get("final_allowed")),
+                "status_line": status_line(snapshot, state),
+                "stage_progress": snapshot,
+            }
+        result = {
+            "ok": True, "pending": live, "attached": True,
+            "run_id": run_id, "timeout_seconds": limit,
+            "attempt_id": current,
+            "status": snapshot.get("status"),
+            "stage": snapshot.get("stage"),
+            "outcome": snapshot.get("outcome"),
+            "elapsed_seconds": snapshot.get("elapsed_seconds"),
+            "next_action": ("orchestrator_wait" if live
+                            else snapshot.get("next_action")),
+            "final_allowed": (False if live
+                              else bool(snapshot.get("final_allowed"))),
+            "status_line": status_line(snapshot, state),
+            "stage_progress": snapshot,
+            "launch": snapshot.get("launch"),
+            "timed_out": False,
+        }
+        if not live:
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result["timed_out"] = True
+            return result
+        time.sleep(min(WAIT_POLL_SECONDS, remaining))
+
 
 
 def stage_progress(run_id):
@@ -34471,6 +35075,9 @@ def stage_progress_message(snapshot):
         details.append(route)
     if snapshot.get("activity"):
         details.append(_safe_progress_text(snapshot["activity"], 80))
+    worker_age = snapshot.get("worker_stream_age_seconds")
+    if worker_age is not None:
+        details.append(f"worker stream {int(worker_age)}s ago")
     if snapshot.get("milestone"):
         details.append(_safe_progress_text(snapshot["milestone"], 100))
     assignments = snapshot.get("assignments") or []
@@ -34786,6 +35393,16 @@ def status_line(snapshot, state=None):
                             + task.rstrip(".") + ".")
     if activity and lifecycle in {"running", "launching", "preparing"}:
         detail_parts.append("Last observed activity: " + activity.rstrip(".") + ".")
+    if lifecycle in {"running", "launching", "preparing"}:
+        age_parts = []
+        supervisor_age = snapshot.get("supervisor_activity_age_seconds")
+        worker_age = snapshot.get("worker_stream_age_seconds")
+        if supervisor_age is not None:
+            age_parts.append(f"supervisor {int(supervisor_age)}s")
+        if worker_age is not None:
+            age_parts.append(f"worker stream {int(worker_age)}s")
+        if age_parts:
+            detail_parts.append("Ages: " + ", ".join(age_parts) + ".")
     if lifecycle == "blocked" and blocked_action:
         # The rendered line names the exact protected/operator action; the
         # structured reason remains available in the payload.
@@ -34801,6 +35418,12 @@ def status_line(snapshot, state=None):
         "actor": actor, "lifecycle": lifecycle, "model": model,
         "effort": effort, "batch": batch, "task": task,
         "next_action": snapshot.get("next_action"),
+        "supervisor_age_bucket": (
+            int(snapshot["supervisor_activity_age_seconds"]
+                // PROGRESS_HEARTBEAT_SECONDS)
+            if snapshot.get("supervisor_activity_age_seconds") is not None
+            else None),
+        "worker_age_bucket": snapshot.get("worker_stream_age_bucket"),
         "check_ordinal": ordinal, "check_total": total,
     }
     revision = hashlib.sha256(
@@ -34865,6 +35488,7 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
             "progress_line": progress,
             "next_action": (live_progress.get("next_action")
                             or next_action_for(state, attempt_owner=attempt_owner)),
+            "final_allowed": live_progress.get("final_allowed"),
             "launch": live_progress.get("launch"),
             "progress": {
                 "milestone": live_progress.get("milestone"),
@@ -34872,6 +35496,22 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
                 "assignments": live_progress.get("assignments") or [],
                 "replay": live_progress.get("recent_milestones") or [],
                 "heartbeat": live_progress.get("heartbeat"),
+                "quiet_seconds": live_progress.get("quiet_seconds"),
+                "quiet_source": live_progress.get("quiet_source"),
+                "supervisor_activity_age_seconds": live_progress.get(
+                    "supervisor_activity_age_seconds"),
+                "worker_stream_activity": live_progress.get(
+                    "worker_stream_activity"),
+                "worker_stream_event_at": live_progress.get(
+                    "worker_stream_event_at"),
+                "worker_stream_age_seconds": live_progress.get(
+                    "worker_stream_age_seconds"),
+                "worker_stream_timestamp_status": live_progress.get(
+                    "worker_stream_timestamp_status"),
+                "worker_stream_session_status": live_progress.get(
+                    "worker_stream_session_status"),
+                "worker_stream_source": live_progress.get(
+                    "worker_stream_source"),
                 "long_running": live_progress.get("long_running"),
                 "long_running_marker": live_progress.get("long_running_marker"),
                 "informational_only": True,
@@ -35058,6 +35698,22 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             # fallback, adopt a planning trial or change the phase.
             "route": route_report(state, role, stage=stage),
         }
+        try:
+            # Durable anchor for the whole configured budget: journal heartbeats
+            # may rotate stage_start/worker_launched out of the bounded tail.
+            atomic_json(folder / ACTIVE_ATTEMPT_FILE, started)
+        except (OSError, ValueError):
+            pass
+        try:
+            # One durable admission marker. It is cleared by the finalization
+            # save that precedes the authoritative stage_end, so a stale anchor
+            # and a live supervisor PID can never vouch for a finished attempt.
+            state["active_attempt"] = attempt_id
+            save(folder, state)
+        except (OSError, ValueError):
+            # The legacy phase corroboration still applies; never abort an
+            # admitted attempt because the optional marker could not be saved.
+            pass
         journal_event(folder, state, "stage_start", stage=stage, role=role,
                       agent_label=started["agent_label"], task=task,
                       progress_task=started["progress_task"],
@@ -35119,29 +35775,43 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             raise
         finally:
             _STAGE_CONTEXT.attempt = None
-            # Consume only this attempt's own stop record under the run lock;
-            # an operator's run-wide control and a replacement attempt's record
-            # are never touched.  A later attempt can never inherit the stop.
+            # Read this attempt's own stop receipt before consuming it: the
+            # source is durable stop evidence, while the receipt itself must not
+            # leak to a later attempt.
+            stop_receipt = _attempt_stop_record(folder, attempt_id)
             consume_attempt_control(folder, attempt_id)
             # Exactly one matching end record, including an early return after
             # admission, so a real in-flight attempt can never look abandoned.
             elapsed = time.monotonic() - started_monotonic
-            if conflict is None and crash is None:
-                save(folder, state)
             if crash is not None:
                 outcome = "error"
                 end_error = type(crash).__name__ + ": " + str(crash)
             else:
                 outcome = stage_outcome(state.get("status"), error)
                 end_error = error
-            journal_event(folder, state, "stage_end", stage=stage, role=role,
+            stop = (None if conflict is not None else
+                    _stop_attribution(folder, state, attempt_id, end_error,
+                                      stop_receipt))
+            if stop is not None:
+                state["last_stop"] = stop
+            if state.get("active_attempt") == attempt_id:
+                # Same durable transition as the completion: after this save the
+                # attempt can no longer be presented as live by any reader.
+                state["active_attempt"] = None
+            if conflict is None and crash is None:
+                save(folder, state)
+            end_event = journal_event(folder, state, "stage_end", stage=stage, role=role,
                           summary=stage_summary(state, stage, folder),
                           elapsed_seconds=round(elapsed, 2),
                           error=end_error, next_action=next_action_for(state),
                           outcome=outcome, attempt=attempt_id,
                           monotonic_started=started_monotonic,
                           expected=expected,
-                          route=started.get("route"))
+                          route=started.get("route"),
+                          stop_source=(stop or {}).get("source"),
+                          stop_reason=(stop or {}).get("reason"))
+            _record_attempt_terminal(folder, attempt_id, end_event)
+            _record_anchor_terminal(folder, attempt_id, end_event)
         if conflict is not None:
             return _checkout_conflict_payload(folder, state, conflict)
         return stage_payload(folder, state, stage, role, task, expected, elapsed, error,
@@ -35346,8 +36016,10 @@ def status_run(run_id):
         "accepted_history": len(state.get("accepted_history", [])),
         "amendments": state.get("amendments", [])[-3:],
         "interruptions": state.get("interruptions", [])[-3:],
+        "last_stop": state.get("last_stop"),
         "checkout_conflict": conflict,
         "next_action": continuation, "next": next_preview,
+        "final_allowed": progress.get("final_allowed"),
         "updated_at": state.get("updated_at"), "run_dir": str(folder),
         "progress_line": _progress_line(state),
         "recovery_classification": recovery_classification(
@@ -38086,7 +38758,9 @@ MCP_TOOLS = [
      "existing stop/authorization gates before the next call, and continue routine "
      "corrections, verification, review and acceptance in the same turn. Do not wrap "
      "several stages in one call, and never dispatch a second stage while a live attempt "
-     "is being observed.",
+     "is being observed. A second call during the live attempt returns pending:true with "
+     "next_action=orchestrator_status. Never send a final answer while final_allowed is "
+     "false or an owned attempt is live.",
      "inputSchema": _schema({"run_id": {"type": "string"}}, ["run_id"])},
     {"name": "orchestrator_status", "description":
      "Deterministic compact status with ONE current next_action/next continuation, a "
@@ -38096,8 +38770,22 @@ MCP_TOOLS = [
      "polls of a quiet stage are not repeated. `next_action=orchestrator_status` means "
      "observe the live attempt, not dispatch another stage. After a host-ended "
      "turn or contention, reattach here and take the returned action instead of "
-     "resuming or dispatching blindly.",
+     "resuming or dispatching blindly. final_allowed=false forbids a final answer; "
+     "supervisor and worker-stream ages are separate advisory fields.",
      "inputSchema": _schema({"run_id": {"type": "string"}}, ["run_id"])},
+    {"name": "orchestrator_wait", "description":
+     "Read-only, bounded wait for the exact saved attempt. Use it in the same turn "
+     "when reattached without the original foreground invocation handle, or after a "
+     "host-yielded call can no longer be joined. Never dispatches, writes state or "
+     "consumes the finished result. pending:true means observe again; a finished "
+     "wait returns the saved next_action. This is not a second stage call.",
+     "inputSchema": _schema({
+         "run_id": {"type": "string"},
+         "attempt_id": {"type": "string",
+                        "description": "Exact attempt to wait for; mismatches detach"},
+         "timeout_seconds": {"type": "number", "default": 20,
+                             "description": "Bounded 1-60 second read-only wait"}},
+         ["run_id"])},
     {"name": "orchestrator_recap", "description":
      "Deterministic engineering recap from persisted reports, journal, diffs and test "
      "evidence. Makes no model calls. Use 'developer' when the user asks how/why.",
@@ -38165,6 +38853,40 @@ MCP_TOOLS = [
 MCP_TOOL_NAMES = {tool["name"] for tool in MCP_TOOLS}
 
 
+def _mcp_pending_stage_result(name, arguments, exc):
+    """Turn a stage lock contention into a typed, non-fatal pending observation.
+
+    A host that yields a foreground stage call can keep the same turn alive by
+    reading this result and following the saved read-only status action instead
+    of treating the contention as a failed worker or starting a duplicate.
+    """
+    if name != "orchestrator_stage" or not isinstance(exc, RunLockContended):
+        return None
+    run_id = (arguments or {}).get("run_id")
+    payload = exc.as_dict()
+    payload.update({"ok": True, "pending": True, "retryable": True,
+                    "run_id": run_id,
+                    "next_action": "orchestrator_status",
+                    "final_allowed": False})
+    if not run_id:
+        return payload
+    try:
+        snapshot = status_run(run_id)
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError,
+            subprocess.SubprocessError):
+        return payload
+    payload.update({
+        "ok": True,
+        "status": snapshot.get("status"),
+        "next_action": snapshot.get("next_action") or "orchestrator_status",
+        "final_allowed": bool(snapshot.get("final_allowed")),
+        "status_line": snapshot.get("status_line"),
+        "stage_progress": snapshot.get("stage_progress"),
+        "next": snapshot.get("next"),
+    })
+    return payload
+
+
 def _mcp_tool_call(name, arguments, *, on_admit=None):
     arguments = arguments or {}
     if name == "orchestrator_start":
@@ -38191,6 +38913,10 @@ def _mcp_tool_call(name, arguments, *, on_admit=None):
         return stage_run(arguments["run_id"], on_admit=on_admit)
     if name == "orchestrator_status":
         return status_run(arguments["run_id"])
+    if name == "orchestrator_wait":
+        return wait_run(arguments["run_id"],
+                        attempt_id=arguments.get("attempt_id"),
+                        timeout_seconds=arguments.get("timeout_seconds"))
     if name == "orchestrator_recap":
         return recap_run(arguments["run_id"], arguments.get("detail", "quick"))
     if name == "orchestrator_interrupt":
@@ -38309,6 +39035,10 @@ def mcp_handle(request):
             return {"jsonrpc": "2.0", "id": request_id, "result": mcp_result(payload)}
         except (KeyError, TypeError, ValueError, RuntimeError, OSError,
                 subprocess.SubprocessError) as exc:
+            pending = _mcp_pending_stage_result(name, arguments or {}, exc)
+            if pending is not None:
+                return {"jsonrpc": "2.0", "id": request_id,
+                        "result": mcp_result(pending)}
             return {"jsonrpc": "2.0", "id": request_id,
                     "result": mcp_result({"ok": False, "error": str(exc)}, is_error=True)}
     return _mcp_error(request_id, -32601, f"Unsupported method {method}")
@@ -38466,6 +39196,7 @@ def _emit_stage_progress(send, token, run_id, attempt_state, stop, *,
     last_heartbeat_bucket = None
     last_projection = None
     last_elapsed_bucket = None
+    last_worker_bucket = None
     while not stop.is_set():
         snapshot = None
         try:
@@ -38487,10 +39218,21 @@ def _emit_stage_progress(send, token, run_id, attempt_state, stop, *,
             projection = {key: value for key, value in snapshot.items()
                           if key not in {"elapsed_seconds", "quiet_seconds",
                                          "heartbeat", "long_running",
-                                         "long_running_marker"}}
+                                         "long_running_marker",
+                                         "supervisor_activity_age_seconds",
+                                         "worker_stream_age_seconds",
+                                         "worker_stream_age_bucket"}}
+            if isinstance(projection.get("launch"), dict):
+                # The launch statement embeds an age phrase; state changes stay
+                # prompt while an age-only text tick coalesces to the heartbeat.
+                projection["launch"] = {
+                    key: value for key, value in projection["launch"].items()
+                    if key != "statement"}
             lifecycle_changed = projection != last_projection
             heartbeat_due = elapsed_bucket != last_elapsed_bucket
-            if final or lifecycle_changed or heartbeat_due:
+            worker_bucket = snapshot.get("worker_stream_age_bucket")
+            worker_changed = worker_bucket != last_worker_bucket
+            if final or lifecycle_changed or heartbeat_due or worker_changed:
                 sequence += 1
                 try:
                     if not send(token, sequence, stage_progress_message(snapshot)):
@@ -38500,6 +39242,7 @@ def _emit_stage_progress(send, token, run_id, attempt_state, stop, *,
                     return
                 last_projection = projection
                 last_elapsed_bucket = elapsed_bucket
+                last_worker_bucket = worker_bucket
             if snapshot.get("active") and elapsed is not None:
                 bucket = int(max(0.0, float(elapsed)) // PROGRESS_HEARTBEAT_SECONDS)
                 if bucket != last_heartbeat_bucket:
@@ -38588,7 +39331,11 @@ def mcp_serve(instream=None, outstream=None):
             payload = _mcp_tool_call(name, arguments, on_admit=admit)
         except (KeyError, TypeError, ValueError, RuntimeError, OSError,
                 subprocess.SubprocessError) as exc:
-            error = str(exc)
+            pending = _mcp_pending_stage_result(name, arguments or {}, exc)
+            if pending is None:
+                error = str(exc)
+            else:
+                payload = pending
         finally:
             with active_lock:
                 entry = active.pop(request_id, {}) or {}
@@ -38930,7 +39677,7 @@ def main(argv=None):
                    help="Explicitly authorize a new/changed route whose provider "
                         "catalogue cannot attest the requested model/effort")
     s.add_argument("--skip-doctor", action="store_true", help="Tests/offline development only")
-    for name in ("status", "resume", "pause", "cancel", "approve-plan",
+    for name in ("status", "wait", "resume", "pause", "cancel", "approve-plan",
                  "approve-fallback", "reconcile", "serve"):
         p = subs.add_parser(name)
         group = p.add_mutually_exclusive_group()
@@ -38946,6 +39693,10 @@ def main(argv=None):
         if name == "status":
             p.add_argument("--follow", action="store_true",
                            help="Read-only terminal observer; follows the run until it finishes")
+        if name == "wait":
+            p.add_argument("--attempt-id", help="Exact saved attempt; a mismatch detaches")
+            p.add_argument("--timeout-seconds", type=float, default=20.0,
+                           help="Bounded read-only wait (maximum 60 seconds)")
         if name == "reconcile":
             p.add_argument("--retry-verification", action="store_true", help="Return a proven unchanged interrupted correction to verification")
             p.add_argument("--launch-missing", action="store_true", help="Audited recovery when no launch identity was ever persisted")
@@ -39145,6 +39896,14 @@ def main(argv=None):
             if getattr(opts, "follow", False):
                 return status_follow(opts.run or opts.run_id)
             do_status(opts.run or opts.run_id)
+        elif opts.command == "wait":
+            if bool(opts.run) == bool(opts.run_id):
+                raise ValueError("Provide exactly one run ID, either positional or --run")
+            print(json.dumps(wait_run(
+                opts.run or opts.run_id,
+                attempt_id=getattr(opts, "attempt_id", None),
+                timeout_seconds=getattr(opts, "timeout_seconds", 20.0)),
+                ensure_ascii=False, indent=2))
         elif opts.command == "serve":
             if bool(opts.run) == bool(opts.run_id):
                 raise ValueError("Provide exactly one run ID, either positional or --run")

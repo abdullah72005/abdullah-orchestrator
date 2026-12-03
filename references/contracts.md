@@ -47,7 +47,7 @@ This work runs inside an active Abdullah Orchestrator stage. The supervisor owns
 The supervisor supplies one `requirements` block containing the user's verbatim goal and amendment text. It is not the Architect's interpretation; a plan or summary that omits or narrows it does not replace it. Escalate a genuine conflict instead of silently resolving it.
 
 ## Interactive stage result (MCP `orchestrator_stage`)
-`{"ok":true|false,"run_id":"...","stage":"plan|explore|implement|verify|review|accept|diagnose|integrate","agent":"architect|explorer|implementer|reviewer|null","agent_label":"Architect — Sol gpt-6.2-sol · High","started_at":"2026-11-18T14:32:05+01:00","started_at_offset":3600,"batch":{"label":"Batch 1/1","index":0,"total":1},"host":"codex|claude|antigravity","route":{"role":"implementer","provider":"opencode","worker_provider":"opencode-go","model":"...","effort":"high","billing":"go","configured":{...},"effective":{...},"route_source":"pinned|approved_fallback|approved_worker_fallback|ordinary_planning_trial"},"task":"...","expected":"...","status":"running|paused|blocked|uncertain|complete|awaiting_plan_approval","phase":"...","elapsed_seconds":12.3,"outcome":"complete|paused|blocked|error|uncertain","summary":"compact one line","report":{...bounded role report...},"error":null,"pause_reason":null,"progress_line":"✓ Implementer | ...","next_action":"orchestrator_stage|orchestrator_resume|orchestrator_reconcile|...","next":{...preview...}}`
+`{"ok":true|false,"run_id":"...","stage":"plan|explore|implement|verify|review|accept|diagnose|integrate","agent":"architect|explorer|implementer|reviewer|null","agent_label":"Architect — Sol gpt-6.2-sol · High","started_at":"2026-11-18T14:32:05+01:00","started_at_offset":3600,"batch":{"label":"Batch 1/1","index":0,"total":1},"host":"codex|claude|antigravity","route":{"role":"implementer","provider":"opencode","worker_provider":"opencode-go","model":"...","effort":"high","billing":"go","configured":{...},"effective":{...},"route_source":"pinned|approved_fallback|approved_worker_fallback|ordinary_planning_trial"},"task":"...","expected":"...","status":"running|paused|blocked|uncertain|complete|awaiting_plan_approval","phase":"...","elapsed_seconds":12.3,"outcome":"complete|paused|blocked|error|uncertain","summary":"compact one line","report":{...bounded role report...},"error":null,"pause_reason":null,"progress_line":"✓ Implementer | ...","next_action":"orchestrator_stage|orchestrator_resume|orchestrator_reconcile|...","final_allowed":true|false,"progress":{"worker_stream_age_seconds":12.3,"supervisor_activity_age_seconds":45.0,"worker_stream_timestamp_status":"valid|unavailable|future","informational_only":true},"next":{...preview...}}`
 
 `started_at` is the local wall-clock start with its UTC offset; `elapsed_seconds` is monotonic. The batch identity and agent label are captured before the stage can change them, so a verification result is reported as supervisor work rather than as the next Reviewer or Architect stage. `configured` and `effective` are both shown when a fallback or planning trial is selected.
 
@@ -71,6 +71,15 @@ runnable; `orchestrator_status` means a live attempt/check is being observed and
 must not be redispatched; `orchestrator_reconcile` keeps every explicit
 uncertainty; `orchestrator_resume`, `orchestrator_consult` and `operator:` actions
 remain human or consultation gates.
+
+`stage_progress.terminal_source` says where a finished projection came from:
+`journal` (authoritative end record), `ownership` (minimal identity-bound
+terminal published at finalization, independent of the workflow-state save and
+the optional anchor projection), `state` (bounded recovery after journal
+rotation), or `unavailable`. `recovery_required: true` accompanies
+`terminal_source: unavailable` and `outcome: unknown`; that attempt is never
+presented as live, and `next_action` is `orchestrator_status` until an operator
+inspects the run.
 
 ### Status line (additive, `orchestrator_status`)
 `status_line` is deterministic, read-only and bounded. It is built from the
@@ -113,11 +122,25 @@ observation (`orchestrator_status`). A proven-stopped job with durable
 a second worker. A proven-stopped job or check without completion evidence
 implies `orchestrator_reconcile`; the reconcile gate still refuses a live or
 unproven identity and reports exactly which inspection the operator must
-perform. Quiet activity alone never proves a stop.
+perform. Quiet activity alone never proves a stop. `final_allowed` is true only
+when no owned attempt/check is live and no runnable authorized continuation
+remains; a pending stage contention is a typed observation, not a failed launch.
 
 Structured supervisor actions are returned complete in stage and status
 payloads, including operator confirmation templates. Only display text (the
 status line and compact progress message) is length-bounded.
+
+## Wait contract (MCP `orchestrator_wait`)
+`{"ok":true,"run_id":"...","attempt_id":"...","pending":true|false,"attached":true|false,"timed_out":false,"next_action":"orchestrator_wait|...","final_allowed":false,"status_line":{...},"stage_progress":{...}}`
+
+- Read-only and bounded (1–60 seconds). It never takes the run lock, writes
+  state, dispatches, or consumes a finished result.
+- Pass the exact `attempt_id` when reattaching. A different current attempt
+  returns `attached:false` and the current status instead of following it.
+- `pending:true` carries `next_action:orchestrator_wait` and `final_allowed:false`;
+  a finished attempt returns the saved stage/status action so the caller can
+  consume it once through `orchestrator_stage`.
+- A second `orchestrator_stage` call is not a wait primitive.
 
 ## Recap contract (MCP `orchestrator_recap`)
 `{"ok":true,"run_id":"...","detail":"quick|developer","current":true|false,"text":"...","next_action":"...","facts":{...}}`

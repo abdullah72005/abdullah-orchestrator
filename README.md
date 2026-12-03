@@ -7,7 +7,7 @@
 <p align="center"><strong>Strong-model decisions. Cost-conscious execution. Independent verification. One controlling conversation.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3"><img alt="Release v1.3" src="https://img.shields.io/badge/release-v1.3-2f6f4e"></a>
+  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.1"><img alt="Release v1.3.1" src="https://img.shields.io/badge/release-v1.3.1-2f6f4e"></a>
   <a href="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab"></a>
   <a href="#requirements"><img alt="Runtime: standard library only" src="https://img.shields.io/badge/runtime-stdlib%20only-4b5563"></a>
@@ -145,7 +145,7 @@ permissions. It never launches inference.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.3
+git checkout v1.3.1
 python3 scripts/install_wsl.py --register-codex
 ```
 
@@ -280,13 +280,14 @@ The full model, fallback, permission and limit reference is in
 
 ## Usage
 
-Inside the chat, the skill drives twelve MCP tools:
+Inside the chat, the skill drives thirteen MCP tools:
 
 | Tool | Purpose |
 |---|---|
 | `orchestrator_start` | Create durable run state; does not dispatch a worker. |
 | `orchestrator_stage` | Run exactly one stage in the foreground. |
 | `orchestrator_status` | Deterministic status, plan view, execution environment and verdict; no model call. |
+| `orchestrator_wait` | Read-only, bounded, attempt-scoped wait for a reattached turn; never dispatches. |
 | `orchestrator_recap` | Quick or developer recap from recorded evidence. |
 | `orchestrator_interrupt` | Persist, terminate and verify an interruption. |
 | `orchestrator_amend` | Record a requirement/correction amendment and pause safely. |
@@ -394,15 +395,16 @@ Full threat model: [docs/security-model.md](docs/security-model.md). Reporting:
 ## Project status
 
 > [!IMPORTANT]
-> **v1.3 is released.** Codex + OpenCode V2 is the primary route; end-to-end
+> **Public release v1.3.1.** Codex + OpenCode V2 is the primary route; end-to-end
 > execution and interrupted-run recovery are demonstrated. OpenCode V1 remains
 > experimental. Claude Code has installed-CLI registration and a headless
 > fixture-backed stage; Antigravity is fixture-tested only.
 >
 > Internal versions remain supervisor `3.1.0`, state/config schema `3`, worker
 > report contract `2` and verification evidence `2`. The public product version is
-> `1.3.0`. Live host, Docker and Windows desktop acceptance, authenticated
-> Antigravity, and long-duration endurance testing remain explicit limits.
+> `1.3.1`. The coordinator was tested in Codex CLI with disposable workers.
+> Windows Codex Desktop, live multi-hour workers, Docker and authenticated
+> Antigravity remain unverified for this patch.
 
 ## Contributing
 
