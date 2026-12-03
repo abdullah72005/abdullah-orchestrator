@@ -378,7 +378,7 @@ class LongRunningActivityTests(unittest.TestCase):
         self.assertEqual(recovered["attempt_id"], attempt)
         self.assertFalse(recovered["active"])
         self.assertEqual(recovered["outcome"], "complete")
-        self.assertEqual(recovered["terminal_source"], "state")
+        self.assertEqual(recovered["terminal_source"], "ownership")
         self.assertFalse(recovered["recovery_required"])
         self.assertEqual(recovered["next_action"], "orchestrator_stage")
         self.assertEqual(recovered["ownership"], "complete")
@@ -398,6 +398,104 @@ class LongRunningActivityTests(unittest.TestCase):
                 and event.get("attempt") == attempt]
         self.assertEqual(len(ends), 1)
         self.assertEqual(ends[0]["outcome"], "complete")
+
+    def test_state_derives_when_durable_terminals_are_missing(self):
+        attempt, job, job_dir = self.start_attempt()
+        for bucket in range(210):
+            orc._coalesced_heartbeat(self.rundir, self.state, attempt, bucket * 30)
+        # A persisted completion whose journal rows and optional terminal
+        # records are all gone: the cleared marker plus phase is the last
+        # bounded evidence.
+        state = orc.read_json(self.rundir / "state.json")
+        state["phase"] = "verify"
+        state["active_attempt"] = None
+        state["active_job"] = None
+        orc.save(self.rundir, state)
+        snapshot = orc.stage_snapshot(self.rundir, state)
+        self.assertEqual(snapshot["attempt_id"], attempt)
+        self.assertFalse(snapshot["active"])
+        self.assertEqual(snapshot["outcome"], "complete")
+        self.assertEqual(snapshot["terminal_source"], "state")
+        self.assertEqual(snapshot["next_action"], "orchestrator_stage")
+        self.assertFalse(orc.wait_run("test-run00", attempt_id=attempt,
+                                      timeout_seconds=0.1)["pending"])
+
+    def test_exceptional_finalization_never_resurrects_attempt(self):
+        self.state["phase"] = "plan"
+        orc.save(self.rundir, self.state)
+        original_atomic = orc.atomic_json
+        failed = {"used": False}
+
+        def flaky_atomic(path, value):
+            if (not failed["used"]
+                    and str(path).endswith(orc.ACTIVE_ATTEMPT_FILE)
+                    and isinstance(value, dict) and "terminal" in value):
+                failed["used"] = True
+                raise OSError("synthetic terminal projection failure")
+            return original_atomic(path, value)
+
+        def crash_after_pressure(folder, state, cfg, deadline=None):
+            admitted = orc.read_json(folder / orc.ACTIVE_ATTEMPT_FILE)["attempt"]
+            for bucket in range(180 * 2):
+                orc._coalesced_heartbeat(folder, state, admitted, bucket * 30)
+            # Mutations that an unexpected exception must never persist.
+            state["phase"] = "verify"
+            state["implementation"] = {"partial": True}
+            raise KeyError("synthetic unexpected stage exception")
+
+        with patch.object(orc, "advance", side_effect=crash_after_pressure), \
+                patch.object(orc, "atomic_json", side_effect=flaky_atomic):
+            with self.assertRaises(KeyError):
+                orc.stage_run("test-run00")
+        self.assertTrue(failed["used"], "terminal projection failure not exercised")
+
+        anchor = orc.read_json(self.rundir / orc.ACTIVE_ATTEMPT_FILE)
+        attempt = anchor["attempt"]
+        self.assertNotIn("terminal", anchor)
+        state = orc.read_json(self.rundir / "state.json")
+        # The workflow state was not saved after the crash: no phase promotion,
+        # no partial implementation, and the in-memory clear did not persist.
+        self.assertEqual(state["phase"], "plan")
+        self.assertIsNone(state.get("implementation"))
+        self.assertEqual(state["status"], "running")
+        self.assertEqual(state["active_attempt"], attempt)
+
+        end = orc.read_json(self.rundir / orc.ATTEMPT_TERMINAL_FILE)
+        self.assertEqual(end["attempt"], attempt)
+        self.assertEqual(end["outcome"], "error")
+        self.assertEqual(end["source"], "ownership")
+        events = orc.journal_tail_bounded(self.rundir, 200)
+        journal_ends = [event for event in events
+                        if event.get("event") == "stage_end"]
+        self.assertEqual(len(journal_ends), 1)
+        self.assertEqual(journal_ends[0]["attempt"], attempt)
+        self.assertEqual(journal_ends[0]["outcome"], "error")
+        self.assertIn("KeyError", journal_ends[0]["error"])
+
+        # Both the start and end rows leave the bounded tail.
+        for index in range(210):
+            orc.journal_event(self.rundir, self.state, "stage_activity",
+                              attempt="attempt-unrelated",
+                              activity="worker reasoning")
+        recent = orc.journal_tail_bounded(self.rundir, 200)
+        self.assertFalse([event for event in recent
+                          if event.get("event") in {"stage_start", "stage_end"}],
+                         "fixture did not rotate the stage rows out")
+
+        snapshot = orc.stage_snapshot(self.rundir, state)
+        self.assertEqual(snapshot["attempt_id"], attempt)
+        self.assertFalse(snapshot["active"])
+        self.assertEqual(snapshot["outcome"], "error")
+        self.assertEqual(snapshot["terminal_source"], "ownership")
+        self.assertFalse(snapshot["recovery_required"])
+        self.assertNotEqual(snapshot["next_action"], "orchestrator_wait")
+        self.assertFalse(snapshot["final_allowed"])
+
+        waited = orc.wait_run("test-run00", attempt_id=attempt,
+                              timeout_seconds=0.1)
+        self.assertFalse(waited["pending"])
+        self.assertFalse(waited["timed_out"])
+        self.assertEqual(waited["outcome"], "error")
 
     def test_legacy_anchor_without_marker_still_uses_phase(self):
         attempt, job, job_dir = self.start_attempt()

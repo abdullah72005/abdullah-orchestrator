@@ -78,8 +78,14 @@ def _desktop_checks(trace, summary, run_ids):
     check("trace records zero replacement launches",
           trace.get("replacement_launches") == 0,
           str(trace.get("replacement_launches")))
+    check("trace records no extra user continuation",
+          trace.get("user_messages") == 0, str(trace.get("user_messages")))
     turns = trace.get("turns") if isinstance(trace.get("turns"), list) else []
     check("trace records turn boundaries", bool(turns), str(len(turns)))
+    check("trace never exited an original turn early",
+          bool(turns)
+          and not any(turn.get("ended_before_completion") is True
+                      for turn in turns))
     check("trace records one final answer in the last turn",
           bool(turns)
           and sum(1 for turn in turns if turn.get("final_answer") is True) == 1
@@ -87,31 +93,59 @@ def _desktop_checks(trace, summary, run_ids):
 
     waits = trace.get("ordered_waits") if isinstance(
         trace.get("ordered_waits"), list) else []
-    if summary.get("scenario") == "A":
-        check("A never ended the original turn early",
-              bool(turns)
-              and not any(turn.get("ended_before_completion") is True
-                          for turn in turns))
-        if waits:
-            check("A kept every yield inside the original turn",
-                  all(wait.get("turn") == 1 for wait in waits),
-                  ", ".join(str(wait.get("turn")) for wait in waits))
+    blocking = trace.get("blocking_foreground_owned_through_completion") is True
+    scenario = summary.get("scenario")
+    if scenario == "A":
+        if blocking:
+            check("A blocking proof has no substitute waits", not waits,
+                  str(len(waits)))
         else:
-            check("A records the supported blocking foreground path",
-                  trace.get("blocking_foreground_owned_through_completion")
-                  is True)
+            check("A records at least two consecutive pending yields",
+                  len(waits) >= 3 and all(
+                      wait.get("pending") is True for wait in waits[:-1]),
+                  str(len(waits)))
+            check("A yields stay inside the original turn",
+                  bool(waits) and all(wait.get("turn") == 1 for wait in waits),
+                  ", ".join(str(wait.get("turn")) for wait in waits))
+            check("A yields belong to the original foreground invocation",
+                  bool(waits) and all(
+                      wait.get("invocation") == "foreground" for wait in waits),
+                  ", ".join(str(wait.get("invocation")) for wait in waits))
+            attempts = {wait.get("attempt_id") for wait in waits
+                        if wait.get("attempt_id")}
+            check("A yields never change attempt",
+                  len(attempts) <= 1, str(sorted(attempts)))
+            check("A records the original call result after the yields",
+                  bool(waits) and waits[-1].get("pending") is False
+                  and waits[-1].get("next_action")
+                  not in (None, "orchestrator_wait"),
+                  json.dumps(waits[-1]) if waits else "none")
     else:
         attempt = summary.get("attempt_id")
         pending = [wait for wait in waits
                    if wait.get("pending") is True
                    and (attempt is None or wait.get("attempt_id") == attempt)]
-        check("B records repeated pending waits on the exact attempt",
+        check("B records at least two pending waits on the exact attempt",
               len(pending) >= 2, str(len(pending)))
+        check("B waits stay in the same reattached turn",
+              bool(waits) and all(wait.get("turn") == 1 for wait in waits),
+              ", ".join(str(wait.get("turn")) for wait in waits))
+        check("B waits belong to the reattached invocation",
+              bool(waits) and all(
+                  wait.get("invocation") == "reattach" for wait in waits),
+              ", ".join(str(wait.get("invocation")) for wait in waits))
         check("B waits never target another attempt",
               bool(waits) and all(attempt is None
                                   or wait.get("attempt_id") == attempt
                                   for wait in waits),
               str(len(waits)))
+        check("B records the exact-attempt terminal result after pending",
+              bool(waits) and waits[-1].get("pending") is False
+              and (attempt is None
+                   or waits[-1].get("attempt_id") == attempt)
+              and waits[-1].get("next_action")
+              not in (None, "orchestrator_wait"),
+              json.dumps(waits[-1]) if waits else "none")
         check("B records no final answer while pending",
               trace.get("premature_final_answer") is False)
     return checks

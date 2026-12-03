@@ -62,12 +62,19 @@ the Desktop surface itself remains unverified.
   exits stay unattributed.
 - Terminal ownership is one durable transition. A durable admission marker is
   cleared by the same state save that precedes `stage_end`, so an old anchor and a
-  live supervisor PID can never resurrect a finished attempt. If the optional
-  terminal projection cannot be written and the journal rows later rotate out,
-  status and `orchestrator_wait` derive the real outcome and next action from
-  bounded state evidence; unrecoverable state surfaces
-  `terminal_source: unavailable` with `recovery_required` and stays out of the
-  live-wait path.
+  live supervisor PID can never resurrect a finished attempt. Exceptional
+  finalization publishes a minimal identity-bound terminal independently of the
+  workflow-state save and the optional anchor projection, so an unexpected
+  exception keeps its journaled error after rotation without persisting partial
+  workflow state. If the optional projections cannot be recovered, status and
+  `orchestrator_wait` derive from bounded state evidence; unrecoverable state
+  surfaces `terminal_source: unavailable` with `recovery_required` and stays out
+  of the live-wait path.
+- The Desktop trace verifier rejects a single-yield Scenario A without blocking
+  proof, cross-turn or wrong-attempt waits, early turn exits, extra user
+  continuation, a missing exact-attempt terminal result in B, and any final
+  answer before saved acceptance. Supervisor verification and Desktop acceptance
+  remain separate verdicts.
 
 ## [1.3.0] — 2026-12-01
 

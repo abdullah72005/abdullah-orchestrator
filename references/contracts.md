@@ -73,7 +73,9 @@ uncertainty; `orchestrator_resume`, `orchestrator_consult` and `operator:` actio
 remain human or consultation gates.
 
 `stage_progress.terminal_source` says where a finished projection came from:
-`journal` (authoritative end record), `state` (bounded recovery after journal
+`journal` (authoritative end record), `ownership` (minimal identity-bound
+terminal published at finalization, independent of the workflow-state save and
+the optional anchor projection), `state` (bounded recovery after journal
 rotation), or `unavailable`. `recovery_required: true` accompanies
 `terminal_source: unavailable` and `outcome: unknown`; that attempt is never
 presented as live, and `next_action` is `orchestrator_status` until an operator

@@ -20,12 +20,11 @@ supervisor verifier is not Desktop acceptance.
 
 | Scenario | Required observation | Fails when |
 |---|---|---|
-| **A — original same-turn call** | The original foreground `orchestrator_stage` call stays inside **one active Desktop turn**. Every host yield of that call is waited on in the same turn. The call owns the work through completion; verify/review/accept follow; one Implementer launch. | The Desktop turn **ends before the stage call returns**. Continuing in a new turn is **not** A; it must be recorded as a separate Scenario B. |
-| **A — supported blocking path** | If Desktop blocks the foreground call instead of yielding, record that the same call owned the work through completion (no new turn before the result). | Any turn boundary before completion, or a final answer before `final_allowed`. |
-| **B — fresh-thread reattach** | A fresh Desktop turn without the original handle calls `orchestrator_wait` repeatedly on the **same** live attempt; at least two results are `pending: true`; the same worker then finishes and verify/review/accept follow with zero replacement launches. | Fewer than two pending waits, waits on different attempts, a final answer while pending, or a replacement Implementer. |
+| **A — original same-turn call** | Either **two or more consecutive pending yields of the same foreground invocation inside the original turn, followed by that call's result**, or proof that the same call **blocked** and owned the work through completion. Then verify/review/accept follow with one Implementer launch. | The Desktop turn **ends before the stage call returns**; a single yield with no blocking proof; a yield/result in another turn; or a final answer before saved acceptance. A recovery after failure is a **new** run, not an A pass. |
+| **B — fresh-thread reattach** | One reattached turn without the original handle: **at least two `pending: true` results and then the exact attempt's terminal result** from `orchestrator_wait`. Then verify/review/accept follow, with zero replacement launches. | Fewer than two pending waits; waits split across turns; waits on a different attempt; an early turn exit; extra user continuation; a final answer while pending. |
 
 Both scenarios must end accepted (`next_action: none`, `final_allowed: true`)
-with exactly one Implementer launch overall.
+with exactly one Implementer launch overall and `user_messages: 0`.
 
 ## Prerequisites
 
@@ -109,15 +108,25 @@ After the call returns, continue through verify, review and accept until next_ac
 run ID.
 ```
 
-Record every turn boundary, every host yield (with the live attempt ID), and
-whether the same call owned the work through completion. **Release the worker
-only after the same-turn behavior you need is recorded:**
+Record every turn boundary and every host yield of the original call (turn,
+invocation, attempt ID, `pending`, `next_action`). Acceptable A evidence is one
+of:
+
+- **Yielding host:** at least two consecutive `pending: true` yields of the same
+  foreground invocation, all in the original turn, then that call's result.
+- **Blocking host:** the same call blocked and owned the work through completion
+  in the original turn; record `blocking_foreground_owned_through_completion: true`
+  and leave `ordered_waits` empty.
+
+Release the worker only after the evidence you need is recorded:
 
 ```bash
 touch <ROOT>/release
 ```
 
-If the turn ends early, stop. That is an A failure, not a pass.
+If the turn ends early, stop. That is an A failure, not a pass. Rerun A from a
+**new fixture root**; do not append a recovery to the failed trace or reuse it
+as B.
 
 ## Step 4 — run Scenario B
 
@@ -144,12 +153,16 @@ the same attempt. Do not ask the user to continue. Then reply with one short fin
 and the run ID.
 ```
 
-Keep the worker alive until the chat shows **at least two `pending: true` waits on
-the same attempt**, then release:
+Keep the worker alive until the **same reattached turn** shows at least two
+`pending: true` waits on the same attempt followed by that attempt's terminal
+`pending: false` result; then release:
 
 ```bash
 touch <ROOT>/release
 ```
+
+Do not split the pending waits and the terminal result across turns, do not ask
+the user to continue, and do not start a replacement Implementer.
 
 ## Step 5 — record the Desktop trace
 
@@ -161,12 +174,14 @@ Copy `desktop-trace-template.json` from this directory to
 - `source_revision` — must equal the fixture's printed `source_revision`.
 - `scenario`, `run_id`, and every `turns[]` entry with
   `ended_before_completion` and `final_answer`.
-- `ordered_waits[]` — for A, host yields of the original call (`turn: 1`); for B,
-  `orchestrator_wait` results (`turn`, `attempt_id`, `pending`, `next_action`).
-- `blocking_foreground_owned_through_completion` — true only for the supported
-  blocking A path with no yields.
-- `implementer_launches`, `replacement_launches`,
-  `premature_final_answer`, and the accepted `result`.
+- `ordered_waits[]` — for A, yields of the original foreground call
+  (`turn: 1`, `invocation: "foreground"`), ending with that call's result; for B,
+  `orchestrator_wait` results (`turn: 1`, `invocation: "reattach"`), at least two
+  pending entries followed by the exact attempt's terminal result.
+- `blocking_foreground_owned_through_completion` — true only for the A blocking
+  path, with no `ordered_waits`.
+- `implementer_launches`, `replacement_launches`, `premature_final_answer`,
+  `user_messages` (must be `0`), and the accepted `result`.
 
 Do not copy values from the CLI runs; the host is different.
 
@@ -190,9 +205,12 @@ The output separates:
   verify/review/accept, so those stages are not required to appear only once.
 - `desktop_acceptance` — PASS / FAIL / NOT_ASSESSED from the operator trace.
 
-An A trace with `ended_before_completion: true` fails. A B trace with fewer than
-two pending waits on the same attempt fails. Passing the supervisor check alone
-leaves the Desktop gate open.
+An A trace fails with a single yield and no blocking proof, an early turn exit,
+yields or results outside the original turn, extra user messages, or a final
+answer before acceptance. A B trace fails with fewer than two pending waits, a
+split turn, a wrong attempt, a missing exact-attempt terminal result, an early
+exit, or a premature final answer. Passing the supervisor check alone leaves the
+Desktop gate open.
 
 ## Step 7 — remove only the trial registration
 

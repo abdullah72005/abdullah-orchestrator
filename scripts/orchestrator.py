@@ -21101,6 +21101,7 @@ def pause_with(run_dir, state, reason, phase="blocked"):
 
 JOURNAL_FILE = "journal.jsonl"
 ACTIVE_ATTEMPT_FILE = "active-attempt.json"
+ATTEMPT_TERMINAL_FILE = "attempt-terminal.json"
 
 
 def journal_event(run_dir, state, event, **fields):
@@ -33256,6 +33257,45 @@ def _record_anchor_terminal(folder, attempt_id, event):
         return
 
 
+def _record_attempt_terminal(folder, attempt_id, event):
+    """Publish a minimal identity-bound terminal at the ownership boundary.
+
+    This is deliberately independent of the workflow-state save, which an
+    unexpected exception must not perform. It is also independent of the richer
+    anchor projection, so one optional metadata write can fail without reviving
+    a finished attempt.
+    """
+    record = {
+        "attempt": attempt_id,
+        "event": "stage_end",
+        "source": "ownership",
+        "stage": event.get("stage"),
+        "role": event.get("role"),
+        "outcome": event.get("outcome"),
+        "next_action": event.get("next_action"),
+        "at": event.get("at"),
+        "error": _safe_progress_text(event.get("error"), 200),
+    }
+    try:
+        atomic_json(Path(folder) / ATTEMPT_TERMINAL_FILE, record)
+    except (OSError, ValueError):
+        # A bounded state/phase derivation remains available; never abort the
+        # finalization after the authoritative end row is already committed.
+        return
+
+
+def _attempt_terminal(folder, attempt_id):
+    """The durable ownership terminal for exactly this attempt, if published."""
+    try:
+        record = read_json(Path(folder) / ATTEMPT_TERMINAL_FILE)
+    except (OSError, ValueError):
+        return None
+    if (isinstance(record, dict) and record.get("attempt") == attempt_id
+            and record.get("event") == "stage_end"):
+        return record
+    return None
+
+
 def _derived_terminal(started, state, force=False):
     """A bounded, durable terminal projection when optional metadata is lost.
 
@@ -33330,6 +33370,9 @@ def _attempt_markers(folder, records, state=None):
     if (isinstance(terminal, dict)
             and terminal.get("attempt") == anchor.get("attempt")):
         return anchor, terminal
+    ownership = _attempt_terminal(folder, anchor.get("attempt"))
+    if ownership is not None:
+        return anchor, ownership
     if isinstance(state, dict) and "active_attempt" in state:
         # One durable admission marker, cleared in the same state save that
         # precedes the authoritative end. An old anchor and a live supervisor
@@ -34817,6 +34860,7 @@ def stage_snapshot(folder, state):
     terminal_source = None
     if ended is not None:
         terminal_source = ("unavailable" if derived_from == "unavailable"
+                           else "ownership" if ended.get("source") == "ownership"
                            else "state" if derived_from == "state" else "journal")
     if derived_from == "unavailable":
         # Typed recovery: never present an unrecoverable attempt as live and
@@ -35766,6 +35810,7 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
                           route=started.get("route"),
                           stop_source=(stop or {}).get("source"),
                           stop_reason=(stop or {}).get("reason"))
+            _record_attempt_terminal(folder, attempt_id, end_event)
             _record_anchor_terminal(folder, attempt_id, end_event)
         if conflict is not None:
             return _checkout_conflict_payload(folder, state, conflict)

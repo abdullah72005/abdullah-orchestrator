@@ -208,9 +208,12 @@ and then advanced through verify/review/accept with one Implementer job. Scenari
 B reattached by run ID and attempt ID, received repeated `orchestrator_wait`
 pending results with no final reply, then followed the same saved result through
 acceptance with zero replacement launches. Regressions also finish a 180-minute
-anchored attempt after its `stage_start` rotated out, and complete one whose
-optional terminal projection write failed: bounded state evidence still returns
-the real outcome and verification action, while unrecoverable state is typed as
+anchored attempt after its `stage_start` rotated out, complete one whose optional
+terminal projection write failed, and throw an unexpected stage exception after
+the same rotation: the exceptional path publishes a minimal identity-bound
+terminal independently of the workflow-state save, so the journaled error remains
+an error, partial state is not promoted, and status/`orchestrator_wait` never
+return to live or pending. Unrecoverable state is typed as
 `terminal_source: unavailable` and kept out of the wait loop. Sanitized host, tool
 path and limits are recorded in
 [docs/release-evidence/coordinator-pending-v1.3.1/README.md](release-evidence/coordinator-pending-v1.3.1/README.md).
