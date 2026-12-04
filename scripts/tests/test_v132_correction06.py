@@ -203,7 +203,7 @@ class Correction06Tests(unittest.TestCase):
 
         after_b = self.reload()
         self.assertIn(lane_a, after_b["automatic_recovery_by_boundary"])
-        self.assertNotIn(orc.retry_boundary_key(after_b), 
+        self.assertNotIn(orc.retry_boundary_key(after_b),
                          after_b["automatic_recovery_by_boundary"],
                          "lane timing must not collapse to the phase key")
         still = orc.reserve_stage_attempt(

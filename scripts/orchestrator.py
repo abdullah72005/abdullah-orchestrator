@@ -13646,6 +13646,10 @@ def _control_binding(record, stop=None):
     material = {key: record.get(key) for key in
                 ("action", "attempt", "interrupt", "requested_at", "source")}
     stop = stop if isinstance(stop, dict) else {}
+    if stop.get("request_id"):
+        # The durable receipt is authoritative for its publication; raw copies
+        # (including delayed or repeated ones) are compatibility data only.
+        record = {}
     return {"revision": _control_revision(record),
             "sha256": content_hash(material),
             "stop_revision": _control_revision(stop),
@@ -13664,11 +13668,35 @@ def _read_control_ack(folder):
     return record if isinstance(record, dict) else {}
 
 
+def _ack_entry_matches(record, entry):
+    if not isinstance(entry, dict):
+        return False
+    request_id = record.get("request_id")
+    if request_id:
+        if entry.get("request_id"):
+            return (entry.get("request_id") == request_id
+                    and entry.get("sha256") == _stop_digest(record))
+        # Migrated single-generation ack: only the content digest survives.
+        return entry.get("sha256") == _stop_digest(record)
+    try:
+        if int(entry.get("revision") or 0) != _control_revision(record):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return entry.get("sha256") == _stop_digest(record)
+
+
 def _stop_acknowledged(record, ack):
-    """True only for the exact durable stop generation already cleared."""
+    """True only for a stop publication the clear transaction acknowledged."""
     if not isinstance(record, dict) or not _run_wide_control(record):
         return True
     ack = ack if isinstance(ack, dict) else {}
+    entries = ack.get("acknowledged")
+    if isinstance(entries, list):
+        if any(_ack_entry_matches(record, entry) for entry in entries):
+            return True
+    # Backward compatibility with the single-generation ack file written by
+    # earlier candidates: its top-level watermark is the latest cleared stop.
     try:
         acknowledged = int(ack.get("stop_revision") or 0)
     except (TypeError, ValueError):
@@ -13680,24 +13708,26 @@ def _stop_acknowledged(record, ack):
 
 
 def _effective_control(folder):
-    """One effective run-wide control view including the emergency receipt.
+    """One effective run-wide control view with receipt authority.
 
-    A stop is still effective unless the clear transaction acknowledged its
-    exact revision and digest.  A later receipt (or a different stop written by
-    the lock-free fallback) therefore survives an earlier clear even when that
-    clear's primary control write completes afterwards.
+    For a publication carrying ``request_id`` the durable receipt and its
+    acknowledgment are authoritative; ``control.json`` is only its compatibility
+    copy.  A delayed or repeated copy therefore cannot resurrect an acknowledged
+    Stop or hide a newer unacknowledged receipt.  Legacy raw-only Stops keep
+    their existing behavior when no receipt exists.
     """
     raw = _control_record(folder)
     stop = _read_run_stop(folder)
     ack = _read_control_ack(folder)
+    if stop:
+        if _stop_acknowledged(stop, ack):
+            return {"action": "run", "revision": max(
+                _control_revision(raw), _control_revision(stop))}
+        return stop
     if _run_wide_control(raw):
         if _stop_acknowledged(raw, ack):
-            # A delayed copy of an already acknowledged publication is inert.
-            raw = {"action": "run", "revision": _control_revision(raw)}
-        else:
-            return raw
-    if stop and not _stop_acknowledged(stop, ack):
-        return stop
+            return {"action": "run", "revision": _control_revision(raw)}
+        return raw
     return raw
 
 
@@ -13763,8 +13793,31 @@ def _clear_run_control_if_unchanged(folder, binding):
             stop = _read_run_stop(folder)
             if _control_binding(raw, stop) != binding:
                 return False, _effective_control(folder)
-            ack = {"stop_revision": _control_revision(stop),
-                   "stop_sha256": _stop_digest(stop) if stop else None,
+            previous_ack = _read_control_ack(folder)
+            acknowledged = previous_ack.get("acknowledged")
+            history = list(acknowledged) if isinstance(acknowledged, list) else []
+            if not history and previous_ack.get("stop_sha256"):
+                # Migrate the single-generation ack into the retained history.
+                history.append({
+                    "request_id": None,
+                    "revision": _control_revision({"revision": previous_ack.get(
+                        "stop_revision")}),
+                    "sha256": previous_ack.get("stop_sha256"),
+                    "cleared_at": previous_ack.get("cleared_at")})
+            publication = stop or (raw if _run_wide_control(raw) else {})
+            if publication:
+                entry = {
+                    "request_id": publication.get("request_id"),
+                    "revision": _control_revision(publication),
+                    "sha256": _stop_digest(publication),
+                    "cleared_at": now()}
+                if not any(_ack_entry_matches(publication, item)
+                           for item in history):
+                    history.append(entry)
+            ack = {"stop_revision": _control_revision(publication),
+                   "stop_sha256": (_stop_digest(publication)
+                                   if publication else None),
+                   "acknowledged": history[-50:],
                    "cleared_at": now()}
             atomic_json(folder / CONTROL_ACK_FILE, ack)
             atomic_json(path, {"action": "run",
@@ -33868,6 +33921,20 @@ def _automatic_recovery_view(state, *, key=None, now_moment=None):
     }
 
 
+def _recovery_policy_outcome(state):
+    """Expired/exhausted policy projection independent of owner liveness."""
+    if (not _automatic_continuation_enabled(state)
+            or state.get("active_job") or state.get("active_check")):
+        return None
+    view = _automatic_recovery_view(state)
+    if view.get("state") not in {"expired", "exhausted"}:
+        return None
+    return {
+        "reason_code": ("recovery_expired" if view["state"] == "expired"
+                        else "retry_exhausted"),
+        "state": view["state"], "recovery": view}
+
+
 def _recovery_terminal_outcome(state):
     """Stable terminal recovery outcome after the policy and owner both stop.
 
@@ -33875,11 +33942,8 @@ def _recovery_terminal_outcome(state):
     and a running owner remain monitor-only.  It never authorizes a retry or a
     consent gate; the protected operator reset remains a separate CLI action.
     """
-    if (not _automatic_continuation_enabled(state)
-            or state.get("active_job") or state.get("active_check")):
-        return None
-    view = _automatic_recovery_view(state)
-    if view.get("state") not in {"expired", "exhausted"}:
+    outcome = _recovery_policy_outcome(state)
+    if outcome is None:
         return None
     try:
         owner = continuation_owner_status(
@@ -33888,10 +33952,7 @@ def _recovery_terminal_outcome(state):
         owner = {}
     if owner.get("live") or owner.get("state") == "owner_present":
         return None
-    return {
-        "reason_code": ("recovery_expired" if view["state"] == "expired"
-                        else "retry_exhausted"),
-        "state": view["state"], "recovery": view}
+    return outcome
 
 
 def _automatic_recovery_conditions(state, boundary=None, *, key=None,
@@ -34493,6 +34554,19 @@ def retry_boundary_blocker(state, *, attempt_owner=None):
             prerequisites=["recovery_cooldown"],
             attempt_owner=attempt_owner)
     if retry.get("reason_code") == "recovery_expired":
+        policy = _recovery_policy_outcome(state)
+        if policy is not None:
+            terminal = _recovery_terminal_outcome(state)
+            if terminal is not None:
+                return _decision_payload(
+                    state, action="none", reason_code="recovery_expired",
+                    cls="recovery_terminal", prerequisites=[],
+                    attempt_owner=attempt_owner)
+            return _decision_payload(
+                state, action="orchestrator_status",
+                reason_code="recovery_expired", cls="recovery_finalizing",
+                prerequisites=["owner_terminal_write"],
+                attempt_owner=attempt_owner)
         return _decision_payload(
             state, action="orchestrator_status",
             reason_code="recovery_expired", cls="retry_exhausted",
@@ -34505,6 +34579,20 @@ def retry_boundary_blocker(state, *, attempt_owner=None):
             reason_code=retry.get("reason_code"), cls="monitor",
             prerequisites=["proven_stopped_execution", "current_source"],
             attempt_owner=attempt_owner)
+    if retry.get("reason_code") == "retry_exhausted":
+        policy = _recovery_policy_outcome(state)
+        if policy is not None:
+            terminal = _recovery_terminal_outcome(state)
+            if terminal is not None:
+                return _decision_payload(
+                    state, action="none", reason_code="retry_exhausted",
+                    cls="recovery_terminal", prerequisites=[],
+                    attempt_owner=attempt_owner)
+            return _decision_payload(
+                state, action="orchestrator_status",
+                reason_code="retry_exhausted", cls="recovery_finalizing",
+                prerequisites=["owner_terminal_write"],
+                attempt_owner=attempt_owner)
     run_id = state.get("id")
     return _decision_payload(
         state,
@@ -34708,6 +34796,11 @@ def next_action_for(state, *, attempt_owner=None):
         if (terminal and retry.get("reason_code") in {
                 "recovery_expired", "retry_exhausted"}):
             return "none"
+        if (retry.get("reason_code") in {"recovery_expired", "retry_exhausted"}
+                and _recovery_policy_outcome(state) is not None):
+            # The automatic owner still exists and is finalizing the blocked
+            # outcome; never fall through to the manual retry gate.
+            return "orchestrator_status"
         if retry.get("reason_code") == "attempt_pending_recovery":
             return "orchestrator_reconcile"
         if retry.get("reason_code") in {
@@ -34924,11 +35017,15 @@ def _display_pause_reason(state, decision=None):
             and not (state.get("active_job") or state.get("active_check"))
             and _automatic_continuation_enabled(state)):
         typed = decision if isinstance(decision, dict) else decision_view(state)
-        if typed.get("reason_code") == "recovery_expired":
-            return ("Automatic recovery window expired for retry boundary "
-                    f"{(typed.get('boundary') or {}).get('retry_boundary')}; "
-                    "no execution is active. Inspect the run and record a "
-                    "material change or a scoped retry-boundary reset.")
+        if typed.get("reason_code") in {"recovery_expired", "retry_exhausted"}:
+            terminal = _recovery_terminal_outcome(state)
+            if terminal is not None:
+                return (f"Automatic recovery {terminal['state']} for the saved "
+                        "retry boundary; the run is blocked with its passing "
+                        "verification preserved. No execution is active.")
+            return ("Automatic recovery is finalizing its blocked outcome with "
+                    "the durable owner; no execution is active. Observe status "
+                    "or wait; no retry is authorized.")
         if typed.get("reason_code") == "recovery_cooling":
             return ("Automatic recovery is cooling down for the saved retry "
                     "boundary; no execution is active and the owner will retry "
