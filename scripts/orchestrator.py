@@ -13643,13 +13643,13 @@ def _control_binding(record, stop=None):
     through the emergency receipt while the primary control lock is busy.
     """
     record = record if isinstance(record, dict) else {}
-    material = {key: record.get(key) for key in
-                ("action", "attempt", "interrupt", "requested_at", "source")}
     stop = stop if isinstance(stop, dict) else {}
     if stop.get("request_id"):
         # The durable receipt is authoritative for its publication; raw copies
         # (including delayed or repeated ones) are compatibility data only.
         record = {}
+    material = {key: record.get(key) for key in
+                ("action", "attempt", "interrupt", "requested_at", "source")}
     return {"revision": _control_revision(record),
             "sha256": content_hash(material),
             "stop_revision": _control_revision(stop),
@@ -33935,7 +33935,7 @@ def _recovery_policy_outcome(state):
         "state": view["state"], "recovery": view}
 
 
-def _recovery_terminal_outcome(state):
+def _recovery_terminal_outcome(state, *, owner=None):
     """Stable terminal recovery outcome after the policy and owner both stop.
 
     Returns None while a live attempt/check or owner still exists, so cooldown
@@ -33945,11 +33945,12 @@ def _recovery_terminal_outcome(state):
     outcome = _recovery_policy_outcome(state)
     if outcome is None:
         return None
-    try:
-        owner = continuation_owner_status(
-            folder=run_path(state.get("id")), state=state)
-    except (OSError, ValueError, TypeError):
-        owner = {}
+    if owner is None:
+        try:
+            owner = continuation_owner_status(
+                folder=run_path(state.get("id")), state=state)
+        except (OSError, ValueError, TypeError):
+            owner = {}
     if owner.get("live") or owner.get("state") == "owner_present":
         return None
     return outcome
@@ -34531,12 +34532,14 @@ def _typed_source_blocker(state):
     return None
 
 
-def retry_boundary_blocker(state, *, attempt_owner=None):
+def retry_boundary_blocker(state, *, attempt_owner=None, owner=None):
     """Authoritative retry-boundary blocker shared by status and resume.
 
     Returns the identical typed decision payload ``decision_view`` projects for
     an exhausted or unreconciled boundary, or None when the current boundary is
-    clean.  Read-only: consulting it never mutates the run.
+    clean.  Read-only: consulting it never mutates the run.  ``owner`` is one
+    already-observed continuation owner record, so a response cannot mix two
+    different owner reads.
     """
     retry = retry_boundary_exhausted(state)
     if not retry:
@@ -34556,7 +34559,7 @@ def retry_boundary_blocker(state, *, attempt_owner=None):
     if retry.get("reason_code") == "recovery_expired":
         policy = _recovery_policy_outcome(state)
         if policy is not None:
-            terminal = _recovery_terminal_outcome(state)
+            terminal = _recovery_terminal_outcome(state, owner=owner)
             if terminal is not None:
                 return _decision_payload(
                     state, action="none", reason_code="recovery_expired",
@@ -34582,7 +34585,7 @@ def retry_boundary_blocker(state, *, attempt_owner=None):
     if retry.get("reason_code") == "retry_exhausted":
         policy = _recovery_policy_outcome(state)
         if policy is not None:
-            terminal = _recovery_terminal_outcome(state)
+            terminal = _recovery_terminal_outcome(state, owner=owner)
             if terminal is not None:
                 return _decision_payload(
                     state, action="none", reason_code="retry_exhausted",
@@ -34606,18 +34609,18 @@ def retry_boundary_blocker(state, *, attempt_owner=None):
         attempt_owner=attempt_owner)
 
 
-def decision_view(state, *, attempt_owner=None):
+def decision_view(state, *, attempt_owner=None, owner=None):
     """One typed admission/recovery projection shared by every read path.
 
     Additive to the existing ``next_action`` strings: callers may keep using
     the established action while a machine-readable reason code, class,
     prerequisites and boundary are also available.
     """
-    action = next_action_for(state, attempt_owner=attempt_owner)
+    action = next_action_for(state, attempt_owner=attempt_owner, owner=owner)
     status = state.get("status")
     if status in FINAL_STATES or action == "none":
         if action == "none" and status not in FINAL_STATES:
-            terminal = _recovery_terminal_outcome(state)
+            terminal = _recovery_terminal_outcome(state, owner=owner)
             if terminal:
                 return _decision_payload(
                     state, action="none",
@@ -34626,7 +34629,8 @@ def decision_view(state, *, attempt_owner=None):
                     attempt_owner=attempt_owner)
         return _decision_payload(state, action="none", reason_code="terminal",
                                  cls="none", attempt_owner=attempt_owner)
-    blocker = retry_boundary_blocker(state, attempt_owner=attempt_owner)
+    blocker = retry_boundary_blocker(state, attempt_owner=attempt_owner,
+                                     owner=owner)
     if blocker:
         return blocker
     conflict = None
@@ -34727,7 +34731,7 @@ def decision_view(state, *, attempt_owner=None):
                              attempt_owner=attempt_owner)
 
 
-def next_action_for(state, *, attempt_owner=None):
+def next_action_for(state, *, attempt_owner=None, owner=None):
     """One current continuation action shared by stage, status and recovery.
 
     ``attempt_owner`` is the journal-matched ownership already computed by
@@ -34792,7 +34796,7 @@ def next_action_for(state, *, attempt_owner=None):
         return "orchestrator_runs"
     retry = retry_boundary_exhausted(state)
     if retry:
-        terminal = _recovery_terminal_outcome(state)
+        terminal = _recovery_terminal_outcome(state, owner=owner)
         if (terminal and retry.get("reason_code") in {
                 "recovery_expired", "retry_exhausted"}):
             return "none"
@@ -34807,7 +34811,7 @@ def next_action_for(state, *, attempt_owner=None):
                 "recovery_cooling", "recovery_expired",
                 "recovery_unproven"}:
             blocker = retry_boundary_blocker(
-                state, attempt_owner=attempt_owner)
+                state, attempt_owner=attempt_owner, owner=owner)
             return (blocker or {}).get("action") or "orchestrator_status"
         return retry.get("operator_action") or "orchestrator_reconcile"
     if status == "awaiting_plan_approval":
@@ -34833,11 +34837,12 @@ def next_action_for(state, *, attempt_owner=None):
         return "operator: " + route_refusal["action"]
     if status in {"paused", "blocked", "rate_limited", "uncertain"}:
         if _automatic_continuation_enabled(state):
-            try:
-                owner = continuation_owner_status(
-                    folder=run_path(state.get("id")), state=state)
-            except (OSError, ValueError, TypeError):
-                owner = {}
+            if owner is None:
+                try:
+                    owner = continuation_owner_status(
+                        folder=run_path(state.get("id")), state=state)
+                except (OSError, ValueError, TypeError):
+                    owner = {}
             if owner.get("live"):
                 # The durable owner is already reconciling or cooling down.
                 # The chat observes canonical progress; it must not reset the
@@ -34875,14 +34880,15 @@ def batch_identifier(state):
             "index": index, "total": total}
 
 
-def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
+def next_stage_preview(state, *, attempt_owner=None, started=None, job=None,
+                       owner=None):
     batch = batch_identifier(state)
     if state.get("status") in FINAL_STATES:
         return {"action": "none", "phase": state.get("phase"), "agent": None,
                 "agent_label": "Complete", "task": "Run is complete.",
                 "expected": "No further action.", "batch": batch,
                 "started_at": None, "role": None, "model": None, "effort": None,
-                "decision": decision_view(state, attempt_owner=attempt_owner)}
+                "decision": decision_view(state, attempt_owner=attempt_owner, owner=owner)}
     if state.get("status") == "checkout_conflict":
         return {"action": "orchestrator_runs", "phase": state.get("phase"),
                 "agent": None, "agent_label": "Checkout conflict",
@@ -34890,7 +34896,7 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
                 "expected": "An explicit operator resolution, not another stage.",
                 "batch": batch, "started_at": None, "role": None,
                 "model": None, "effort": None,
-                "decision": decision_view(state, attempt_owner=attempt_owner)}
+                "decision": decision_view(state, attempt_owner=attempt_owner, owner=owner)}
     if attempt_owner == "active" and isinstance(started, dict) and started:
         # A foreground call owns this attempt.  Report the captured attempt,
         # never the pending phase's route or the mutable pin.  The continuation
@@ -34899,7 +34905,7 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
         role = started.get("role")
         route = _attempt_route(started, job)
         return {
-            "action": next_action_for(state, attempt_owner=attempt_owner),
+            "action": next_action_for(state, attempt_owner=attempt_owner, owner=owner),
             "phase": stage,
             "agent": role,
             "agent_label": (started.get("agent_label")
@@ -34921,16 +34927,16 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
             "route_source": route.get("route_source"),
             "config_route_differs": route.get("differs_from_configured"),
             "expected_phase": state.get("phase"),
-            "decision": decision_view(state, attempt_owner=attempt_owner)}
+            "decision": decision_view(state, attempt_owner=attempt_owner, owner=owner)}
     if state.get("status") in PAUSED_STATES or state.get("active_job") or state.get("active_check"):
-        return {"action": next_action_for(state, attempt_owner=attempt_owner),
+        return {"action": next_action_for(state, attempt_owner=attempt_owner, owner=owner),
                 "phase": state.get("phase"),
                 "agent": None, "agent_label": "Paused",
-                "task": (_display_pause_reason(state)
+                "task": (_display_pause_reason(state, owner=owner)
                          or "Resume or reconcile the run."),
                 "expected": "A safe, verified next state.", "batch": batch,
                 "started_at": None, "role": None, "model": None, "effort": None,
-                "decision": decision_view(state, attempt_owner=attempt_owner)}
+                "decision": decision_view(state, attempt_owner=attempt_owner, owner=owner)}
     stage = state.get("phase")
     role = stage_agent_role(stage)
     route = effective_route(state, role)
@@ -34950,7 +34956,7 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
             "route_source": route.get("source"),
             "config_route_differs": route.get("differs_from_configured"),
             "expected_phase": stage,
-            "decision": decision_view(state, attempt_owner=attempt_owner)}
+            "decision": decision_view(state, attempt_owner=attempt_owner, owner=owner)}
 
 
 def stage_verdict(state, stage):
@@ -35004,7 +35010,7 @@ _LEGACY_RECONCILE_PAUSE = (
     "Reconciled by operator; approval required before resume")
 
 
-def _display_pause_reason(state, decision=None):
+def _display_pause_reason(state, decision=None, owner=None):
     """Truthful display copy for a legacy generic reconcile pause.
 
     Old saved runs stored one generic sentence for every reconciliation,
@@ -35016,9 +35022,10 @@ def _display_pause_reason(state, decision=None):
     if (state.get("status") in PAUSED_STATES
             and not (state.get("active_job") or state.get("active_check"))
             and _automatic_continuation_enabled(state)):
-        typed = decision if isinstance(decision, dict) else decision_view(state)
+        typed = decision if isinstance(decision, dict) else decision_view(
+            state, owner=owner)
         if typed.get("reason_code") in {"recovery_expired", "retry_exhausted"}:
-            terminal = _recovery_terminal_outcome(state)
+            terminal = _recovery_terminal_outcome(state, owner=owner)
             if terminal is not None:
                 return (f"Automatic recovery {terminal['state']} for the saved "
                         "retry boundary; the run is blocked with its passing "
@@ -35035,7 +35042,8 @@ def _display_pause_reason(state, decision=None):
     if state.get("active_job") or state.get("active_check"):
         return text
     suffix = text[len(_LEGACY_RECONCILE_PAUSE):].strip(" ;")
-    typed = decision if isinstance(decision, dict) else decision_view(state)
+    typed = decision if isinstance(decision, dict) else decision_view(
+        state, owner=owner)
     if ("authorization requirement" in suffix.casefold()):
         return text
     if (typed.get("action") == "orchestrator_resume"
@@ -36356,7 +36364,7 @@ def _stopped_dispatch_view(job, state, launched, reason=None):
 
 
 def launch_view(state, *, started=None, ended=None, job=None, records=None,
-                attempt_owner=None):
+                attempt_owner=None, owner=None):
     """Durable statement of whether this attempt's model actually launched.
 
     A status word never proves a launch: only the guard launch record, a
@@ -36378,7 +36386,7 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
     job_status = job.get("status")
     launched = bool(job) and _attempt_was_launched(job)
     job_reason = _safe_progress_text(job.get("error"), 240)
-    next_action = next_action_for(state, attempt_owner=attempt_owner)
+    next_action = next_action_for(state, attempt_owner=attempt_owner, owner=owner)
     view = {"worker_started": launched, "model_active": False,
             "model_calls": None, "actor": "unknown",
             "actor_label": _LAUNCH_ACTOR_LABELS["unknown"],
@@ -36839,7 +36847,7 @@ def _progress_projection(records, attempt, started, ended, recent_milestones):
             "replay_events": replay_events}
 
 
-def stage_snapshot(folder, state):
+def stage_snapshot(folder, state, *, owner_view=None):
     """Read-only progress for the most recent stage attempt in a run."""
     records = journal_tail_bounded(folder, 200)
     started, ended = _attempt_markers(folder, records, state)
@@ -36930,9 +36938,11 @@ def stage_snapshot(folder, state):
     if not isinstance(batch, dict):
         batch = batch_identifier(state)
     next_preview = next_stage_preview(state, attempt_owner=attempt_owner,
-                                      started=started, job=attempt_job)
+                                      started=started, job=attempt_job,
+                                      owner=owner_view)
     next_phase = next_preview.get("phase")
-    current_action = next_action_for(state, attempt_owner=attempt_owner)
+    current_action = next_action_for(state, attempt_owner=attempt_owner,
+                                     owner=owner_view)
     derived_from = (ended or {}).get("derived_from") if ended else None
     terminal_source = None
     if ended is not None:
@@ -36946,7 +36956,8 @@ def stage_snapshot(folder, state):
     final_allowed = final_answer_allowed(state, current_action, active=active)
     outcome = (ended or {}).get("outcome")
     launch = launch_view(state, started=started, ended=ended, job=attempt_job,
-                         records=records, attempt_owner=attempt_owner)
+                         records=records, attempt_owner=attempt_owner,
+                         owner=owner_view)
     activity = _stage_activity(state, started or {}, ended, records, ownership, folder)
     quiet_age_available = quiet is not None and quiet >= PROGRESS_HEARTBEAT_SECONDS
     heartbeat = None
@@ -37123,7 +37134,9 @@ def wait_run(run_id, attempt_id=None, timeout_seconds=None):
     deadline = time.monotonic() + limit
     while True:
         folder, state = load(run_id)
-        snapshot = stage_snapshot(folder, state)
+        owner_observation = continuation_owner_status(
+            folder=folder, state=state)
+        snapshot = stage_snapshot(folder, state, owner_view=owner_observation)
         current = snapshot.get("attempt_id")
         live = bool(snapshot.get("active"))
         if attempt_id is not None and current != attempt_id:
@@ -37136,8 +37149,7 @@ def wait_run(run_id, attempt_id=None, timeout_seconds=None):
                 "final_allowed": bool(snapshot.get("final_allowed")),
                 "status_line": status_line(snapshot, state),
                 "stage_progress": snapshot,
-                "continuation": continuation_owner_status(
-                    folder=folder, state=state),
+                "continuation": owner_observation,
                 "recovery": _automatic_recovery_view(state),
             }
         result = {
@@ -37158,8 +37170,7 @@ def wait_run(run_id, attempt_id=None, timeout_seconds=None):
             "check_progress": snapshot.get("check_progress"),
             "next": snapshot.get("next"),
             "launch": snapshot.get("launch"),
-            "continuation": continuation_owner_status(
-                folder=folder, state=state),
+            "continuation": owner_observation,
             "recovery": _automatic_recovery_view(state),
             "timed_out": False,
         }
@@ -37642,7 +37653,7 @@ def status_line(snapshot, state=None):
 
 
 def stage_payload(folder, state, stage, role, task, expected, elapsed, error=None,
-                  *, started=None):
+                  *, started=None, owner=None):
     status = state.get("status")
     started = started or {}
     disposition = state.get("stage_disposition")
@@ -37686,10 +37697,11 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
             "summary": summary,
             "report": compact_report(stage_report(state, stage, folder)),
             "plan_view": plan_view(state, folder) if stage == "plan" else None,
-            "error": error, "pause_reason": _display_pause_reason(state),
+            "error": error, "pause_reason": _display_pause_reason(
+                state, owner=owner),
             "progress_line": progress,
             "next_action": (live_progress.get("next_action")
-                            or next_action_for(state, attempt_owner=attempt_owner)),
+                            or next_action_for(state, attempt_owner=attempt_owner, owner=owner)),
             "final_allowed": live_progress.get("final_allowed"),
             "launch": live_progress.get("launch"),
             "progress": {
@@ -37731,9 +37743,10 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
             "recovery": (state.get("review_recovery")
                          if state.get("verification") is None else None),
             "recovery_classification": recovery_classification(
-                state, attempt_owner=attempt_owner),
-            "decision": decision_view(state, attempt_owner=attempt_owner),
-            "progression": progression_view(state, attempt_owner=attempt_owner),
+                state, attempt_owner=attempt_owner, owner=owner),
+            "decision": decision_view(state, attempt_owner=attempt_owner, owner=owner),
+            "progression": progression_view(
+                state, attempt_owner=attempt_owner, owner=owner),
             "consultation": consultation_view(state),
             "execution_environment": execution_environment(
                 state.get("project")),
@@ -38269,15 +38282,21 @@ def _parallel_status(state):
 
 def status_run(run_id):
     folder, state = load(run_id)
+    # One continuation-owner observation feeds every field in this response.
+    # A terminal write during construction must not split action/decision/final
+    # eligibility across different reads.
+    owner_observation = continuation_owner_status(folder=folder, state=state)
     job = state.get("active_job") or {}
     conflict = checkout_conflict(state) if state.get("status") not in FINAL_STATES else None
     started_event, ended_event = _last_stage_markers(folder)
-    progress = stage_snapshot(folder, state)
+    progress = stage_snapshot(folder, state, owner_view=owner_observation)
     attempt_owner = progress.get("attempt_owner")
     next_preview = (progress.get("next_preview")
-                    or next_stage_preview(state, attempt_owner=attempt_owner))
+                    or next_stage_preview(state, attempt_owner=attempt_owner,
+                                          owner=owner_observation))
     continuation = (progress.get("next_action")
-                    or next_action_for(state, attempt_owner=attempt_owner))
+                    or next_action_for(state, attempt_owner=attempt_owner,
+                                       owner=owner_observation))
     return {
         "ok": True, "run_id": run_id,
         "status": "checkout_conflict" if conflict else state.get("status"),
@@ -38303,7 +38322,8 @@ def status_run(run_id):
                         "next_action": (ended_event or {}).get("next_action")}
                        if started_event else None),
         "total_batches": len((state.get("plan") or {}).get("batches", [])),
-        "pause_reason": _display_pause_reason(state),
+        "pause_reason": _display_pause_reason(
+            state, owner=owner_observation),
         "active_job": ({key: job.get(key) for key in
                         ("id", "kind", "role", "status", "pid", "sid", "error", "seconds")}
                        if job else None),
@@ -38334,15 +38354,16 @@ def status_run(run_id):
         "checkout_conflict": conflict,
         "next_action": continuation, "next": next_preview,
         "final_allowed": progress.get("final_allowed"),
-        "continuation": continuation_owner_status(
-            folder=folder, state=state),
+        "continuation": owner_observation,
         "recovery": _automatic_recovery_view(state),
         "updated_at": state.get("updated_at"), "run_dir": str(folder),
         "progress_line": _progress_line(state),
         "recovery_classification": recovery_classification(
-            state, attempt_owner=attempt_owner),
-        "decision": decision_view(state, attempt_owner=attempt_owner),
-        "progression": progression_view(state, attempt_owner=attempt_owner),
+            state, attempt_owner=attempt_owner, owner=owner_observation),
+        "decision": decision_view(
+            state, attempt_owner=attempt_owner, owner=owner_observation),
+        "progression": progression_view(
+            state, attempt_owner=attempt_owner, owner=owner_observation),
         "consultation": consultation_view(state),
         "execution_environment": execution_environment(state.get("project")),
         "check_exceptions": [
@@ -40903,7 +40924,7 @@ def grant_check_exception(run_id, argv, *, reason, authorized_by,
                      "deployment, credential or external-access action.")}
 
 
-def _recovery_classification_body(state, *, attempt_owner=None):
+def _recovery_classification_body(state, *, attempt_owner=None, owner=None):
     """Bounded classification of what may happen next, and by whom.
 
     The classification is derived from the same :func:`next_action_for`
@@ -40913,7 +40934,7 @@ def _recovery_classification_body(state, *, attempt_owner=None):
     status = state.get("status")
     job = state.get("active_job") or {}
     check = state.get("active_check") or {}
-    action = next_action_for(state, attempt_owner=attempt_owner)
+    action = next_action_for(state, attempt_owner=attempt_owner, owner=owner)
     if status in FINAL_STATES or action == "none":
         return {"class": "none", "bounded": True, "next_action": "none",
                 "reason": "The run reached a final state"}
@@ -40970,7 +40991,7 @@ def _recovery_classification_body(state, *, attempt_owner=None):
                 "next_action": "orchestrator_runs",
                 "reason": "Checkout ownership must be resolved explicitly"}
     if action == "orchestrator_resume":
-        typed = decision_view(state, attempt_owner=attempt_owner)
+        typed = decision_view(state, attempt_owner=attempt_owner, owner=owner)
         reason = str(_display_pause_reason(state, typed) or "")
         if status == "rate_limited":
             return {"class": "retry_stage", "bounded": True,
@@ -41046,10 +41067,11 @@ def _recovery_classification_body(state, *, attempt_owner=None):
             "reason": "No intervention is required; continue automatically"}
 
 
-def recovery_classification(state, *, attempt_owner=None):
+def recovery_classification(state, *, attempt_owner=None, owner=None):
     """Recovery class plus the shared typed admission decision."""
-    result = _recovery_classification_body(state, attempt_owner=attempt_owner)
-    decision = decision_view(state, attempt_owner=attempt_owner)
+    result = _recovery_classification_body(
+        state, attempt_owner=attempt_owner, owner=owner)
+    decision = decision_view(state, attempt_owner=attempt_owner, owner=owner)
     result["action"] = decision["action"]
     result["reason_code"] = decision["reason_code"]
     result["prerequisites"] = decision.get("prerequisites") or []
@@ -41058,13 +41080,14 @@ def recovery_classification(state, *, attempt_owner=None):
     return result
 
 
-def progression_view(state, *, attempt_owner=None):
+def progression_view(state, *, attempt_owner=None, owner=None):
     """Automatic progression is supervisor policy, not coordinator consent."""
     return {"automatic": True,
             "consultation_required": bool(state.get("plan_approval")),
             "approval_never_required_for": ["complexity", "risk", "writer count"],
-            "recovery": recovery_classification(state, attempt_owner=attempt_owner),
-            "next_action": next_action_for(state, attempt_owner=attempt_owner)}
+            "recovery": recovery_classification(
+                state, attempt_owner=attempt_owner, owner=owner),
+            "next_action": next_action_for(state, attempt_owner=attempt_owner, owner=owner)}
 
 
 MCP_TOOLS = [
