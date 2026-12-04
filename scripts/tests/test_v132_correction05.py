@@ -320,7 +320,9 @@ class Correction05Tests(unittest.TestCase):
         decision = orc.decision_view(expired)
         self.assertEqual(decision["reason_code"], "recovery_expired")
         self.assertEqual(orc.next_action_for(expired), decision["action"])
-        self.assertEqual(decision["action"], "orchestrator_status")
+        self.assertEqual(decision["action"], "none")
+        self.assertTrue(orc.final_answer_allowed(
+            expired, orc.next_action_for(expired)))
         self.assertIn("expired", orc._display_pause_reason(expired).casefold())
 
         unproven = copy.deepcopy(cooling)

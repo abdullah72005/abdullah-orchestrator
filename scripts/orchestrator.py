@@ -13628,11 +13628,11 @@ def _control_revision(record):
 
 
 def _stop_digest(record):
-    """Digest of a durable stop request, independent of its primary copy."""
+    """Digest of one durable stop publication, including its unique request id."""
     record = record if isinstance(record, dict) else {}
     material = {key: record.get(key) for key in
                 ("action", "attempt", "interrupt", "requested_at", "source",
-                 "reason")}
+                 "reason", "request_id")}
     return content_hash(material)
 
 
@@ -13690,8 +13690,12 @@ def _effective_control(folder):
     raw = _control_record(folder)
     stop = _read_run_stop(folder)
     ack = _read_control_ack(folder)
-    if _run_wide_control(raw) and not _stop_acknowledged(raw, ack):
-        return raw
+    if _run_wide_control(raw):
+        if _stop_acknowledged(raw, ack):
+            # A delayed copy of an already acknowledged publication is inert.
+            raw = {"action": "run", "revision": _control_revision(raw)}
+        else:
+            return raw
     if stop and not _stop_acknowledged(stop, ack):
         return stop
     return raw
@@ -13712,7 +13716,8 @@ def _atomic_control_json(folder, payload):
         raw = _control_record(folder)
         stop = _read_run_stop(folder)
         revision = max(_control_revision(raw), _control_revision(stop)) + 1
-        record = {**payload, "revision": revision}
+        record = {**payload, "revision": revision,
+                  "request_id": uuid.uuid4().hex[:16]}
         atomic_json(folder / RUN_STOP_FILE, record)
         try:
             with _control_write_lock(folder):
@@ -33777,8 +33782,8 @@ def _recovery_history(state, *, create=False):
     return history
 
 
-def _automatic_recovery_record(state, *, create=False):
-    """Return the persisted recovery record for this exact logical boundary.
+def _automatic_recovery_record(state, *, key=None, create=False):
+    """Return the persisted recovery record for one exact logical boundary.
 
     Read paths never create, migrate or replace history.  Write paths migrate
     the legacy single record and keep ``automatic_recovery`` as a compatibility
@@ -33786,10 +33791,10 @@ def _automatic_recovery_record(state, *, create=False):
     """
     if not _automatic_continuation_enabled(state):
         return None
-    key = retry_boundary_key(state)
+    key = key or retry_boundary_key(state)
     history = _recovery_history(state, create=False)
     if isinstance(history, dict) and isinstance(history.get(key), dict):
-        if create:
+        if create and key == retry_boundary_key(state):
             state["automatic_recovery"] = history[key]
         return history[key]
     legacy = state.get("automatic_recovery")
@@ -33803,7 +33808,8 @@ def _automatic_recovery_record(state, *, create=False):
     history = _recovery_history(state, create=True)
     record = _new_recovery_record(key)
     history[key] = record
-    state["automatic_recovery"] = record
+    if key == retry_boundary_key(state):
+        state["automatic_recovery"] = record
     return record
 
 
@@ -33813,14 +33819,15 @@ def _recovery_transient_failures(state, boundary):
             and item.get("failure_class") in {"transient", "rate_limit"}]
 
 
-def _automatic_recovery_view(state, *, now_moment=None):
+def _automatic_recovery_view(state, *, key=None, now_moment=None):
     """Read-only recovery/cooldown projection for status, wait and decisions."""
-    record = _automatic_recovery_record(state)
+    key = key or retry_boundary_key(state)
+    record = _automatic_recovery_record(state, key=key)
     if record is None:
         return {"enabled": False, "state": "manual", "policy": None,
                 "next_attempt_at": None, "cooldown_seconds": 0,
                 "attempts": 0, "max_attempts": AUTOMATIC_RECOVERY_MAX_ATTEMPTS}
-    key, boundary = _retry_boundary(state)
+    boundary = _retry_boundary_for_key(state, key)
     failures = _recovery_transient_failures(state, boundary)
     attempts = max(int(record.get("attempts") or 0), len(failures))
     moment = now_moment or _clock_moment()
@@ -33861,13 +33868,41 @@ def _automatic_recovery_view(state, *, now_moment=None):
     }
 
 
-def _automatic_recovery_conditions(state, boundary=None, *, now_moment=None):
+def _recovery_terminal_outcome(state):
+    """Stable terminal recovery outcome after the policy and owner both stop.
+
+    Returns None while a live attempt/check or owner still exists, so cooldown
+    and a running owner remain monitor-only.  It never authorizes a retry or a
+    consent gate; the protected operator reset remains a separate CLI action.
+    """
+    if (not _automatic_continuation_enabled(state)
+            or state.get("active_job") or state.get("active_check")):
+        return None
+    view = _automatic_recovery_view(state)
+    if view.get("state") not in {"expired", "exhausted"}:
+        return None
+    try:
+        owner = continuation_owner_status(
+            folder=run_path(state.get("id")), state=state)
+    except (OSError, ValueError, TypeError):
+        owner = {}
+    if owner.get("live") or owner.get("state") == "owner_present":
+        return None
+    return {
+        "reason_code": ("recovery_expired" if view["state"] == "expired"
+                        else "retry_exhausted"),
+        "state": view["state"], "recovery": view}
+
+
+def _automatic_recovery_conditions(state, boundary=None, *, key=None,
+                                   now_moment=None):
     """Prove the persisted recovery policy may redispatch this failed attempt.
 
     This is the single authoritative decision shared by the continuation owner,
     normal resume, dispatch admission and status.  It is strictly read-only: it
     never creates, migrates or replaces recovery history.
     """
+    key = key or retry_boundary_key(state)
     if not _automatic_continuation_enabled(state):
         return {"allowed": False, "reason": "not_automatic",
                 "reason_code": "not_automatic"}
@@ -33882,7 +33917,7 @@ def _automatic_recovery_conditions(state, boundary=None, *, now_moment=None):
         return {"allowed": False, "reason": "authority_or_source_gate",
                 "reason_code": "recovery_blocked"}
     if boundary is None:
-        _key, boundary = _retry_boundary(state)
+        boundary = _retry_boundary_for_key(state, key)
     if not isinstance(boundary, dict):
         return {"allowed": False, "reason": "no_boundary",
                 "reason_code": "no_boundary"}
@@ -33904,7 +33939,7 @@ def _automatic_recovery_conditions(state, boundary=None, *, now_moment=None):
            or item.get("source_intact") is not True for item in failures):
         return {"allowed": False, "reason": "recovery_unproven",
                 "reason_code": "recovery_unproven"}
-    view = _automatic_recovery_view(state, now_moment=now_moment)
+    view = _automatic_recovery_view(state, key=key, now_moment=now_moment)
     if view["state"] == "exhausted":
         return {"allowed": False, "reason": "exhausted",
                 "reason_code": "retry_exhausted", "view": view}
@@ -33997,18 +34032,18 @@ def _retry_ledger(state):
     return ledger
 
 
-def _retry_boundary(state, *, phase=None, batch_index=None, lane=None, create=False):
-    key = retry_boundary_key(state, phase=phase, batch_index=batch_index, lane=lane)
+def _retry_boundary_for_key(state, key, *, create=False):
+    """Look up one exact recorded logical boundary by its ledger key."""
     if create:
         ledger = _retry_ledger(state)
         boundary = ledger["boundaries"].setdefault(key, {})
     else:
         ledger = state.get("retry_ledger")
         if not isinstance(ledger, dict):
-            return key, None
+            return None
         boundary = (ledger.get("boundaries") or {}).get(key)
         if not isinstance(boundary, dict):
-            return key, None
+            return None
     boundary.setdefault("version", RETRY_LEDGER_VERSION)
     boundary.setdefault("attempts", [])
     boundary.setdefault("exhausted", False)
@@ -34016,6 +34051,12 @@ def _retry_boundary(state, *, phase=None, batch_index=None, lane=None, create=Fa
     boundary.setdefault("created_at", now())
     if not isinstance(boundary.get("attempts"), list):
         boundary["attempts"] = []
+    return boundary
+
+
+def _retry_boundary(state, *, phase=None, batch_index=None, lane=None, create=False):
+    key = retry_boundary_key(state, phase=phase, batch_index=batch_index, lane=lane)
+    boundary = _retry_boundary_for_key(state, key, create=create)
     return key, boundary
 
 
@@ -34031,13 +34072,13 @@ def retry_boundary_exhausted(state, *, phase=None, batch_index=None, lane=None):
         f"\"<material change or scoped recovery>\" "
         f"--confirm retry-boundary:{run_id}")
     if boundary.get("exhausted"):
-        if _automatic_recovery_conditions(state, boundary)["allowed"]:
+        if _automatic_recovery_conditions(state, boundary, key=key)["allowed"]:
             return None
         return {"reason_code": "retry_exhausted", "boundary_key": key,
                 "auto_redispatches": boundary.get("auto_redispatches", 0),
                 "attempts": list(boundary.get("attempts") or []),
                 "operator_action": operator_action,
-                "recovery": _automatic_recovery_view(state)}
+                "recovery": _automatic_recovery_view(state, key=key)}
     pending = [item for item in boundary.get("attempts") or []
                if isinstance(item, dict)
                and item.get("outcome") is None and item.get("dispatched")]
@@ -34049,7 +34090,7 @@ def retry_boundary_exhausted(state, *, phase=None, batch_index=None, lane=None):
             and not boundary.get("exhausted")
             and not state.get("active_job")
             and not state.get("active_check")):
-        admission = _automatic_recovery_conditions(state, boundary)
+        admission = _automatic_recovery_conditions(state, boundary, key=key)
         if (not admission.get("allowed")
                 and admission.get("reason_code") in {
                     "recovery_cooling", "recovery_expired",
@@ -34104,7 +34145,7 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
     prior_transient = [item for item in budgeted
                        if item.get("failure_class") in {"transient", "rate_limit"}]
     if prior_transient and _automatic_continuation_enabled(state):
-        admission = _automatic_recovery_conditions(state, boundary)
+        admission = _automatic_recovery_conditions(state, boundary, key=key)
         if not admission.get("allowed"):
             return {"allowed": False,
                     "reason_code": admission.get("reason_code")
@@ -34113,13 +34154,13 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
                     "boundary_key": key, "automatic": True,
                     "recovery": admission.get("view"),
                     "attempts": list(attempts)}
-        recovery_record = _automatic_recovery_record(state, create=True)
+        recovery_record = _automatic_recovery_record(state, key=key, create=True)
         if isinstance(recovery_record, dict):
             recovery_record["attempts"] = max(
                 int(recovery_record.get("attempts") or 0),
                 len(prior_transient))
     if boundary.get("exhausted"):
-        recovery = _automatic_recovery_conditions(state, boundary)
+        recovery = _automatic_recovery_conditions(state, boundary, key=key)
         if not recovery.get("allowed"):
             return {"allowed": False, "reason_code": "retry_exhausted",
                     "boundary_key": key, "automatic": False,
@@ -34157,7 +34198,7 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
             boundary["updated_at"] = at or now()
             return {"allowed": False, "reason_code": "retry_exhausted",
                     "boundary_key": key, "automatic": False,
-                    "recovery": _automatic_recovery_view(state),
+                    "recovery": _automatic_recovery_view(state, key=key),
                     "attempts": list(attempts)}
     record = {
         "attempt_id": attempt_id or uuid.uuid4().hex[:16],
@@ -34243,7 +34284,8 @@ def close_retry_attempt(state, *, outcome, reason_code="complete",
     if len(transient) >= _retry_capacity(state, boundary):
         boundary["exhausted"] = True
         boundary["exhausted_reason"] = "retry_budget"
-    recovery = _automatic_recovery_record(state, create=bool(transient))
+    recovery = _automatic_recovery_record(
+        state, key=key, create=bool(transient))
     if isinstance(recovery, dict):
         if outcome == "complete":
             recovery.update({"state": "complete", "next_attempt_at": None,
@@ -34486,6 +34528,14 @@ def decision_view(state, *, attempt_owner=None):
     action = next_action_for(state, attempt_owner=attempt_owner)
     status = state.get("status")
     if status in FINAL_STATES or action == "none":
+        if action == "none" and status not in FINAL_STATES:
+            terminal = _recovery_terminal_outcome(state)
+            if terminal:
+                return _decision_payload(
+                    state, action="none",
+                    reason_code=terminal["reason_code"],
+                    cls="recovery_terminal", prerequisites=[],
+                    attempt_owner=attempt_owner)
         return _decision_payload(state, action="none", reason_code="terminal",
                                  cls="none", attempt_owner=attempt_owner)
     blocker = retry_boundary_blocker(state, attempt_owner=attempt_owner)
@@ -34654,6 +34704,10 @@ def next_action_for(state, *, attempt_owner=None):
         return "orchestrator_runs"
     retry = retry_boundary_exhausted(state)
     if retry:
+        terminal = _recovery_terminal_outcome(state)
+        if (terminal and retry.get("reason_code") in {
+                "recovery_expired", "retry_exhausted"}):
+            return "none"
         if retry.get("reason_code") == "attempt_pending_recovery":
             return "orchestrator_reconcile"
         if retry.get("reason_code") in {

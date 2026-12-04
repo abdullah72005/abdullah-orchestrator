@@ -262,6 +262,15 @@ class ContinuationV132Tests(unittest.TestCase):
         self.wait_for(
             lambda: orc.continuation_owner_status(self.run_id)["state"]
             == "stopped", timeout=15)
+        terminal = orc.status_run(self.run_id)
+        self.assertEqual(terminal["next_action"], "none")
+        self.assertTrue(terminal["final_allowed"])
+        self.assertEqual(terminal["decision"]["action"], "none")
+        self.assertEqual(terminal["decision"]["reason_code"],
+                         "retry_exhausted")
+        waited = orc.wait_run(self.run_id, timeout_seconds=0.2)
+        self.assertEqual(waited.get("next_action"), "none")
+        self.assertTrue(waited.get("final_allowed"))
 
     def test_automatic_stage_call_attaches_without_a_duplicate_dispatch(self):
         with patch.object(
