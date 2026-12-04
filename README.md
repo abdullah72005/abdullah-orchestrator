@@ -65,8 +65,9 @@ Normal runs are automatic by default: `orchestrator_start` starts one per-run
 continuation owner in the same WSL runtime, so the saved run keeps progressing
 after the initiating chat ends. A fresh chat uses `orchestrator_attach` and sees
 the same attempt or durable completion; `status`/`wait` remain read-only. The
-explicit foreground path is preserved with `automatic: false` at start or
-`manual: true` on one stage. Transient recovery is a persisted, capped policy
+explicit foreground path is preserved with `automatic: false` at start; a
+per-call `manual: true` cannot create a second dispatcher on an automatic run.
+Transient recovery is a persisted, capped policy
 (five proven-stopped attempts, 5–80 s cooldowns, six-hour window), never an
 inferred new route or paid escalation.
 

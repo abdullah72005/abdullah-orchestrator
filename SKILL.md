@@ -41,8 +41,10 @@ worker. `status` and `wait` stay read-only and never launch a replacement while
 an owner is live.
 
 `orchestrator_stage` on an automatic run attaches and relays canonical progress;
-it does not dispatch. Use `automatic: false` at start (or `manual: true` on one
-call) for the explicit foreground path. Transient recovery is persisted: up to
+it does not dispatch, and a per-call `manual: true` cannot turn it into a second
+dispatcher. Use `automatic: false` at start to choose the explicit foreground
+path. One dispatcher owns a run for its lifetime: a second `serve` or foreground
+stage observes instead of launching. Transient recovery is persisted: up to
 five proven-stopped transient/rate-limit attempts per logical boundary with
 5/10/20/40/80-second cooldowns (capped at 300) inside a six-hour window. Recovery
 never infers a new route, paid escalation or fallback permission. A user stop,

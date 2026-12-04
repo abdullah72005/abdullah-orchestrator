@@ -59,8 +59,9 @@ and where the trust boundary sits.
   boundary. `status` and `wait` remain read-only: they never launch a
   replacement while an owner is live and never reset retry timing.
 - `orchestrator_stage` on an automatic run attaches and relays instead of
-  dispatching. Use `automatic: false` at start (or `manual: true` on a stage)
-  for the explicit foreground path. A live worker, cooldown or queued next stage
+  dispatching. Use `automatic: false` at start for the explicit foreground
+  path; a per-call `manual: true` cannot turn an automatic run into a second
+  dispatcher. A live worker, cooldown or queued next stage
   is reported as `pending`/`orchestrator_status`, not as a new dispatch.
 - Automatic transient recovery is persisted with the run: at most five
   proven-stopped transient/rate-limit attempts per logical boundary, cooldowns of
