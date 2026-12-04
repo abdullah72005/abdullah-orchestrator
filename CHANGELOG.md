@@ -43,9 +43,20 @@ identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema
   failures block with repair guidance instead of triggering automatic checks.
 - The v1.3.2 Desktop fixture is executable for A/B/C supervisor verification and
   records setup stages separately from Desktop-controlled calls. Its verifier
-  binds traces to fixture revision/tree, build/transport, run and durable
-  state/journal bytes, and rejects early exits, cross-attempt waits, missing
+  derives completion, attempts, durations, C recovery and verification
+  continuity from the durable state/journal rather than rewriting the setup
+  summary, binds every Desktop call to its journal attempt and typed result, and
+  rejects early exits, cross-attempt waits, empty/unrelated journals, missing
   announcements/outcomes and fabricated C recovery.
+- Evidence eligibility now comes from structured assessment codes, not filename
+  or diagnostic substrings. Out-of-run/log custody, foreign, missing and
+  modified records block at review, acceptance and integration before any
+  automatic check or model start; epoch/executable drift remains eligible.
+- A status or exact wait during the disposition-before-journal commit window
+  reports the typed rewind/refusal without error. Announcement/terminal IDs and
+  safe outcome fields survive journal rotation and anchor/ownership fallback;
+  acceptance and integration rewinds carry their own phase disposition, and a
+  post-model invalidation is distinct from a zero-launch rewind.
 
 ### Evidence
 

@@ -231,8 +231,13 @@ class AcceptanceTransition(unittest.TestCase):
                         self.cfg)
         call.assert_not_called()
         state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["phase"], "verify")
-        self.assertIsNone(state["verification"])
+        # A malformed/digest-less record is a classified stop; it is not
+        # permission to replace it automatically.
+        self.assertEqual(state["phase"], "accept")
+        self.assertEqual(state["status"], "blocked")
+        self.assertEqual(state["verification_rejection"]["code"],
+                         "record_bytes_changed")
+        self.assertIsNotNone(state["verification"])
 
     def test_recovered_decision_without_matching_final_checks_is_rejected(self):
         jobdir = self.rundir / "jobs" / "decision-old"

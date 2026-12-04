@@ -19800,7 +19800,7 @@ def validate_acceptance_references(state, project, references, *, run_dir=None,
             required=required, require_final=require_final,
             expected_batch_index=expected_batch_index)
         if assessment["reasons"]:
-            disposition = _assessment_recovery_class(assessment["reasons"])
+            disposition = _assessment_recovery_class(assessment)
             raise VerificationEvidenceRejected(
                 "; ".join(assessment["reasons"]),
                 code=disposition["code"],
@@ -20568,6 +20568,16 @@ def _ordered_argv_missing(required, provided):
     return missing
 
 
+def _evidence_rejection_recoverable(rejection):
+    """Freshness drift may rewind; custody/integrity failures may not."""
+    freshness_dimensions = {"configuration", "environment", "toolchain",
+                            "check_executable"}
+    return bool(
+        rejection.recoverable
+        or (rejection.code == "provenance_drift"
+            and set(rejection.dimensions or []) <= freshness_dimensions))
+
+
 def verification_reference_assessment(run_dir, state, cfg, project, current,
                                       reference, *, required=None,
                                       require_final=False,
@@ -20580,98 +20590,134 @@ def verification_reference_assessment(run_dir, state, cfg, project, current,
     missing or changed artifact fails closed.
     """
     reasons = []
+    codes = []
+
+    def add(message, code, dimension):
+        reasons.append(message)
+        codes.append({"code": code, "dimension": dimension})
+
     if not isinstance(reference, dict) or not reference.get("path"):
-        return {"reasons": ["a required supervisor verification reference is missing"],
-                "resolved": None, "loaded": None, "evidence": None}
+        add("a required supervisor verification reference is missing",
+            "reference_missing", "artifact")
+        return {"reasons": reasons, "codes": codes, "resolved": None,
+                "loaded": None, "evidence": None}
     if not reference.get("record_sha256"):
-        return {"reasons": [f"{Path(reference['path']).name}: no supervisor record "
-                            "digest"], "resolved": None, "loaded": None,
-                "evidence": None}
+        add(f"{Path(reference['path']).name}: no supervisor record digest",
+            "record_digest_missing", "record")
+        return {"reasons": reasons, "codes": codes, "resolved": None,
+                "loaded": None, "evidence": None}
     resolved = _run_local_path(run_dir, reference["path"])
     if resolved is None:
-        return {"reasons": [f"verification record is outside the run directory: "
-                            f"{reference['path']}"], "resolved": None,
+        add(f"verification record is outside the run directory: "
+            f"{reference['path']}", "evidence_outside_run", "custody")
+        return {"reasons": reasons, "codes": codes, "resolved": None,
                 "loaded": None, "evidence": None}
     try:
         loaded = load_verification_evidence(
             reference, current, plan_version=state.get("plan_version"),
             plan_revision=state.get("plan_revision", 0),
             amendment_epoch=state.get("amendment_epoch", 0), run_state=state)
-    except (VerificationEvidenceRejected, KeyError, TypeError, ValueError) as exc:
-        return {"reasons": [f"{resolved.name}: {exc}"], "resolved": resolved,
+    except VerificationEvidenceRejected as exc:
+        add(f"{resolved.name}: {exc}", exc.code,
+            (exc.dimensions or ["evidence"])[0])
+        codes[-1]["recoverable"] = _evidence_rejection_recoverable(exc)
+        return {"reasons": reasons, "codes": codes, "resolved": resolved,
+                "loaded": None, "evidence": None}
+    except (KeyError, TypeError, ValueError) as exc:
+        add(f"{resolved.name}: {exc}", "evidence_invalid", "evidence")
+        return {"reasons": reasons, "codes": codes, "resolved": resolved,
                 "loaded": None, "evidence": None}
     evidence = loaded["evidence"]
     label = resolved.name
     if loaded["evidence_version"] < VERIFICATION_EVIDENCE_VERSION:
-        reasons.append(f"{label}: legacy evidence cannot be reused or accepted")
+        add(f"{label}: legacy evidence cannot be reused or accepted",
+            "legacy_evidence", "evidence_version")
     if evidence.get("run_id") != state.get("id"):
-        reasons.append(f"{label}: record does not belong to this run")
+        add(f"{label}: record does not belong to this run",
+            "foreign_run", "run_id")
     if evidence.get("plan_version") not in (None, state.get("plan_version")):
-        reasons.append(f"{label}: plan version changed")
+        add(f"{label}: plan version changed", "plan_changed", "plan")
     if evidence.get("plan_revision") not in (None, state.get("plan_revision", 0)):
-        reasons.append(f"{label}: plan revision changed")
+        add(f"{label}: plan revision changed", "plan_changed", "plan")
     if evidence.get("amendment_epoch") not in (None, state.get("amendment_epoch", 0)):
-        reasons.append(f"{label}: amendment epoch changed")
+        add(f"{label}: amendment epoch changed", "amendment_changed", "amendment")
     if evidence.get("authority_epoch") not in (None, state.get("authority_epoch", 0)):
-        reasons.append(f"{label}: authority/recovery epoch changed")
+        add(f"{label}: authority/recovery epoch changed",
+            "authority_epoch_changed", "authority_epoch")
     if (expected_batch_index is not None
             and evidence.get("batch_index") != expected_batch_index):
-        reasons.append(f"{label}: batch index changed")
+        add(f"{label}: batch index changed", "batch_changed", "batch")
     if require_final and evidence.get("final") is not True:
-        reasons.append(f"{label}: record is not marked as final acceptance evidence")
+        add(f"{label}: record is not marked as final acceptance evidence",
+            "not_final", "final")
     commands = evidence.get("commands") or []
     if not isinstance(commands, list) or not commands:
-        reasons.append(f"{label}: record has no required command evidence")
+        add(f"{label}: record has no required command evidence",
+            "evidence_incomplete", "artifact")
     provided = []
     for command in commands:
         if not isinstance(command, dict):
-            reasons.append(f"{label}: malformed command record")
+            add(f"{label}: malformed command record", "evidence_invalid", "artifact")
             continue
         argv = [str(item) for item in command.get("argv") or []]
         provided.append(argv)
         if command.get("returncode") != 0:
-            reasons.append(f"{label}: a required command did not pass")
+            add(f"{label}: a required command did not pass",
+                "command_failed", "checks")
             continue
         if command.get("log_sha256") is None:
-            reasons.append(f"{label}: command log has no supervisor digest")
+            add(f"{label}: command log has no supervisor digest",
+                "evidence_incomplete", "artifact")
             continue
         log_path = _run_local_path(run_dir, command.get("log"))
-        if log_path is None or not log_path.is_file():
-            reasons.append(f"{label}: command log is missing or outside the run")
+        if log_path is None:
+            add(f"{label}: command log is outside the run",
+                "log_outside_run", "custody")
+            continue
+        if not log_path.is_file():
+            add(f"{label}: command log is missing", "log_missing", "artifact")
             continue
         try:
             if _sha256_file(log_path) != command.get("log_sha256"):
-                reasons.append(f"{label}: command log bytes changed after verification")
+                add(f"{label}: command log bytes changed after verification",
+                    "log_bytes_changed", "record")
                 continue
         except OSError as exc:
-            reasons.append(f"{label}: command log is unreadable: {exc}")
+            add(f"{label}: command log is unreadable: {exc}",
+                "log_unreadable", "artifact")
             continue
         try:
             recorded_policy = command.get("command_policy")
             current_policy = verification_command_policy(
                 argv, cfg, project=Path(project), state=state)
         except (TypeError, ValueError) as exc:
-            reasons.append(f"{label}: command policy could not be revalidated: {exc}")
+            add(f"{label}: command policy could not be revalidated: {exc}",
+                "command_policy_changed", "command_policy")
             continue
         if recorded_policy != current_policy:
-            reasons.append(f"{label}: command policy changed")
+            add(f"{label}: command policy changed",
+                "command_policy_changed", "command_policy")
             continue
         containment = command.get("containment") or {}
         if containment.get("remaining") or containment.get("escaped_processes"):
-            reasons.append(f"{label}: verification containment was not clean")
+            add(f"{label}: verification containment was not clean",
+                "containment_unclean", "containment")
     if required is not None:
         missing = _ordered_argv_missing(required, provided)
         if missing:
-            reasons.append(f"{label}: required ordered argv is not covered: "
-                           + json.dumps(missing, ensure_ascii=False))
+            add(f"{label}: required ordered argv is not covered: "
+                + json.dumps(missing, ensure_ascii=False),
+                "checks_changed", "checks")
     reuse = evidence.get("reuse")
     if isinstance(reuse, dict) and _depth < 1:
         sources = reuse.get("sources") or []
         if not sources:
-            reasons.append(f"{label}: derived reuse record has no bound source")
+            add(f"{label}: derived reuse record has no bound source",
+                "evidence_incomplete", "artifact")
         for source in sources:
             if not isinstance(source, dict) or not source.get("path"):
-                reasons.append(f"{label}: derived reuse source reference is invalid")
+                add(f"{label}: derived reuse source reference is invalid",
+                    "evidence_invalid", "artifact")
                 continue
             source_reference = {"path": source.get("path"),
                                 "record_sha256": source.get("sha256"),
@@ -20681,7 +20727,8 @@ def verification_reference_assessment(run_dir, state, cfg, project, current,
                 try:
                     source_evidence = read_json(source_path)
                 except (OSError, ValueError) as exc:
-                    reasons.append(f"{label}: bound source is unreadable: {exc}")
+                    add(f"{label}: bound source is unreadable: {exc}",
+                        "source_unreadable", "artifact")
                     continue
                 source_reference.update({
                     "candidate_hash": source_evidence.get("candidate_hash"),
@@ -20691,60 +20738,72 @@ def verification_reference_assessment(run_dir, state, cfg, project, current,
                 required=None, require_final=False, expected_batch_index=None,
                 _depth=_depth + 1)
             reasons.extend(nested["reasons"])
-    return {"reasons": reasons, "resolved": resolved, "loaded": loaded,
-            "evidence": evidence}
+            codes.extend(nested.get("codes") or [])
+    return {"reasons": reasons, "codes": codes, "resolved": resolved,
+            "loaded": loaded, "evidence": evidence}
 
 
-def _assessment_recovery_class(reasons):
-    """Classify assessment reasons without parsing diagnostic prose for authority.
+def _assessment_recovery_class(assessment):
+    """Classify a structured assessment without deriving authority from prose.
 
-    Only an otherwise intact record from a previous authority/recovery epoch is
-    eligible for automatic fresh verification.  Missing, out-of-run, foreign,
-    digest-invalid, legacy or structurally invalid evidence keeps a classified
-    block/repair path.
+    Only an otherwise intact record whose *typed codes* are a subset of
+    authority-epoch or command/toolchain drift is eligible for automatic fresh
+    verification.  Custody, run, plan, digest, artifact and structural failures
+    keep a classified block/repair path even when a filename contains words
+    such as ``environment``.
     """
-    reasons = [str(item) for item in (reasons or [])]
-    executable_drift = all(
-        ("authority/recovery epoch changed" in item
-         or "command policy" in item
-         or "executable identity" in item
-         or "toolchain drifted" in item
-         or "executable was replaced" in item
-         or "environment" in item)
-        for item in reasons) if reasons else False
-    if executable_drift:
-        epoch_only = all("authority/recovery epoch changed" in item
-                         for item in reasons)
+    if isinstance(assessment, dict):
+        records = [item for item in assessment.get("codes") or []
+                   if isinstance(item, dict) and item.get("code")]
+        reasons = [str(item) for item in assessment.get("reasons") or []]
+    else:
+        records, reasons = [], [str(item) for item in (assessment or [])]
+    joined = "; ".join(reasons)
+    if not records:
+        # Legacy callers without structured codes are always conservative.
+        return {"recoverable": False,
+                "code": "verification_evidence_ineligible",
+                "dimensions": ["evidence"], "message": joined}
+    codes = [item["code"] for item in records]
+    unique = list(dict.fromkeys(codes))
+    eligible = {"authority_epoch_changed", "command_policy_changed"}
+    if set(unique) <= eligible:
+        epoch_only = all(code == "authority_epoch_changed" for code in unique)
         return {"recoverable": True,
                 "code": "authority_epoch_changed" if epoch_only
                 else "command_policy_changed",
                 "dimensions": (["authority_epoch"] if epoch_only
-                               else ["command_policy"])}
-    joined = "; ".join(reasons)
-    if any("outside the run directory" in item for item in reasons):
-        code, dimensions = "evidence_outside_run", ["custody"]
-    elif any("does not belong to this run" in item for item in reasons):
-        code, dimensions = "foreign_run", ["run_id"]
-    elif any("is missing" in item for item in reasons):
-        code, dimensions = "record_missing", ["artifact"]
-    elif any("unreadable" in item for item in reasons):
-        code, dimensions = "record_unreadable", ["artifact"]
-    elif any("bytes changed" in item for item in reasons):
-        code, dimensions = "record_bytes_changed", ["record"]
-    elif any("log has no supervisor digest" in item for item in reasons):
-        code, dimensions = "evidence_incomplete", ["artifact"]
-    elif any("legacy evidence" in item for item in reasons):
-        code, dimensions = "legacy_evidence", ["evidence_version"]
-    elif any("required ordered argv" in item for item in reasons):
-        code, dimensions = "checks_changed", ["checks"]
-    elif any("command policy" in item for item in reasons):
-        code, dimensions = "command_policy_changed", ["command_policy"]
-    elif any("containment" in item for item in reasons):
-        code, dimensions = "containment_unclean", ["containment"]
-    else:
-        code, dimensions = "verification_evidence_ineligible", ["evidence"]
-    return {"recoverable": False, "code": code, "dimensions": dimensions,
-            "message": joined}
+                               else ["command_policy"]),
+                "message": joined}
+    if all(item.get("recoverable") is True or item["code"] in eligible
+           for item in records):
+        return {"recoverable": True, "code": records[0]["code"],
+                "dimensions": [records[0].get("dimension") or "evidence"],
+                "message": joined}
+    priority = (
+        "evidence_outside_run", "log_outside_run", "foreign_run",
+        "reference_missing", "record_digest_missing", "record_missing",
+        "log_missing", "record_unreadable", "log_unreadable",
+        "record_bytes_changed", "log_bytes_changed", "evidence_incomplete",
+        "legacy_evidence", "plan_changed", "amendment_changed",
+        "batch_changed", "not_final", "checks_changed", "command_failed",
+        "containment_unclean", "command_policy_changed", "evidence_invalid",
+        "verification_evidence_ineligible")
+    code = next((item for item in priority if item in unique),
+                unique[0] or "verification_evidence_ineligible")
+    dimension = {
+        "evidence_outside_run": "custody", "log_outside_run": "custody",
+        "foreign_run": "run_id", "record_missing": "artifact",
+        "log_missing": "artifact", "record_unreadable": "artifact",
+        "log_unreadable": "artifact", "record_bytes_changed": "record",
+        "log_bytes_changed": "record", "legacy_evidence": "evidence_version",
+        "checks_changed": "checks", "command_policy_changed": "command_policy",
+        "containment_unclean": "containment", "plan_changed": "plan",
+        "amendment_changed": "amendment", "batch_changed": "batch",
+        "not_final": "final",
+    }.get(code, "evidence")
+    return {"recoverable": False, "code": code,
+            "dimensions": [dimension], "message": joined}
 
 
 def verification_reuse_assessment(run_dir, state, cfg, project, current, required, sources):
@@ -21786,6 +21845,23 @@ def _review_recovery_precondition(state, cfg, project, current, rejection):
     return None
 
 
+def _record_stage_disposition(state, run_dir, *, stage, kind, code, reason,
+                              next_action, model_calls):
+    """Typed disposition for an early rewind or post-dispatch invalidation."""
+    attempt = _current_attempt()
+    existing = state.get("stage_disposition")
+    if isinstance(existing, dict) and existing.get("attempt") == attempt:
+        return existing
+    record = {
+        "attempt": attempt, "stage": stage, "kind": kind, "code": code,
+        "reason": _safe_progress_text(reason, 500),
+        "next_action": next_action or next_action_for(state),
+        "model_calls": int(model_calls or 0), "at": now()}
+    state["stage_disposition"] = record
+    save(run_dir, state)
+    return record
+
+
 def _record_stage_refusal(state, run_dir, *, stage, code, reason, next_action):
     """Bind a zero-launch refusal to the admitted attempt for progress."""
     attempt = _current_attempt()
@@ -21976,7 +22052,7 @@ def review_verification_admission(run_dir, state, cfg, project, current):
             require_final=False,
             expected_batch_index=state.get("batch_index", 0))
         if assessment["reasons"]:
-            disposition = _assessment_recovery_class(assessment["reasons"])
+            disposition = _assessment_recovery_class(assessment)
             raise VerificationEvidenceRejected(
                 "; ".join(assessment["reasons"]),
                 code=disposition["code"],
@@ -28164,10 +28240,34 @@ def advance(run_dir, state, cfg, deadline=None):
                 verification_ref, current, plan_version=state.get("plan_version"),
                 plan_revision=state.get("plan_revision", 0),
                 amendment_epoch=state.get("amendment_epoch", 0))
+        except VerificationEvidenceRejected as exc:
+            _record_invalidated_decision(
+                state, reason=str(exc), kind="acceptance-evidence",
+                job_id=state.get("last_consumed_job_id"))
+            if not _evidence_rejection_recoverable(exc):
+                _block_review_verification(
+                    state, run_dir, exc,
+                    advice=("Restore the original run-local verification record "
+                            "and logs or obtain an explicitly authorized repair/"
+                            "new plan. Automatic final checks cannot replace "
+                            "missing, out-of-run, foreign or invalid evidence."))
+                _record_stage_refusal(
+                    state, run_dir, stage="accept", code=exc.code,
+                    reason=str(exc), next_action=next_action_for(state))
+                return
+            clear_stale_acceptance(
+                state, "Verification evidence is no longer valid: " + str(exc))
+            save(run_dir, state)
+            return
         except ValueError as exc:
             _record_invalidated_decision(
                 state, reason=str(exc), kind="acceptance-evidence",
                 job_id=state.get("last_consumed_job_id"))
+            _record_stage_disposition(
+                state, run_dir, stage="accept", kind="rewound",
+                code=getattr(exc, "code", "evidence_drift"),
+                reason=str(exc), next_action="orchestrator_stage",
+                model_calls=0)
             clear_stale_acceptance(
                 state, "Verification evidence is no longer valid: " + str(exc))
             save(run_dir, state)
@@ -28198,7 +28298,14 @@ def advance(run_dir, state, cfg, deadline=None):
                             "an explicitly authorized repair/new plan. Automatic "
                             "verification cannot replace missing, out-of-run, "
                             "foreign or invalid evidence."))
+                _record_stage_refusal(
+                    state, run_dir, stage="accept", code=exc.code,
+                    reason=str(exc), next_action=next_action_for(state))
                 return
+            _record_stage_disposition(
+                state, run_dir, stage="accept", kind="rewound",
+                code=exc.code, reason=str(exc),
+                next_action="orchestrator_stage", model_calls=0)
             clear_stale_acceptance(
                 state, "Acceptance evidence is not current before the "
                 "Architect: " + str(exc))
@@ -28308,6 +28415,10 @@ def advance(run_dir, state, cfg, deadline=None):
                             "run-local evidence or obtain an explicitly "
                             "authorized repair/new plan."))
                 return
+            _record_stage_disposition(
+                state, run_dir, stage="accept", kind="invalidated",
+                code=exc.code, reason=str(exc),
+                next_action="orchestrator_stage", model_calls=1)
             clear_stale_acceptance(
                 state, "Acceptance evidence became stale after the Architect returned: "
                 + str(exc))
@@ -28369,6 +28480,33 @@ def advance(run_dir, state, cfg, deadline=None):
         sources = [(entry.get("verification"), entry.get("index"))
                    for entry in state.get("accepted_batches", [])
                    if isinstance(entry, dict) and isinstance(entry.get("verification"), dict)]
+        # Classify every accepted reference before any automatic integration
+        # check replacement.  Eligible authority/executable drift may execute a
+        # fresh integration pass; custody or integrity failures block here.
+        current = source_snapshot(project)
+        for reference, index in sources:
+            assessment = verification_reference_assessment(
+                run_dir, state, cfg, project, current, reference,
+                require_final=False, expected_batch_index=index)
+            if not assessment["reasons"]:
+                continue
+            disposition = _assessment_recovery_class(assessment)
+            if disposition["recoverable"]:
+                continue
+            rejection = VerificationEvidenceRejected(
+                "; ".join(assessment["reasons"]), code=disposition["code"],
+                dimensions=disposition["dimensions"], recoverable=False,
+                details={"verification_path": (reference or {}).get("path")})
+            _block_review_verification(
+                state, run_dir, rejection,
+                advice=("Restore the original run-local accepted evidence or "
+                        "obtain an explicitly authorized repair/new plan. "
+                        "Automatic integration checks cannot replace invalid "
+                        "custody or integrity."))
+            _record_stage_refusal(
+                state, run_dir, stage="integrate", code=disposition["code"],
+                reason=str(rejection), next_action=next_action_for(state))
+            return
         evidence, _reuse = final_acceptance_evidence(
             run_dir, state, cfg, project, batch=combined, final=True,
             sources=sources, deadline=deadline)
@@ -28404,11 +28542,23 @@ def advance(run_dir, state, cfg, deadline=None):
                     plan_version=state.get("plan_version"),
                     plan_revision=state.get("plan_revision", 0),
                     amendment_epoch=state.get("amendment_epoch", 0))
-            except ValueError as exc:
-                # A recovered finished check reused stale provenance; force a
-                # clean re-run instead of accepting a cached verdict.
+            except VerificationEvidenceRejected as exc:
                 _record_invalidated_decision(
                     state, reason=str(exc), kind="integration-evidence")
+                if not _evidence_rejection_recoverable(exc):
+                    _block_review_verification(
+                        state, run_dir, exc,
+                        advice=("The integration result is preserved as audit "
+                                "history, but completion is blocked. Restore the "
+                                "original run-local evidence."))
+                    _record_stage_refusal(
+                        state, run_dir, stage="integrate", code=exc.code,
+                        reason=str(exc), next_action=next_action_for(state))
+                    return
+                _record_stage_disposition(
+                    state, run_dir, stage="integrate", kind="invalidated",
+                    code=exc.code, reason=str(exc),
+                    next_action="orchestrator_stage", model_calls=0)
                 state["check_progress"] = None
                 state["verification"] = None
                 save(run_dir, state)
@@ -28432,6 +28582,10 @@ def advance(run_dir, state, cfg, deadline=None):
                             "or obtain an explicitly authorized repair/new plan. "
                             "Automatic checks cannot replace invalid custody."))
                 return
+            _record_stage_disposition(
+                state, run_dir, stage="integrate", kind="invalidated",
+                code=exc.code, reason=str(exc),
+                next_action="orchestrator_stage", model_calls=0)
             state["check_progress"] = None
             state["verification"] = None
             state["final_verdict"] = None
@@ -28473,6 +28627,10 @@ def advance(run_dir, state, cfg, deadline=None):
                             "original run-local evidence or obtain an explicitly "
                             "authorized repair/new plan."))
                 return
+            _record_stage_disposition(
+                state, run_dir, stage="integrate", kind="invalidated",
+                code=exc.code, reason=str(exc),
+                next_action="orchestrator_stage", model_calls=1)
             state["check_progress"] = None
             state["verification"] = None
             state["final_verdict"] = None
@@ -33531,12 +33689,14 @@ def _record_anchor_terminal(folder, attempt_id, event):
         if anchor is None or anchor.get("attempt") != attempt_id:
             return
         anchor["terminal"] = {
-            "event": "stage_end",
+            "event": "stage_end", "event_id": event.get("event_id"),
             "at": event.get("at"),
             "attempt": event.get("attempt"),
             "stage": event.get("stage"),
             "role": event.get("role"),
             "outcome": event.get("outcome"),
+            "verdict": event.get("verdict"),
+            "reason_code": event.get("reason_code"),
             "next_action": event.get("next_action"),
             "elapsed_seconds": event.get("elapsed_seconds"),
             "error": event.get("error"),
@@ -33558,12 +33718,15 @@ def _record_attempt_terminal(folder, attempt_id, event):
     """
     record = {
         "attempt": attempt_id,
-        "event": "stage_end",
+        "event": "stage_end", "event_id": event.get("event_id"),
         "source": "ownership",
         "stage": event.get("stage"),
         "role": event.get("role"),
         "outcome": event.get("outcome"),
+        "verdict": event.get("verdict"),
+        "reason_code": event.get("reason_code"),
         "next_action": event.get("next_action"),
+        "elapsed_seconds": event.get("elapsed_seconds"),
         "at": event.get("at"),
         "error": _safe_progress_text(event.get("error"), 200),
     }
@@ -33605,6 +33768,7 @@ def _derived_terminal(started, state, force=False):
     if stage and phase:
         return {
             "attempt": started.get("attempt"),
+            "event_id": "derived-end-" + str(started.get("attempt")),
             "stage": stage,
             "outcome": stage_outcome(status),
             "next_action": next_action_for(state),
@@ -33615,6 +33779,7 @@ def _derived_terminal(started, state, force=False):
     # the attempt stays out of the live-wait path until an operator looks.
     return {
         "attempt": started.get("attempt"),
+        "event_id": "derived-end-" + str(started.get("attempt")),
         "stage": stage,
         "outcome": "unknown",
         "next_action": "orchestrator_status",
@@ -34797,11 +34962,11 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
         reason = _safe_progress_text(disposition.get("reason"), 200)
         code = _safe_progress_text(disposition.get("code"), 80) or "rewound"
         view.update({
-            "state": ("rewound" if disposition.get("kind") == "rewound"
-                      else "refused"),
+            "state": disposition.get("kind") or "rewound",
             "actor": "coordinator",
             "actor_label": _LAUNCH_ACTOR_LABELS["coordinator"],
-            "worker_started": False, "model_active": False, "model_calls": 0,
+            "worker_started": False, "model_active": False,
+            "model_calls": int(disposition.get("model_calls") or 0),
             "next_action": disposition.get("next_action") or next_action,
             "blocked_by": {"code": code, "reason": reason},
             "statement": ("zero launches · stage "
@@ -35182,6 +35347,8 @@ def _progress_projection(records, attempt, started, ended, recent_milestones):
                           if row["kind"] == "announcement"), None)
         announcement = {
             "event_id": ((start_row or {}).get("event_id")
+                         or (started.get("event_id")
+                             if isinstance(started, dict) else None)
                          or ("attempt-" + str(attempt) if attempt else None)),
             "legacy_id": False, "kind": "announcement",
             "event": "stage_start", "at": started.get("started_at"),
@@ -35382,6 +35549,25 @@ def stage_snapshot(folder, state):
         }
     progress = _progress_projection(records, attempt, started, ended,
                                     recent_milestones)
+    disposition = state.get("stage_disposition")
+    if (isinstance(disposition, dict) and disposition.get("attempt") == attempt
+            and progress.get("outcome") is None):
+        # The state disposition is saved before stage_run appends stage_end.
+        # Status/wait during that commit window must still report the typed
+        # outcome, using the same canonical identity as the later terminal.
+        progress["outcome"] = {
+            "event_id": ((started or {}).get("terminal_event_id")
+                         or "disposition-" + str(attempt)),
+            "kind": "outcome", "event": "stage_disposition",
+            "at": disposition.get("at"), "attempt_id": attempt,
+            "stage": disposition.get("stage"),
+            "outcome": disposition.get("kind"),
+            "verdict": None,
+            "reason_code": disposition.get("code"),
+            "next_action": disposition.get("next_action"),
+            "elapsed_seconds": elapsed}
+        progress["disposition"] = disposition
+        outcome = disposition.get("kind") or outcome
     return {
         "available": started is not None,
         "run_id": state.get("id"),
@@ -35678,6 +35864,8 @@ def _lifecycle_text(lifecycle, seconds):
         return "Rewound to verification"
     if lifecycle == "refused":
         return "Refused before launch"
+    if lifecycle == "invalidated":
+        return "Invalidated after a model call"
     if lifecycle in {"running", "verifying", "preparing", "launching"}:
         phrase = _elapsed_phrase(seconds)
         return (f"{lifecycle.title()} for {phrase}" if phrase
@@ -35795,11 +35983,12 @@ def status_line(snapshot, state=None):
         elapsed, model, effort, provider, route_source = None, None, None, None, None
     elif status == "complete":
         lifecycle, actor = "complete", "Complete"
-    elif launch_state in {"rewound", "refused"}:
+    elif launch_state in {"rewound", "refused", "invalidated"}:
         lifecycle, actor = launch_state, "Coordinator"
         elapsed, model, effort, provider = None, None, None, None
         task = _safe_progress_text(
-            (snapshot.get("progress") or {}).get("outcome", {}).get("reason_code")
+            (((snapshot.get("progress") or {}).get("outcome") or {})
+             .get("reason_code"))
             or (launch.get("blocked_by") or {}).get("reason")
             or "verification evidence was ineligible", 200)
     elif status == "running" and launch_state == "verification":
@@ -35880,7 +36069,7 @@ def status_line(snapshot, state=None):
             f"check {ordinal}/{total}" if ordinal and total
             else "verification check")
     elif (check_projection or operator_projection
-          or lifecycle in {"cancelled", "rewound", "refused"}):
+          or lifecycle in {"cancelled", "rewound", "refused", "invalidated"}):
         # Model and effort do not apply to a supervisor check, an operator
         # handoff or a cancelled run.
         pass
@@ -35996,8 +36185,7 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
         disposition = None
     if disposition is not None:
         summary = disposition.get("reason")
-        outcome = ("rewound" if disposition.get("kind") == "rewound"
-                   else "refused")
+        outcome = disposition.get("kind") or "rewound"
     else:
         summary = (_safe_progress_text(error, 500) if error
                    else stage_summary(state, stage, folder))
@@ -36244,6 +36432,8 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             "model": preview.get("model"), "effort": preview.get("effort"),
             "role": role, "stage": stage,
             "attempt": attempt_id,
+            "event_id": uuid.uuid4().hex[:16],
+            "terminal_event_id": uuid.uuid4().hex[:16],
             "monotonic_started": round(time.monotonic(), 3),
             "boot_id": _boot_identity(),
             "owner_pid": os.getpid(),
@@ -36271,6 +36461,7 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             # admitted attempt because the optional marker could not be saved.
             pass
         journal_event(folder, state, "stage_start", stage=stage, role=role,
+                      event_id=started["event_id"],
                       agent_label=started["agent_label"], task=task,
                       progress_task=started["progress_task"],
                       expected=expected,
@@ -36353,8 +36544,7 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
                 outcome = "error"
                 end_error = type(crash).__name__ + ": " + str(crash)
             elif disposition is not None:
-                outcome = ("rewound" if disposition.get("kind") == "rewound"
-                           else "refused")
+                outcome = disposition.get("kind") or "rewound"
                 end_error = None
             else:
                 outcome = stage_outcome(state.get("status"), error)
@@ -36384,6 +36574,7 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             if conflict is None and crash is None:
                 save(folder, state)
             end_event = journal_event(folder, state, "stage_end", stage=stage, role=role,
+                          event_id=started.get("terminal_event_id"),
                           summary=summary_value,
                           elapsed_seconds=round(elapsed, 2),
                           error=end_error, next_action=next_action_for(state),

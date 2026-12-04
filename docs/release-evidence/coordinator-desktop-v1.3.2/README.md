@@ -19,6 +19,13 @@ The fake Reviewer reset is deterministic and one-shot. It goes through the real
 supervisor dispatch failure, retry ledger, reconcile and resume paths; it is not
 a synthetic approval and not a generic process kill.
 
+`summary.json` is immutable setup metadata: it records the fixture revision/tree,
+run, scenario, transport and expected Desktop calls. Completion, acceptance,
+attempts, durations, C failure/reconcile/retry and verification continuity are
+derived read-only from the run's `state.json` and `journal.jsonl` by
+`check_trial.py`, whether the run was driven by the generated launcher or by
+`--verify-supervisor`. No post-run rewrite of the summary is required.
+
 ## Supervisor-only verification (no Desktop, no credentials)
 
 ```bash
@@ -72,11 +79,16 @@ Each run must print `supervisor_verification: PASS` and
      <ROOT>/summary.json
    ```
 
+   The trace must name exactly one Desktop turn, use a host starting
+   `codex-desktop`, the summary's transport, and the fixture/run IDs.
    `desktop_calls` must match `<ROOT>/summary.json`'s
-   `desktop_calls_expected`; every call needs a visible announcement with
-   expected output, a measured numeric outcome and a concrete next action.
-   Verify calls need `check_progress` and `model_active: false`; if live
-   progress was unavailable, identify the bounded replay.
+   `desktop_calls_expected` in durable event order. Each call carries its
+   `attempt_id`, an announcement whose task/expected output match the journal,
+   a duration matching the recorded stage, and `durable_outcome` /
+   `durable_next_action` copied from that stage_end. Verify calls need
+   `check_progress` and `model_active: false`; if live progress was unavailable,
+   identify the bounded replay. C recovery must list the same two Reviewer jobs
+   in the journal's failure-then-retry order.
 
 5. Run both verifiers:
 

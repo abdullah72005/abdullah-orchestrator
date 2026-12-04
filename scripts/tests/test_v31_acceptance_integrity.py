@@ -203,10 +203,14 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         with patch.object(orc, "strong_call") as strong:
             orc.advance(self.rundir, self.state, self.cfg)
         strong.assert_not_called()
-        self.assertEqual(self.state["phase"], "verify")
-        self.assertIsNone(self.state["verification"])
-        self.assertEqual(self.state["invalidated_decisions"][-1]["kind"],
-                         "acceptance-evidence")
+        # Modified record bytes are a classified custody stop, not an
+        # automatic re-run.
+        self.assertEqual(self.state["phase"], "accept")
+        self.assertEqual(self.state["status"], "blocked")
+        self.assertIsNotNone(self.state["verification"])
+        self.assertEqual(self.state["verification_rejection"]["code"],
+                         "record_bytes_changed")
+        self.state["status"] = "running"
         Path(evidence["path"]).write_bytes(original_bytes)
 
         # An approval with no decision binding cannot authorize.

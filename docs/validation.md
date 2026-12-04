@@ -259,13 +259,25 @@ block without a model or check launch. The v1.3.2 fixture now executes A/B/C
 supervisor-only with fake workers, including a deterministic one-shot Reviewer
 provider reset through the real reconcile/retry path.
 
+Correction 02 closes the launcher/verifier gap: the setup summary is immutable
+metadata and `check_trial.py` derives completion, acceptance, owner, durations,
+C Reviewer failure/reconcile/retry and verification continuity from the durable
+state/journal for both the generated MCP launcher and the supervisor-only fast
+path. Every Desktop call is bound to its journal attempt and typed stage result.
+Evidence classification now uses structured assessment codes before prose or
+paths, with out-of-run/log, foreign, missing and modified records blocked at
+review, acceptance and integration before any check or model start. Progress
+identity and typed outcomes survive the disposition-before-journal window and
+journal rotation.
+
 Windows Codex Desktop acceptance remains **NOT_ASSESSED**: the implementer
 environment cannot drive the Desktop surface. The v1.3.2 fixture and verifier
 are in
 [docs/release-evidence/coordinator-desktop-v1.3.2/](release-evidence/coordinator-desktop-v1.3.2/);
 they bind a trace to fixture revision/tree, build/transport, run and durable
-state/journal bytes, and reject the reviewed early-exit and cross-attempt
-probes. Release approval stays pending on the operator trace.
+state/journal bytes, and reject the reviewed early-exit, cross-attempt, empty
+journal and fabricated C recovery probes. Release approval stays pending on the
+operator trace.
 
 ## 2. v3.1 internal candidate evidence (historical)
 

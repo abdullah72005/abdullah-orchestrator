@@ -455,7 +455,7 @@ class CoordinatorV132Tests(unittest.TestCase):
         outside = self.root / "outside-evidence"
         outside.mkdir()
         original = Path(self.state["verification"]["path"])
-        copied = outside / original.name
+        copied = outside / "environment-copy.json"
         shutil.copy2(original, copied)
         record = orc.read_json(copied)
         for command in record.get("commands") or []:
@@ -521,6 +521,201 @@ class CoordinatorV132Tests(unittest.TestCase):
                 patch.object(orc, "run_checks") as checks:
             result = orc.stage_run("test-run00")
         model.assert_not_called()
+        checks.assert_not_called()
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(self.reload()["verification_rejection"]["code"],
+                         "record_missing")
+
+    def test_preterminal_disposition_status_wait_and_terminal_identity(self):
+        self.prepare(phase="review")
+        attempt = "preterminal-attempt"
+        identity = orc.process_identity(os.getpid()) or {}
+        self.state.update({"status": "running", "active_attempt": attempt,
+                           "active_job": None, "active_check": None})
+        orc.save(self.rundir, self.state)
+        start_id = "ev-start"
+        end_id = "ev-end"
+        orc.journal_event(
+            self.rundir, self.state, "stage_start", event_id=start_id,
+            terminal_event_id=end_id,
+            stage="review", role="reviewer", agent_label="Reviewer",
+            task="Review", expected="Review result", attempt=attempt,
+            owner_pid=os.getpid(), owner_pid_start=identity.get("pid_start"),
+            boot_id=orc._boot_identity(), monotonic_started=0)
+        source = self.state.get("stage_disposition")
+        self.state["stage_disposition"] = {
+            "attempt": attempt, "stage": "review", "kind": "rewound",
+            "code": "authority_epoch_changed", "reason": "epoch changed",
+            "next_action": "orchestrator_stage", "model_calls": 0,
+            "at": orc.now()}
+        orc.save(self.rundir, self.state)
+        status = orc.status_run("test-run00")
+        self.assertEqual(status["stage_progress"]["outcome"], "rewound")
+        self.assertEqual(status["progress"]["outcome"]["event_id"], end_id)
+        waited = orc.wait_run("test-run00", attempt_id=attempt,
+                              timeout_seconds=0.05)
+        self.assertTrue(waited["pending"])
+        self.assertEqual(waited["progress"]["outcome"]["outcome"], "rewound")
+        self.assertEqual(waited["progress"]["outcome"]["event_id"], end_id)
+        orc.journal_event(
+            self.rundir, self.state, "stage_end", event_id=end_id,
+            stage="review", role="reviewer", outcome="rewound",
+            attempt=attempt, elapsed_seconds=1.0,
+            next_action="orchestrator_stage", verdict=None,
+            reason_code="authority_epoch_changed")
+        after = orc.status_run("test-run00")
+        self.assertEqual(after["progress"]["announcement"]["event_id"], start_id)
+        self.assertEqual(after["progress"]["outcome"]["event_id"], end_id)
+        self.assertEqual(after["stage_progress"]["outcome"], "rewound")
+
+    def test_journal_rotation_preserves_identity_and_typed_outcome(self):
+        self.prepare(phase="verify")
+        result = orc.stage_run("test-run00")
+        self.assertTrue(result["ok"], result)
+        status = orc.status_run("test-run00")
+        attempt = status["stage_progress"]["attempt_id"]
+        before = status["progress"]
+        waited_before = orc.wait_run("test-run00", attempt_id=attempt,
+                                     timeout_seconds=0.05)
+        for index in range(220):
+            orc.journal_event(self.rundir, self.state, "stage_heartbeat",
+                              heartbeat=index, attempt=attempt)
+        after = orc.status_run("test-run00")
+        waited_after = orc.wait_run("test-run00", attempt_id=attempt,
+                                    timeout_seconds=0.05)
+        self.assertEqual(before["announcement"]["event_id"],
+                         after["progress"]["announcement"]["event_id"])
+        self.assertEqual(before["outcome"]["event_id"],
+                         after["progress"]["outcome"]["event_id"])
+        self.assertEqual(before["outcome"]["outcome"],
+                         after["progress"]["outcome"]["outcome"])
+        self.assertEqual(before["outcome"]["reason_code"],
+                         after["progress"]["outcome"]["reason_code"])
+        self.assertEqual(before["outcome"]["elapsed_seconds"],
+                         after["progress"]["outcome"]["elapsed_seconds"])
+        self.assertEqual(waited_before["progress"]["outcome"]["event_id"],
+                         waited_after["progress"]["outcome"]["event_id"])
+
+    def test_acceptance_epoch_rewind_is_rewound_not_complete(self):
+        self.prepare(phase="accept")
+        self.state["review"] = {"status": "complete", "findings": [],
+                                "summary": "reviewed"}
+        self.state["authority_epoch"] = 1
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "strong_call") as strong, \
+                patch.object(orc, "run_checks") as checks:
+            result = orc.stage_run("test-run00")
+        strong.assert_not_called()
+        checks.assert_not_called()
+        self.assertEqual(result["outcome"], "rewound")
+        self.assertEqual(result["launch"]["state"], "rewound")
+        self.assertEqual(result["launch"]["model_calls"], 0)
+        self.assertNotIn("no verdict", result["summary"])
+        self.assertEqual(result["next_action"], "orchestrator_stage")
+        status = orc.status_run("test-run00")
+        self.assertEqual(status["stage_progress"]["outcome"], "rewound")
+        self.assertEqual(status["status_line"]["lifecycle"], "rewound")
+
+    def test_late_acceptance_invalidation_is_distinct_from_rewind(self):
+        check = self.root / "late-check"
+        check.write_text("#!/bin/sh\nexit 0\n")
+        check.chmod(0o755)
+        self.prepare(phase="accept", checks=[[str(check)]])
+        self.state["review"] = {"status": "complete", "findings": [],
+                                "summary": "reviewed"}
+        orc.save(self.rundir, self.state)
+
+        def approve(*_args, **_kwargs):
+            check.write_text("#!/bin/sh\nexit 0\n# changed\n")
+            return {"contract_version": 2, "verdict": "approved",
+                    "reason": "inspected", "inspected": ["app.py"],
+                    "correction": "", "dismissed_findings": []}
+
+        with patch.object(orc, "strong_call", side_effect=approve):
+            result = orc.stage_run("test-run00")
+        self.assertEqual(result["outcome"], "invalidated")
+        self.assertEqual(result["launch"]["state"], "invalidated")
+        self.assertEqual(result["launch"]["model_calls"], 1)
+        self.assertEqual(self.reload()["phase"], "verify")
+
+    def test_acceptance_missing_record_blocks_before_load_rewind(self):
+        self.prepare(phase="accept")
+        self.state["review"] = {"status": "complete", "findings": [],
+                                "summary": "reviewed"}
+        missing = self.rundir / "jobs" / "missing-accept.json"
+        self.state["verification"] = {
+            "path": str(missing), "passed": True,
+            "candidate_hash": self.state["verification"]["candidate_hash"],
+            "evidence_version": orc.VERIFICATION_EVIDENCE_VERSION,
+            "record_sha256": "0" * 64}
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "strong_call") as strong, \
+                patch.object(orc, "run_checks") as checks:
+            result = orc.stage_run("test-run00")
+        strong.assert_not_called()
+        checks.assert_not_called()
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["outcome"], "refused")
+        self.assertEqual(result["launch"]["model_calls"], 0)
+        state = self.reload()
+        self.assertIn(state["status"], {"blocked", "paused"})
+        self.assertEqual(state["verification_rejection"]["code"],
+                         "record_missing")
+        self.assertEqual(state["phase"], "accept")
+
+    def test_integration_out_of_run_or_missing_source_blocks_before_checks(self):
+        self.prepare(phase="integrate")
+        self.state.update({
+            "phase": "integrate", "batch_index": 1,
+            "accepted_batches": [{
+                "index": 0, "verification": dict(self.state["verification"])}],
+            "single_batch_fast_path": False})
+        outside = self.root / "outside-integration"
+        outside.mkdir()
+        source = Path(self.state["verification"]["path"])
+        copied = outside / "environment-copy.json"
+        import shutil
+        shutil.copy2(source, copied)
+        record = orc.read_json(copied)
+        for command in record.get("commands") or []:
+            log = Path(command["log"])
+            target = outside / log.name
+            shutil.copy2(log, target)
+            command["log"] = str(target)
+        orc.atomic_json(copied, record)
+        self.state["accepted_batches"][0]["verification"] = {
+            "path": str(copied), "passed": True,
+            "candidate_hash": record["after_hash"],
+            "evidence_version": record["evidence_version"],
+            "record_sha256": orc._sha256_file(copied)}
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "strong_call") as strong, \
+                patch.object(orc, "run_checks") as checks:
+            result = orc.stage_run("test-run00")
+        strong.assert_not_called()
+        checks.assert_not_called()
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["outcome"], "refused")
+        state = self.reload()
+        self.assertEqual(state["verification_rejection"]["code"],
+                         "evidence_outside_run")
+        self.assertEqual(state["phase"], "integrate")
+
+        self.prepare(phase="integrate")
+        self.state.update({
+            "phase": "integrate", "batch_index": 1,
+            "accepted_batches": [{
+                "index": 0, "verification": {
+                    "path": str(self.rundir / "jobs" / "gone.json"),
+                    "passed": True, "record_sha256": "0" * 64,
+                    "candidate_hash": self.state["verification"]["candidate_hash"],
+                    "evidence_version": orc.VERIFICATION_EVIDENCE_VERSION}}],
+            "single_batch_fast_path": False})
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "strong_call") as strong, \
+                patch.object(orc, "run_checks") as checks:
+            result = orc.stage_run("test-run00")
+        strong.assert_not_called()
         checks.assert_not_called()
         self.assertFalse(result["ok"], result)
         self.assertEqual(self.reload()["verification_rejection"]["code"],

@@ -1,12 +1,13 @@
 {
   "_instructions": [
     "Copy this file to <ROOT>/desktop-trace.json and fill every value from the actual Desktop run.",
+    "The setup summary is immutable metadata. Supervisor verification derives completion from <ROOT>/state/<RUN>/state.json and journal.jsonl regardless of whether the launcher or --verify-supervisor drove the run.",
     "fixture and evidence must match <ROOT>/summary.json and the durable state/journal bytes. Do not invent hashes or copy CLI/synthetic values.",
-    "A: fixture creates the run; Desktop controls every stage. Record the owner Implementer attempt id and same-turn yields or blocking proof.",
-    "B: the fixture dispatched plan and started the Implementer. Record the honest attachment notice and waits only on that exact attempt.",
-    "C: record both Reviewer attempts, the ordinary reconcile/resume calls, unchanged verification digest, no repeated checks and zero fabricated approval.",
-    "desktop_calls must list exactly the fixture's desktop_calls_expected stages, with one entry per controlled call (C has review twice).",
-    "Each call needs a visible announcement with actor/task/expected output and a measured numeric outcome with a concrete saved next_action.",
+    "host must start with Codex Desktop (for example 'codex-desktop 1.2'); transport must equal summary.json's transport. Use exactly one turn for the same-turn gate.",
+    "A: record the Implementer owner_attempt_id and same-turn yields or blocking proof.",
+    "B: record the honest attachment notice and waits only on the fixture-started attempt id.",
+    "C: record both Reviewer attempts in journal order, ordinary reconcile/resume, unchanged verification digest, no repeated checks and zero fabricated approval.",
+    "desktop_calls must list exactly summary.json's desktop_calls_expected stages in durable event order. Each call needs attempt_id, a visible announcement (actor/task/expected matching the journal), a measured duration matching the durable stage, concrete outcome and durable_outcome/durable_next_action from the journal.",
     "Verify calls need completed/total supervisor checks and model_active false. If live progress was unavailable, identify the bounded replay."
   ],
   "fixture": {
@@ -18,7 +19,7 @@
   },
   "source_revision": "",
   "source_tree": "",
-  "host": "codex-desktop",
+  "host": "codex-desktop 1.2",
   "host_version": "",
   "transport": "wsl2-mcp",
   "mcp_tool_path": "",
@@ -45,7 +46,18 @@
   "premature_final_answer": false,
   "user_messages": 0,
   "live_progress_visible": true,
-  "desktop_calls": [],
+  "desktop_calls": [
+    {
+      "stage": "implement",
+      "attempt_id": "",
+      "announcement": {"actor": "Implementer", "task": "", "expected": ""},
+      "outcome": {"elapsed_seconds": 0, "result": "", "next_action": ""},
+      "durable_outcome": "",
+      "durable_next_action": "",
+      "model_active": true,
+      "check_progress": null
+    }
+  ],
   "progress_replay": {
     "shown": false,
     "identified": false,
