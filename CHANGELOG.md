@@ -6,7 +6,7 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [1.3.2] — 2026-12-04
 
-**Candidate tag `v1.3.2`.** The public product version is `1.3.2`. Internal
+**Release tag `v1.3.2`.** The public product version is `1.3.2`. Internal
 identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema
 `3`, worker report contract `2` and verification evidence `2`.
 
@@ -80,7 +80,7 @@ identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema
 
 ### Evidence
 
-Supervisor and focused regressions are recorded in this candidate. The
+Supervisor and focused regressions are recorded for this release. The
 Windows Codex Desktop gate is **NOT_ASSESSED**: the implementer environment
 cannot drive the Desktop surface. The v1.3.2 fixture, verifier and operator
 steps are in

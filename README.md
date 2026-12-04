@@ -7,7 +7,7 @@
 <p align="center"><strong>Strong-model decisions. Cost-conscious execution. Independent verification. One controlling conversation.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases"><img alt="Release candidate v1.3.2" src="https://img.shields.io/badge/candidate-v1.3.2-2f6f4e"></a>
+  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.2"><img alt="Release v1.3.2" src="https://img.shields.io/badge/release-v1.3.2-2f6f4e"></a>
   <a href="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab"></a>
   <a href="#requirements"><img alt="Runtime: standard library only" src="https://img.shields.io/badge/runtime-stdlib%20only-4b5563"></a>
@@ -155,7 +155,7 @@ permissions. It never launches inference.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.3.1   # latest tagged release; v1.3.2 is an unreleased candidate
+git checkout v1.3.2   # latest tagged release
 python3 scripts/install_wsl.py --register-codex
 ```
 
@@ -406,7 +406,7 @@ Full threat model: [docs/security-model.md](docs/security-model.md). Reporting:
 ## Project status
 
 > [!IMPORTANT]
-> **Release candidate v1.3.2.** The last tagged public release is v1.3.1.
+> **Public release v1.3.2.**
 > Codex + OpenCode V2 is the primary route; end-to-end
 > execution and interrupted-run recovery are demonstrated. OpenCode V1 remains
 > experimental. Claude Code has installed-CLI registration and a headless
@@ -414,9 +414,9 @@ Full threat model: [docs/security-model.md](docs/security-model.md). Reporting:
 >
 > Internal versions remain supervisor `3.1.0`, state/config schema `3`, worker
 > report contract `2` and verification evidence `2`. The public product version is
-> `1.3.2` for this candidate. The coordinator is tested in Codex CLI with
+> `1.3.2`. The coordinator is tested in Codex CLI with
 > disposable workers. Windows Codex Desktop acceptance remains **NOT_ASSESSED**
-> for this candidate; live multi-hour workers, Docker and authenticated
+> for this release; live multi-hour workers, Docker and authenticated
 > Antigravity also remain unverified.
 
 ## Contributing

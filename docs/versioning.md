@@ -67,7 +67,7 @@ schema ordering.
 | **`v1.0.0`** | **First public release** | Immutable release tag |
 | **`v1.3`** | **QA remediation: consent, retry budgets, custody, verification proof, transport and reporting** | Release tag and GitHub Release published |
 | `v1.3.1` | Migration route proof, controlling-turn continuity and long-running activity evidence | Public patch release |
-| `v1.3.2` (candidate) | Reviewer-reset recovery, pre-dispatch evidence admission and identity-bound progress | Unreleased; Desktop acceptance pending |
+| `v1.3.2` | Reviewer-reset recovery, pre-dispatch evidence admission and identity-bound progress | Public patch release; Desktop acceptance pending |
 | `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
 | `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
 | `v1.2.3` | Bounded Reviewer handoffs and quiet-Implementer observation | Previous release tag and GitHub Release published |
@@ -83,12 +83,11 @@ must be corrected, publish a new patch tag rather than rewriting an existing one
 
 Version `1.3.2` keeps supervisor protocol `3.1.0`, state/config schema `3`,
 worker report contract `2` and verification evidence `2`. Existing `1.3.1` runs
-stay readable without a configuration rewrite or state migration. The candidate
+stay readable without a configuration rewrite or state migration. The release
 tightens recovery wording and pre-dispatch evidence admission, and adds an
 ordered `progress` projection. A saved verification produced before a Reviewer
 refresh is treated as ineligible and rewinds to fresh checks; no historical
-artifact is deleted. This is an unreleased candidate until its Desktop gate is
-assessed.
+artifact is deleted. Windows Codex Desktop acceptance remains pending.
 
 ## Migrating to 1.3.1
 
