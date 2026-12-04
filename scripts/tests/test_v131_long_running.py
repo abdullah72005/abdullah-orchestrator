@@ -585,7 +585,11 @@ class LongRunningActivityTests(unittest.TestCase):
             self.rundir, {"failed_jobs": []}, attempt, None, {})
         self.assertEqual(stop["source"], "operator_interrupt")
         self.assertEqual(stop["reason"], "user asked")
-        control.unlink()
+        binding = orc._control_binding(
+            orc._control_record(self.rundir), orc._read_run_stop(self.rundir))
+        cleared, _current = orc._clear_run_control_if_unchanged(
+            self.rundir, binding)
+        self.assertTrue(cleared)
         stop = orc._stop_attribution(
             self.rundir, {"failed_jobs": []}, attempt,
             "implementer ran beyond configured 60s", {})

@@ -66,7 +66,8 @@ and where the trust boundary sits.
 - Automatic transient recovery is persisted with the run: at most five
   proven-stopped transient/rate-limit attempts per logical boundary, cooldowns of
   5, 10, 20, 40 and 80 seconds (capped at 300), and a six-hour recovery window.
-  Within that window the owner retries only the affected stage without asking
+  Timing and exhaustion stay attached to that exact boundary across phase changes
+  and restarts. Within that window the owner retries only the affected stage without asking
   for an override, preserves eligible verification, and prefers the pinned
   route. It never infers a new route, paid escalation or fallback permission.
 - Past the window, attempt cap, an unproven stop, a source/authorization gate or

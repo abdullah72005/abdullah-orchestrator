@@ -13453,6 +13453,8 @@ def _control_record(run_dir):
 CONTROL_LOCK_FILE = "control.lock"
 CONTROL_STOP_ACTIONS = frozenset({"pause", "cancel"})
 CONTROL_LOCK_WAIT_SECONDS = 5.0
+RUN_STOP_FILE = "run-stop.json"
+CONTROL_ACK_FILE = "control-ack.json"
 
 
 @contextlib.contextmanager
@@ -13565,7 +13567,7 @@ def _stop_attribution(folder, state, attempt, error, receipt):
         if source == "mcp_cancel" and reason == MCP_EOF_CANCEL_REASON:
             source = "mcp_eof"
     if source is None:
-        control = _control_record(folder)
+        control = _effective_control(folder)
         if _run_wide_control(control):
             source = control.get("source") or "operator_interrupt"
             reason = ((control.get("interrupt") or {}).get("reason")
@@ -13625,28 +13627,105 @@ def _control_revision(record):
         return 0
 
 
-def _control_binding(record):
-    """The exact control request a resume/admission intends to observe or clear.
+def _stop_digest(record):
+    """Digest of a durable stop request, independent of its primary copy."""
+    record = record if isinstance(record, dict) else {}
+    material = {key: record.get(key) for key in
+                ("action", "attempt", "interrupt", "requested_at", "source",
+                 "reason")}
+    return content_hash(material)
 
-    Revision catches every real writer; the digest catches a legacy/direct write
-    that predates revisions so a newer stop can never be mistaken for the one
-    that was read before preflight.
+
+def _control_binding(record, stop=None):
+    """The exact control+stop request a resume/approval intends to clear.
+
+    Revision and digest catch every real writer, including a stop published
+    through the emergency receipt while the primary control lock is busy.
     """
     record = record if isinstance(record, dict) else {}
     material = {key: record.get(key) for key in
                 ("action", "attempt", "interrupt", "requested_at", "source")}
+    stop = stop if isinstance(stop, dict) else {}
     return {"revision": _control_revision(record),
-            "sha256": content_hash(material)}
+            "sha256": content_hash(material),
+            "stop_revision": _control_revision(stop),
+            "stop_sha256": (_stop_digest(stop) if stop else None)}
+
+
+def _read_run_stop(folder):
+    record = _safe_read(Path(folder) / RUN_STOP_FILE)
+    if not isinstance(record, dict):
+        return {}
+    return record if _run_wide_control(record) else {}
+
+
+def _read_control_ack(folder):
+    record = _safe_read(Path(folder) / CONTROL_ACK_FILE)
+    return record if isinstance(record, dict) else {}
+
+
+def _stop_acknowledged(record, ack):
+    """True only for the exact durable stop generation already cleared."""
+    if not isinstance(record, dict) or not _run_wide_control(record):
+        return True
+    ack = ack if isinstance(ack, dict) else {}
+    try:
+        acknowledged = int(ack.get("stop_revision") or 0)
+    except (TypeError, ValueError):
+        acknowledged = 0
+    if acknowledged <= 0:
+        return False
+    return (_control_revision(record) <= acknowledged
+            and ack.get("stop_sha256") == _stop_digest(record))
+
+
+def _effective_control(folder):
+    """One effective run-wide control view including the emergency receipt.
+
+    A stop is still effective unless the clear transaction acknowledged its
+    exact revision and digest.  A later receipt (or a different stop written by
+    the lock-free fallback) therefore survives an earlier clear even when that
+    clear's primary control write completes afterwards.
+    """
+    raw = _control_record(folder)
+    stop = _read_run_stop(folder)
+    ack = _read_control_ack(folder)
+    if _run_wide_control(raw) and not _stop_acknowledged(raw, ack):
+        return raw
+    if stop and not _stop_acknowledged(stop, ack):
+        return stop
+    return raw
 
 
 def _atomic_control_json(folder, payload):
-    """Write one run-wide control document with a monotonic revision.
+    """Publish a control request with a durable stop receipt when applicable.
 
-    The bare atomic replace is the established fallback: a contended short lock
-    must never lose the operator's run-wide stop.  The revision only advances;
-    consumers bind a resume to the exact generation they read.
+    Stops are first written to a generation-stamped receipt with a bare atomic
+    replace, so a busy primary control lock never makes a successful Stop
+    droppable.  The primary document is then updated best-effort under the
+    short control lock; an earlier clear can only acknowledge the exact receipt
+    it compared.
     """
-    path = Path(folder) / "control.json"
+    folder = Path(folder)
+    action = (payload or {}).get("action")
+    if action in CONTROL_STOP_ACTIONS and (payload or {}).get("attempt") is None:
+        raw = _control_record(folder)
+        stop = _read_run_stop(folder)
+        revision = max(_control_revision(raw), _control_revision(stop)) + 1
+        record = {**payload, "revision": revision}
+        atomic_json(folder / RUN_STOP_FILE, record)
+        try:
+            with _control_write_lock(folder):
+                atomic_json(folder / "control.json", record)
+        except (OSError, ValueError, RuntimeError):
+            # Fast out-of-band fallback: the durable receipt already makes the
+            # stop effective even if this primary write loses a race.
+            try:
+                atomic_json(folder / "control.json", record)
+            except (OSError, ValueError):
+                pass
+        return
+    path = folder / "control.json"
     def _write():
         current = _control_record(folder)
         record = dict(payload)
@@ -13665,25 +13744,33 @@ def _atomic_control_json(folder, payload):
 def _clear_run_control_if_unchanged(folder, binding):
     """Clear a control request only when it is still the exact observed one.
 
-    A fresh Stop published while preflight/reconciliation was in progress
-    advances the revision or changes the digest, so it survives.  The control
-    lock is held across the compare and replace, making the decision atomic.
+    The durable stop receipt and the primary document are compared together;
+    then the exact receipt generation is acknowledged and the run control is
+    written.  A fresh Stop published after the compare remains unacknowledged
+    and therefore effective.  The control lock is held across the commit.
     """
-    path = Path(folder) / "control.json"
+    folder = Path(folder)
+    path = folder / "control.json"
     binding = binding if isinstance(binding, dict) else {}
     try:
         with _control_write_lock(folder):
-            current = _control_record(folder)
-            if _control_binding(current) != binding:
-                return False, current
+            raw = _control_record(folder)
+            stop = _read_run_stop(folder)
+            if _control_binding(raw, stop) != binding:
+                return False, _effective_control(folder)
+            ack = {"stop_revision": _control_revision(stop),
+                   "stop_sha256": _stop_digest(stop) if stop else None,
+                   "cleared_at": now()}
+            atomic_json(folder / CONTROL_ACK_FILE, ack)
             atomic_json(path, {"action": "run",
-                               "revision": _control_revision(current) + 1,
+                               "revision": max(_control_revision(raw),
+                                               _control_revision(stop)) + 1,
                                "cleared_at": now()})
             return True, {}
     except (OSError, ValueError, RuntimeError):
         # Never take the control lock by force: a stop published concurrently
         # must not be overwritten because the short lock was busy.
-        return False, _control_record(folder)
+        return False, _effective_control(folder)
 
 
 def publish_attempt_cancel(folder, attempt, reason, source="mcp_cancel"):
@@ -13711,11 +13798,11 @@ def publish_attempt_cancel(folder, attempt, reason, source="mcp_cancel"):
               "source": source,
               "interrupt": {"reason": reason, "at": now()}}
     try:
-        if _run_wide_control(_control_record(folder)):
+        if _run_wide_control(_effective_control(folder)):
             result.update(accepted=True, ignored="run_wide_control")
             return result
         with _attempt_stop_write_lock(folder):
-            if _run_wide_control(_control_record(folder)):
+            if _run_wide_control(_effective_control(folder)):
                 result.update(accepted=True, ignored="run_wide_control")
                 return result
             _attempt_stop_directory(folder)
@@ -13772,7 +13859,7 @@ def _run_cancel_action(run_dir, attempt_id=None):
     attempt-scoped stop. Otherwise this exact attempt's own receipt (or a
     legacy attempt-bound record inside control.json) applies only to it.
     """
-    record = _control_record(run_dir)
+    record = _effective_control(run_dir)
     if _run_wide_control(record):
         return record["action"]
     current = attempt_id if attempt_id is not None else _current_attempt()
@@ -13800,7 +13887,7 @@ def _run_wide_stop_requested(folder):
     attempt-scoped receipt is consumed by its owning live loop instead.
     """
     try:
-        return _run_wide_control(_control_record(Path(folder)))
+        return _run_wide_control(_effective_control(folder))
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -17515,6 +17602,14 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                 # every resolved executable digest; a replacement in between
                 # fails closed without spawning.
                 revalidate_command_policy(policy)
+                if _run_wide_stop_requested(run_dir):
+                    state["active_check"] = None
+                    save(run_dir, state)
+                    journal_event(run_dir, state, "check_stopped_before_spawn",
+                                  check_id=check_id, reason="run_wide_control")
+                    raise InterruptedError(
+                        "Run pause/cancel requested at the verification launch "
+                        "boundary; no check was launched")
                 proc, lease_fd = _spawn_guarded(executed_cmd, project, check_env, log,
                                                 launch_file=launch_file)
                 launch = _wait_launch(launch_file)
@@ -29582,7 +29677,7 @@ def attach_run(run_id):
     try:
         with exclusive(folder):
             folder, state = load(run_id)
-            control = _control_record(folder)
+            control = _effective_control(folder)
             if _legacy_continuation_adoption_eligible(
                     state, control=control):
                 adoption = _adopt_legacy_continuation(folder, state)
@@ -32111,6 +32206,8 @@ def _approve_plan_transition_locked(folder, state, run_id, *,
                                     source="operator:approve-plan",
                                     consult_id=None,
                                     expected_confirmation=None):
+    control_binding = _control_binding(
+        _control_record(folder), _read_run_stop(folder))
     if state.get("status") != "awaiting_plan_approval":
         raise RuntimeError("Run is not awaiting plan approval")
     ensure_checkout_lease(state, adopt_legacy=True)
@@ -32157,7 +32254,23 @@ def _approve_plan_transition_locked(folder, state, run_id, *,
                       amendment_epoch=state.get("amendment_epoch", 0),
                       missing=len(preflight.get("missing") or []))
         return False
-    _atomic_control_json(folder, {"action": "run"})
+    cleared, current_control = _clear_run_control_if_unchanged(
+        folder, control_binding)
+    if not cleared:
+        reason = (
+            "Plan approval did not clear a newer control request "
+            f"({current_control.get('action') or 'changed'}); no worker was "
+            "launched and the newer request remains authoritative.")
+        state["status"] = ("cancelled"
+                           if current_control.get("action") == "cancel"
+                           else "paused")
+        state["pause_reason"] = reason
+        save(folder, state)
+        journal_event(folder, state, "approval_stopped_by_newer_control",
+                      approval="plan", binding=control_binding,
+                      observed=_control_binding(
+                          _control_record(folder), _read_run_stop(folder)))
+        raise RuntimeError(reason)
     journal_event(folder, state, "plan_approved",
                   plan_version=state.get("plan_version"),
                   plan_revision=state.get("plan_revision", 0),
@@ -32178,6 +32291,8 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             source="operator:approve-plan", consult_id=consult_id,
             expected_confirmation=expected_confirmation)
     if action == "approve-fallback":
+        control_binding = _control_binding(
+            _control_record(folder), _read_run_stop(folder))
         if state.get("active_job") or state.get("active_check"):
             raise RuntimeError("Reconcile the in-flight operation before authorizing a fallback")
         if state["status"] not in {"rate_limited", "blocked"}:
@@ -32203,14 +32318,31 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         state["status"] = "running"
         state["pause_reason"] = None
         save(folder, state)
-        _atomic_control_json(folder, {"action": "run"})
+        cleared, current_control = _clear_run_control_if_unchanged(
+            folder, control_binding)
+        if not cleared:
+            reason = (
+                "Fallback approval did not clear a newer control request "
+                f"({current_control.get('action') or 'changed'}); no worker was "
+                "launched and the newer request remains authoritative.")
+            state["status"] = ("cancelled"
+                               if current_control.get("action") == "cancel"
+                               else "paused")
+            state["pause_reason"] = reason
+            save(folder, state)
+            journal_event(folder, state, "approval_stopped_by_newer_control",
+                          approval="fallback", binding=control_binding,
+                          observed=_control_binding(
+                              _control_record(folder), _read_run_stop(folder)))
+            raise RuntimeError(reason)
         journal_event(folder, state, "fallback_approved", role=role)
         return True
     if action == "resume":
         # Bind this explicit resume to the exact control request it read.  A
         # Stop published while preflight/reconciliation/ownership checks run
         # advances the revision and stays authoritative.
-        control_binding = _control_binding(_control_record(folder))
+        control_binding = _control_binding(
+            _control_record(folder), _read_run_stop(folder))
         # The authoritative retry-boundary gate runs before any status or
         # pause-reason mutation.  An exhausted or unreconciled boundary keeps
         # its saved terminal state until the scoped operator resolution or a
@@ -33617,39 +33749,61 @@ def _recovery_moment(value):
         return None
 
 
-def _automatic_recovery_record(state, *, create=False):
-    """Return the one persisted recovery record for the current boundary."""
-    if not _automatic_continuation_enabled(state):
-        return None
-    key = retry_boundary_key(state)
-    record = state.get("automatic_recovery")
-    if not isinstance(record, dict):
-        if not create:
-            return None
-        record = {"version": AUTOMATIC_RECOVERY_POLICY_VERSION,
-                  "enabled": True, "policy": _recovery_policy_descriptor(),
-                  "boundary_key": key, "attempts": 0,
-                  "window_started_at": now(),
-                  "window_expires_at": _timestamp_at(
-                      _clock_moment() + dt.timedelta(
-                          seconds=AUTOMATIC_RECOVERY_WINDOW_SECONDS)),
-                  "next_attempt_at": None, "last_failure_class": None,
-                  "last_failure_at": None, "exhausted": False,
-                  "state": "idle"}
-        state["automatic_recovery"] = record
-    if record.get("boundary_key") != key:
-        # A new logical boundary (phase/batch/revision/amendment) starts its own
-        # bounded window.  It never rewinds an old exhausted boundary.
-        record.update({
+def _new_recovery_record(key):
+    return {"version": AUTOMATIC_RECOVERY_POLICY_VERSION,
+            "enabled": True, "policy": _recovery_policy_descriptor(),
             "boundary_key": key, "attempts": 0,
             "window_started_at": now(),
             "window_expires_at": _timestamp_at(
                 _clock_moment() + dt.timedelta(
                     seconds=AUTOMATIC_RECOVERY_WINDOW_SECONDS)),
             "next_attempt_at": None, "last_failure_class": None,
-            "last_failure_at": None, "exhausted": False, "state": "idle"})
-    if create and not isinstance(record.get("policy"), dict):
-        record["policy"] = _recovery_policy_descriptor()
+            "last_failure_at": None, "exhausted": False,
+            "state": "idle"}
+
+
+def _recovery_history(state, *, create=False):
+    """Per-boundary recovery timing; the old single record is a read fallback."""
+    history = state.get("automatic_recovery_by_boundary")
+    if isinstance(history, dict):
+        return history
+    if not create:
+        return None
+    history = {}
+    legacy = state.get("automatic_recovery")
+    if isinstance(legacy, dict) and legacy.get("boundary_key"):
+        history[legacy["boundary_key"]] = legacy
+    state["automatic_recovery_by_boundary"] = history
+    return history
+
+
+def _automatic_recovery_record(state, *, create=False):
+    """Return the persisted recovery record for this exact logical boundary.
+
+    Read paths never create, migrate or replace history.  Write paths migrate
+    the legacy single record and keep ``automatic_recovery`` as a compatibility
+    mirror while the per-boundary map preserves every phase's timing.
+    """
+    if not _automatic_continuation_enabled(state):
+        return None
+    key = retry_boundary_key(state)
+    history = _recovery_history(state, create=False)
+    if isinstance(history, dict) and isinstance(history.get(key), dict):
+        if create:
+            state["automatic_recovery"] = history[key]
+        return history[key]
+    legacy = state.get("automatic_recovery")
+    if isinstance(legacy, dict) and legacy.get("boundary_key") == key:
+        if create:
+            history = _recovery_history(state, create=True)
+            history[key] = legacy
+        return legacy
+    if not create:
+        return _new_recovery_record(key)
+    history = _recovery_history(state, create=True)
+    record = _new_recovery_record(key)
+    history[key] = record
+    state["automatic_recovery"] = record
     return record
 
 
@@ -33711,8 +33865,8 @@ def _automatic_recovery_conditions(state, boundary=None, *, now_moment=None):
     """Prove the persisted recovery policy may redispatch this failed attempt.
 
     This is the single authoritative decision shared by the continuation owner,
-    normal resume, dispatch admission and status.  It is read-only (it may
-    create the persisted policy record but never clears a boundary or deadline).
+    normal resume, dispatch admission and status.  It is strictly read-only: it
+    never creates, migrates or replaces recovery history.
     """
     if not _automatic_continuation_enabled(state):
         return {"allowed": False, "reason": "not_automatic",
@@ -33750,7 +33904,6 @@ def _automatic_recovery_conditions(state, boundary=None, *, now_moment=None):
            or item.get("source_intact") is not True for item in failures):
         return {"allowed": False, "reason": "recovery_unproven",
                 "reason_code": "recovery_unproven"}
-    record = _automatic_recovery_record(state, create=True)
     view = _automatic_recovery_view(state, now_moment=now_moment)
     if view["state"] == "exhausted":
         return {"allowed": False, "reason": "exhausted",
@@ -33761,7 +33914,6 @@ def _automatic_recovery_conditions(state, boundary=None, *, now_moment=None):
     if view["cooldown_seconds"] > 0:
         return {"allowed": False, "reason": "cooldown",
                 "reason_code": "recovery_cooling", "view": view}
-    record["attempts"] = max(int(record.get("attempts") or 0), len(failures))
     return {"allowed": True, "reason": "policy", "reason_code": "recovery_ready",
             "view": view, "boundary": boundary}
 
@@ -33893,12 +34045,15 @@ def retry_boundary_exhausted(state, *, phase=None, batch_index=None, lane=None):
         return {"reason_code": "attempt_pending_recovery", "boundary_key": key,
                 "recover": pending[-1],
                 "operator_action": "orchestrator_reconcile"}
-    if _automatic_continuation_enabled(state) and not boundary.get("exhausted"):
+    if (_automatic_continuation_enabled(state)
+            and not boundary.get("exhausted")
+            and not state.get("active_job")
+            and not state.get("active_check")):
         admission = _automatic_recovery_conditions(state, boundary)
         if (not admission.get("allowed")
                 and admission.get("reason_code") in {
                     "recovery_cooling", "recovery_expired",
-                    "recovery_unproven", "recovery_blocked"}):
+                    "recovery_unproven"}):
             return {"reason_code": admission.get("reason_code"),
                     "boundary_key": key,
                     "attempts": list(boundary.get("attempts") or []),
@@ -33958,6 +34113,11 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
                     "boundary_key": key, "automatic": True,
                     "recovery": admission.get("view"),
                     "attempts": list(attempts)}
+        recovery_record = _automatic_recovery_record(state, create=True)
+        if isinstance(recovery_record, dict):
+            recovery_record["attempts"] = max(
+                int(recovery_record.get("attempts") or 0),
+                len(prior_transient))
     if boundary.get("exhausted"):
         recovery = _automatic_recovery_conditions(state, boundary)
         if not recovery.get("allowed"):
@@ -34132,8 +34292,8 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
         raise ValueError("A retry-boundary reset requires a written reason")
     key, boundary = _retry_boundary(
         state, phase=phase, batch_index=batch_index, lane=lane, create=True)
-    history = boundary.setdefault("resets", [])
-    history.append({"at": at or now(), "reason": reason.strip(),
+    resets = boundary.setdefault("resets", [])
+    resets.append({"at": at or now(), "reason": reason.strip(),
                     "actor": actor or _operator_actor(),
                     "attempts": list(boundary.get("attempts") or []),
                     "exhausted": bool(boundary.get("exhausted"))})
@@ -34149,11 +34309,18 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
         ledger["last_refusal"] = None
         ledger["last_reset"] = {
             "at": boundary["reset_at"], "reason": reason.strip(),
-            "actor": history[-1]["actor"], "boundary_key": key}
+            "actor": resets[-1]["actor"], "boundary_key": key}
     # The protected operator reset is one coherent transition: the retry ledger
     # and the persisted recovery timing for this exact boundary reopen together.
-    record = state.get("automatic_recovery")
-    if isinstance(record, dict) and record.get("boundary_key") == key:
+    recovery_history = state.get("automatic_recovery_by_boundary")
+    record = None
+    if isinstance(recovery_history, dict):
+        record = recovery_history.get(key)
+    if not isinstance(record, dict):
+        legacy = state.get("automatic_recovery")
+        if isinstance(legacy, dict) and legacy.get("boundary_key") == key:
+            record = legacy
+    if isinstance(record, dict):
         reopened_at = _clock_moment(at or now())
         record.update({
             "attempts": 0, "exhausted": False, "state": "idle",
@@ -34168,7 +34335,11 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
             "reset_reason": reason.strip()})
         record.setdefault("resets", []).append({
             "at": boundary["reset_at"], "reason": reason.strip(),
-            "actor": history[-1]["actor"]})
+            "actor": resets[-1]["actor"]})
+        if isinstance(recovery_history, dict) and recovery_history.get(key) is not record:
+            recovery_history[key] = record
+        if retry_boundary_key(state) == key:
+            state["automatic_recovery"] = record
     return {"ok": True, "boundary_key": key, "boundary": boundary}
 
 
@@ -34485,6 +34656,12 @@ def next_action_for(state, *, attempt_owner=None):
     if retry:
         if retry.get("reason_code") == "attempt_pending_recovery":
             return "orchestrator_reconcile"
+        if retry.get("reason_code") in {
+                "recovery_cooling", "recovery_expired",
+                "recovery_unproven"}:
+            blocker = retry_boundary_blocker(
+                state, attempt_owner=attempt_owner)
+            return (blocker or {}).get("action") or "orchestrator_status"
         return retry.get("operator_action") or "orchestrator_reconcile"
     if status == "awaiting_plan_approval":
         # The chat may present and discuss the proposal, but only the protected
@@ -34689,6 +34866,19 @@ def _display_pause_reason(state, decision=None):
     whether a human gate exists.  Historical state is not rewritten.
     """
     text = state.get("pause_reason")
+    if (state.get("status") in PAUSED_STATES
+            and not (state.get("active_job") or state.get("active_check"))
+            and _automatic_continuation_enabled(state)):
+        typed = decision if isinstance(decision, dict) else decision_view(state)
+        if typed.get("reason_code") == "recovery_expired":
+            return ("Automatic recovery window expired for retry boundary "
+                    f"{(typed.get('boundary') or {}).get('retry_boundary')}; "
+                    "no execution is active. Inspect the run and record a "
+                    "material change or a scoped retry-boundary reset.")
+        if typed.get("reason_code") == "recovery_cooling":
+            return ("Automatic recovery is cooling down for the saved retry "
+                    "boundary; no execution is active and the owner will retry "
+                    "when the persisted cooldown ends.")
     if not isinstance(text, str) or not text.startswith(_LEGACY_RECONCILE_PAUSE):
         return text
     if state.get("active_job") or state.get("active_check"):
@@ -38484,7 +38674,7 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         snapshot = stage_snapshot(folder, state)
         if (snapshot.get("attempt_id") != expected_attempt
                 or not snapshot.get("active")):
-            if not _run_wide_control(_control_record(folder)):
+            if not _run_wide_control(_effective_control(folder)):
                 return _stale_attempt_result(
                     run_id, state, expected_attempt,
                     "The admitted attempt is no longer current; no unrelated "
@@ -38554,7 +38744,7 @@ def interrupt_run(run_id, reason="User requested interruption", *,
         folder, state = load(run_id)
         if expected_attempt is not None:
             snapshot = stage_snapshot(folder, state)
-            record = _control_record(folder)
+            record = _effective_control(folder)
             run_wide = _run_wide_control(record)
             if ((snapshot.get("attempt_id") != expected_attempt
                  or not snapshot.get("active")) and not run_wide):
@@ -40805,10 +40995,9 @@ MCP_TOOLS = [
      "inputSchema": _schema({
          "run_id": {"type": "string"},
          "manual": {"type": "boolean", "default": False,
-                    "description": ("Explicit foreground execution; honored "
-                                    "only for a run started with "
-                                    "automatic:false. Automatic runs always "
-                                    "attach and never start a second "
+                    "description": ("Advisory legacy flag. Foreground execution "
+                                    "is selected at start with automatic:false; "
+                                    "a per-call flag never changes the run's "
                                     "dispatcher.")}},
          ["run_id"])},
     {"name": "orchestrator_attach", "description":
@@ -40967,8 +41156,7 @@ def _mcp_tool_call(name, arguments, *, on_admit=None):
                              "allow_unverified_metadata", False)),
                          automatic=bool(arguments.get("automatic", True)))
     if name == "orchestrator_stage":
-        return stage_run(arguments["run_id"], on_admit=on_admit,
-                         manual=bool(arguments.get("manual", False)))
+        return stage_run(arguments["run_id"], on_admit=on_admit)
     if name == "orchestrator_attach":
         return attach_run(arguments["run_id"])
     if name == "orchestrator_status":

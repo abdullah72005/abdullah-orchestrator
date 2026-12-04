@@ -46,7 +46,9 @@ dispatcher. Use `automatic: false` at start to choose the explicit foreground
 path. One dispatcher owns a run for its lifetime: a second `serve` or foreground
 stage observes instead of launching. Transient recovery is persisted: up to
 five proven-stopped transient/rate-limit attempts per logical boundary with
-5/10/20/40/80-second cooldowns (capped at 300) inside a six-hour window. Recovery
+5/10/20/40/80-second cooldowns (capped at 300) inside a six-hour window. Timing
+and exhaustion are stored with that exact boundary and survive phase changes,
+restarts and later return to the same boundary. Recovery
 never infers a new route, paid escalation or fallback permission. A user stop,
 source or authority gate, deterministic failure, unproven stop, expired window
 or exhausted attempt cap ends the owner with the exact durable blocked state.

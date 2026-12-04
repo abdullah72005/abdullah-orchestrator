@@ -413,8 +413,12 @@ class Correction04Tests(unittest.TestCase):
         self.assertFalse(orc.reserve_stage_attempt(self.reload())["allowed"])
         # Advance the durable clock only.
         state = self.reload()
-        state["automatic_recovery"]["next_attempt_at"] = orc._timestamp_at(
+        history = state.get("automatic_recovery_by_boundary")
+        record = (history.get(key) if isinstance(history, dict)
+                  else state.get("automatic_recovery")) or {}
+        record["next_attempt_at"] = orc._timestamp_at(
             orc._clock_moment() - orc.dt.timedelta(seconds=1))
+        state["automatic_recovery"] = record
         orc.save(self.rundir, state)
         state = self.reload()
         reservation = orc.reserve_stage_attempt(state)
@@ -435,9 +439,12 @@ class Correction04Tests(unittest.TestCase):
         self.recovery_record(key, state="idle", attempts=0)
         for index in range(orc.AUTOMATIC_RECOVERY_MAX_ATTEMPTS):
             state = self.reload()
-            record = state.get("automatic_recovery") or {}
+            history = state.get("automatic_recovery_by_boundary")
+            record = (history.get(key) if isinstance(history, dict)
+                      else state.get("automatic_recovery")) or {}
             record["next_attempt_at"] = orc._timestamp_at(
                 orc._clock_moment() - orc.dt.timedelta(seconds=1))
+            state["automatic_recovery"] = record
             orc.save(self.rundir, state)
             state = self.reload()
             reservation = orc.reserve_stage_attempt(state)
