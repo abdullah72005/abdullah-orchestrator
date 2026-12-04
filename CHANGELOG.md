@@ -29,6 +29,23 @@ identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema
   interval after the final check), and stage/status/wait expose an ordered,
   identity-bound `progress` projection with announcement, activity, milestone
   and outcome events for bounded replay and deduplication.
+- An evidence rewind is reported as a skipped stage (`outcome: rewound`), not a
+  completed review, with zero launches and the saved next step. Terminal check
+  totals stay visible for the exact verification attempt, event identities
+  match across journal/stage/status/wait/replay, and worker/provider prose is
+  excluded from the canonical progress surface.
+- Legacy reconcile copy with structured suffixes normalizes consistently, and a
+  positively identified transient retry reports ordinary MCP resume across
+  status, stage, recap and recovery classification. Genuine prose-only
+  authorization stops remain.
+- Review admission separates eligible authority-epoch/executable drift from
+  missing, out-of-run, foreign and digest-invalid evidence. Classified custody
+  failures block with repair guidance instead of triggering automatic checks.
+- The v1.3.2 Desktop fixture is executable for A/B/C supervisor verification and
+  records setup stages separately from Desktop-controlled calls. Its verifier
+  binds traces to fixture revision/tree, build/transport, run and durable
+  state/journal bytes, and rejects early exits, cross-attempt waits, missing
+  announcements/outcomes and fabricated C recovery.
 
 ### Evidence
 

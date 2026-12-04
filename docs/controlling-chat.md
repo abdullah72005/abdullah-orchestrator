@@ -19,7 +19,11 @@ and where the trust boundary sits.
   outcome), and bounded `replay`. Deduplicate by `event_id` across repeated
   reads, waits, reconnects and replay; do not derive progress from raw logs.
   `check_progress` reports verification `completed`/`total`/`finished`, and a
-  verification launch statement always says no model is active.
+  verification launch statement always says no model is active. A rewind to
+  verification is a skipped stage (`outcome: rewound`) with zero launches, not
+  a completed review. Missing, out-of-run, foreign or invalid evidence is a
+  classified block with repair guidance, not permission for an automatic check
+  rerun.
 - `outcome` describes the attempt; `status` describes the run. A completed
   attempt may leave the run running with a queued next stage.
 - `next_action=orchestrator_status` means observe the live attempt, never dispatch

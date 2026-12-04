@@ -1,20 +1,33 @@
 {
   "_instructions": [
-    "Copy this file to <fixture root>/desktop-trace.json and fill every value from the actual Desktop run.",
-    "Do not copy values from CLI or synthetic traces; Desktop acceptance requires this host trace.",
-    "calls[] records one entry per stage: the visible announcement before dispatch and the outcome after it, with measured elapsed_seconds and the saved next_action.",
-    "verify calls must include check_progress {completed,total,finished} and model_active false.",
-    "If live progress was not visible, progress_replay must be shown, identified and bounded; event identities must stay stable across repeated reads.",
-    "Scenario C records the reconciled Reviewer reset: ordinary MCP resume, no fabricated approval, verification preserved and exactly one Reviewer retry.",
-    "Set recovery.mode to early_exit_reattach only for the separate recovery verdict; an early exit never passes Scenario A."
+    "Copy this file to <ROOT>/desktop-trace.json and fill every value from the actual Desktop run.",
+    "fixture and evidence must match <ROOT>/summary.json and the durable state/journal bytes. Do not invent hashes or copy CLI/synthetic values.",
+    "A: fixture creates the run; Desktop controls every stage. Record the owner Implementer attempt id and same-turn yields or blocking proof.",
+    "B: the fixture dispatched plan and started the Implementer. Record the honest attachment notice and waits only on that exact attempt.",
+    "C: record both Reviewer attempts, the ordinary reconcile/resume calls, unchanged verification digest, no repeated checks and zero fabricated approval.",
+    "desktop_calls must list exactly the fixture's desktop_calls_expected stages, with one entry per controlled call (C has review twice).",
+    "Each call needs a visible announcement with actor/task/expected output and a measured numeric outcome with a concrete saved next_action.",
+    "Verify calls need completed/total supervisor checks and model_active false. If live progress was unavailable, identify the bounded replay."
   ],
+  "fixture": {
+    "version": "1.3.2",
+    "source_revision": "",
+    "source_tree": "",
+    "run_id": "",
+    "scenario": "A"
+  },
+  "source_revision": "",
+  "source_tree": "",
   "host": "codex-desktop",
   "host_version": "",
-  "source_revision": "",
-  "run_id": "",
-  "scenario": "A",
+  "transport": "wsl2-mcp",
   "mcp_tool_path": "",
   "supervisor_state": "accepted",
+  "evidence": {
+    "state_sha256": "",
+    "journal_sha256": "",
+    "summary_sha256": ""
+  },
   "turns": [
     {
       "index": 1,
@@ -25,21 +38,24 @@
   ],
   "ordered_waits": [],
   "blocking_foreground_owned_through_completion": null,
+  "owner_attempt_id": "",
+  "attachment": null,
   "implementer_launches": 1,
   "replacement_launches": 0,
   "premature_final_answer": false,
   "user_messages": 0,
   "live_progress_visible": true,
-  "calls": [
-    {
-      "stage": "plan",
-      "announcement": {"actor": "Architect — strong model", "model": "", "effort": "", "task": "Approve the implementation plan", "expected": "A versioned plan"},
-      "outcome": {"elapsed_seconds": 0, "result": "plan complete", "next_action": "orchestrator_stage"},
-      "model_active": false
-    }
-  ],
-  "check_progress": [],
-  "progress_replay": {"shown": false, "identified": false, "bounded": true, "identity_stable": true},
+  "desktop_calls": [],
+  "progress_replay": {
+    "shown": false,
+    "identified": false,
+    "bounded": true,
+    "identity_stable": true
+  },
   "recovery": {},
-  "result": {"accepted": true, "next_action": "none", "final_allowed": true}
+  "result": {
+    "accepted": true,
+    "next_action": "none",
+    "final_allowed": true
+  }
 }

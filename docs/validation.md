@@ -248,11 +248,24 @@ unchanged. Focused deterministic regressions cover:
   relocates bound artifacts into its independent run directory so pre-spawn
   review admission applies the same acceptance predicate.
 
+The correction round adds red/green coverage for the reviewed defects:
+evidence rewinds report `outcome: rewound` with zero launches instead of a
+completed review; terminal check totals stay visible for their exact attempt;
+journal/stage/status/wait/replay event identities agree and worker/provider
+prose is excluded from the canonical progress projection; legacy reconcile
+prefixes with lane suffixes and unchanged-authorization prose agree across
+status, stage, recap and recovery; and out-of-run, foreign and missing evidence
+block without a model or check launch. The v1.3.2 fixture now executes A/B/C
+supervisor-only with fake workers, including a deterministic one-shot Reviewer
+provider reset through the real reconcile/retry path.
+
 Windows Codex Desktop acceptance remains **NOT_ASSESSED**: the implementer
 environment cannot drive the Desktop surface. The v1.3.2 fixture and verifier
 are in
 [docs/release-evidence/coordinator-desktop-v1.3.2/](release-evidence/coordinator-desktop-v1.3.2/);
-release approval stays pending on the operator trace.
+they bind a trace to fixture revision/tree, build/transport, run and durable
+state/journal bytes, and reject the reviewed early-exit and cross-attempt
+probes. Release approval stays pending on the operator trace.
 
 ## 2. v3.1 internal candidate evidence (historical)
 

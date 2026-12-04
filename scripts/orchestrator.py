@@ -17629,6 +17629,12 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
                              "record_sha256": _sha256_file(evpath)}
     state.pop("verification_interrupted", None)
     progress["finished"] = True
+    state["last_check_totals"] = {
+        "attempt": _current_attempt(), "batch_index": state.get("batch_index", 0),
+        "completed": len(evidence.get("commands") or []),
+        "total": len(commands), "finished": True,
+        "passed": bool(evidence.get("passed")),
+        "candidate_hash": evidence.get("after_hash")}
     save(run_dir, state)
     _record_stage_activity(run_dir, state, "verification_complete", final=final)
     journal_event(run_dir, state, "verification_complete",
@@ -19780,15 +19786,28 @@ def validate_acceptance_references(state, project, references, *, run_dir=None,
         raise ValueError("Acceptance requires a durable run directory")
     for reference in references:
         if not isinstance(reference, dict) or not reference.get("path"):
-            raise ValueError("Acceptance requires a supervisor-issued verification record")
+            raise VerificationEvidenceRejected(
+                "Acceptance requires a supervisor-issued verification record",
+                code="reference_missing", dimensions=["artifact"],
+                recoverable=False)
         if reference.get("candidate_hash") not in (None, signature(current)):
-            raise ValueError("Verification reference does not match current source")
+            raise VerificationEvidenceRejected(
+                "Verification reference does not match current source",
+                code="candidate_changed", dimensions=["candidate"],
+                recoverable=True)
         assessment = verification_reference_assessment(
             run_dir, state, cfg, project, current, reference,
             required=required, require_final=require_final,
             expected_batch_index=expected_batch_index)
         if assessment["reasons"]:
-            raise ValueError("; ".join(assessment["reasons"]))
+            disposition = _assessment_recovery_class(assessment["reasons"])
+            raise VerificationEvidenceRejected(
+                "; ".join(assessment["reasons"]),
+                code=disposition["code"],
+                dimensions=disposition["dimensions"],
+                recoverable=disposition["recoverable"],
+                details={"verification_path": (reference or {}).get("path"),
+                         "record_sha256": (reference or {}).get("record_sha256")})
     return current
 
 
@@ -20674,6 +20693,58 @@ def verification_reference_assessment(run_dir, state, cfg, project, current,
             reasons.extend(nested["reasons"])
     return {"reasons": reasons, "resolved": resolved, "loaded": loaded,
             "evidence": evidence}
+
+
+def _assessment_recovery_class(reasons):
+    """Classify assessment reasons without parsing diagnostic prose for authority.
+
+    Only an otherwise intact record from a previous authority/recovery epoch is
+    eligible for automatic fresh verification.  Missing, out-of-run, foreign,
+    digest-invalid, legacy or structurally invalid evidence keeps a classified
+    block/repair path.
+    """
+    reasons = [str(item) for item in (reasons or [])]
+    executable_drift = all(
+        ("authority/recovery epoch changed" in item
+         or "command policy" in item
+         or "executable identity" in item
+         or "toolchain drifted" in item
+         or "executable was replaced" in item
+         or "environment" in item)
+        for item in reasons) if reasons else False
+    if executable_drift:
+        epoch_only = all("authority/recovery epoch changed" in item
+                         for item in reasons)
+        return {"recoverable": True,
+                "code": "authority_epoch_changed" if epoch_only
+                else "command_policy_changed",
+                "dimensions": (["authority_epoch"] if epoch_only
+                               else ["command_policy"])}
+    joined = "; ".join(reasons)
+    if any("outside the run directory" in item for item in reasons):
+        code, dimensions = "evidence_outside_run", ["custody"]
+    elif any("does not belong to this run" in item for item in reasons):
+        code, dimensions = "foreign_run", ["run_id"]
+    elif any("is missing" in item for item in reasons):
+        code, dimensions = "record_missing", ["artifact"]
+    elif any("unreadable" in item for item in reasons):
+        code, dimensions = "record_unreadable", ["artifact"]
+    elif any("bytes changed" in item for item in reasons):
+        code, dimensions = "record_bytes_changed", ["record"]
+    elif any("log has no supervisor digest" in item for item in reasons):
+        code, dimensions = "evidence_incomplete", ["artifact"]
+    elif any("legacy evidence" in item for item in reasons):
+        code, dimensions = "legacy_evidence", ["evidence_version"]
+    elif any("required ordered argv" in item for item in reasons):
+        code, dimensions = "checks_changed", ["checks"]
+    elif any("command policy" in item for item in reasons):
+        code, dimensions = "command_policy_changed", ["command_policy"]
+    elif any("containment" in item for item in reasons):
+        code, dimensions = "containment_unclean", ["containment"]
+    else:
+        code, dimensions = "verification_evidence_ineligible", ["evidence"]
+    return {"recoverable": False, "code": code, "dimensions": dimensions,
+            "message": joined}
 
 
 def verification_reuse_assessment(run_dir, state, cfg, project, current, required, sources):
@@ -21715,6 +21786,22 @@ def _review_recovery_precondition(state, cfg, project, current, rejection):
     return None
 
 
+def _record_stage_refusal(state, run_dir, *, stage, code, reason, next_action):
+    """Bind a zero-launch refusal to the admitted attempt for progress."""
+    attempt = _current_attempt()
+    existing = state.get("stage_disposition")
+    if isinstance(existing, dict) and existing.get("attempt") == attempt:
+        return existing
+    record = {
+        "attempt": attempt, "stage": stage, "kind": "refused", "code": code,
+        "reason": _safe_progress_text(reason, 500),
+        "next_action": next_action or next_action_for(state),
+        "model_calls": 0, "at": now()}
+    state["stage_disposition"] = record
+    save(run_dir, state)
+    return record
+
+
 def _block_review_verification(state, run_dir, rejection, *, code=None,
                                message=None, advice=None, masked_cause=None):
     record = {
@@ -21834,6 +21921,17 @@ def _rewind_review_to_verify(run_dir, state, rejection, reference):
     candidate["phase"] = "verify"
     candidate["status"] = "running"
     candidate["pause_reason"] = None
+    # A skipped stage is not a completed review.  Bind the disposition to the
+    # admitted attempt so the result, journal and progress never report a
+    # Reviewer/Architect verdict that never occurred.
+    candidate["stage_disposition"] = {
+        "attempt": _current_attempt(), "stage": "review", "kind": "rewound",
+        "code": rejection.code, "dimensions": list(rejection.dimensions),
+        "reason": ("Verification evidence was ineligible; rewound to fresh "
+                   "verification. " + str(rejection))[:500],
+        "next_action": "orchestrator_stage", "model_calls": 0,
+        "verification_sha256": details.get("record_sha256"),
+        "at": now()}
     save(run_dir, candidate)
     state.clear()
     state.update(candidate)
@@ -21878,27 +21976,12 @@ def review_verification_admission(run_dir, state, cfg, project, current):
             require_final=False,
             expected_batch_index=state.get("batch_index", 0))
         if assessment["reasons"]:
-            dimensions = []
-            markers = (
-                ("authority/recovery epoch changed", "authority_epoch"),
-                ("batch index changed", "batch_index"),
-                ("does not belong to this run", "run_id"),
-                ("required ordered argv is not covered", "checks"),
-                ("command policy changed", "command_policy"),
-                ("containment was not clean", "containment"),
-                ("record bytes changed", "record"),
-                ("no supervisor record digest", "record"),
-                ("legacy evidence", "evidence_version"),
-            )
-            for reason in assessment["reasons"]:
-                marker = next((name for text, name in markers if text in reason),
-                              None)
-                if marker and marker not in dimensions:
-                    dimensions.append(marker)
+            disposition = _assessment_recovery_class(assessment["reasons"])
             raise VerificationEvidenceRejected(
                 "; ".join(assessment["reasons"]),
-                code="verification_evidence_ineligible", recoverable=True,
-                dimensions=dimensions or ["evidence"],
+                code=disposition["code"],
+                dimensions=disposition["dimensions"],
+                recoverable=disposition["recoverable"],
                 details={
                     "evidence_version": package.get("evidence_version"),
                     "batch": package.get("batch"),
@@ -21916,6 +21999,9 @@ def review_verification_admission(run_dir, state, cfg, project, current):
                         "Automatic provenance recovery is refused while required "
                         "evidence artifacts are missing, unreadable or malformed. "
                         "No checks were executed."))
+            _record_stage_refusal(
+                state, run_dir, stage="review", code=integrity.code,
+                reason=str(integrity), next_action=next_action_for(state))
             return None, None
         precondition = _review_recovery_precondition(
             state, cfg, project, current, exc)
@@ -21926,6 +22012,9 @@ def review_verification_admission(run_dir, state, cfg, project, current):
             code, message, advice = precondition
             _block_review_verification(
                 state, run_dir, exc, code=code, message=message, advice=advice)
+            _record_stage_refusal(
+                state, run_dir, stage="review", code=code, reason=message,
+                next_action=next_action_for(state))
         return None, None
 
 
@@ -28098,10 +28187,18 @@ def advance(run_dir, state, cfg, deadline=None):
                           for check in state["plan"]["batches"][
                               state.get("batch_index", 0)].get("checks", [])],
                 expected_batch_index=state.get("batch_index", 0))
-        except ValueError as exc:
+        except VerificationEvidenceRejected as exc:
             _record_invalidated_decision(
                 state, reason=str(exc), kind="acceptance-evidence",
                 job_id=state.get("last_consumed_job_id"))
+            if not exc.recoverable:
+                _block_review_verification(
+                    state, run_dir, exc,
+                    advice=("Restore the original run-local evidence or obtain "
+                            "an explicitly authorized repair/new plan. Automatic "
+                            "verification cannot replace missing, out-of-run, "
+                            "foreign or invalid evidence."))
+                return
             clear_stale_acceptance(
                 state, "Acceptance evidence is not current before the "
                 "Architect: " + str(exc))
@@ -28199,10 +28296,18 @@ def advance(run_dir, state, cfg, deadline=None):
                           for check in state["plan"]["batches"][
                               state["batch_index"]].get("checks", [])],
                 expected_batch_index=state.get("batch_index", 0))
-        except ValueError as exc:
+        except VerificationEvidenceRejected as exc:
             _record_invalidated_decision(
                 state, reason=str(exc), kind="acceptance-evidence",
                 job_id=state.get("last_consumed_job_id"))
+            if not exc.recoverable:
+                _block_review_verification(
+                    state, run_dir, exc,
+                    advice=("The Architect result is preserved as audit history, "
+                            "but acceptance is blocked. Restore the original "
+                            "run-local evidence or obtain an explicitly "
+                            "authorized repair/new plan."))
+                return
             clear_stale_acceptance(
                 state, "Acceptance evidence became stale after the Architect returned: "
                 + str(exc))
@@ -28316,10 +28421,17 @@ def advance(run_dir, state, cfg, deadline=None):
                 state, project, references, run_dir=run_dir, cfg=cfg,
                 required=[[str(item) for item in check]
                           for check in combined.get("checks", [])])
-        except ValueError as exc:
+        except VerificationEvidenceRejected as exc:
             _record_invalidated_decision(
                 state, reason=str(exc), kind="integration-evidence",
                 job_id=state.get("last_consumed_job_id"))
+            if not exc.recoverable:
+                _block_review_verification(
+                    state, run_dir, exc,
+                    advice=("Restore the original run-local integration evidence "
+                            "or obtain an explicitly authorized repair/new plan. "
+                            "Automatic checks cannot replace invalid custody."))
+                return
             state["check_progress"] = None
             state["verification"] = None
             state["final_verdict"] = None
@@ -28349,10 +28461,18 @@ def advance(run_dir, state, cfg, deadline=None):
                 state, project, references, run_dir=run_dir, cfg=cfg,
                 required=[[str(item) for item in check]
                           for check in combined.get("checks", [])])
-        except ValueError as exc:
+        except VerificationEvidenceRejected as exc:
             _record_invalidated_decision(
                 state, reason=str(exc), kind="integration-evidence",
                 job_id=state.get("last_consumed_job_id"))
+            if not exc.recoverable:
+                _block_review_verification(
+                    state, run_dir, exc,
+                    advice=("The integration result is preserved as audit "
+                            "history, but completion is blocked. Restore the "
+                            "original run-local evidence or obtain an explicitly "
+                            "authorized repair/new plan."))
+                return
             state["check_progress"] = None
             state["verification"] = None
             state["final_verdict"] = None
@@ -33264,6 +33384,27 @@ def next_stage_preview(state, *, attempt_owner=None, started=None, job=None):
             "decision": decision_view(state, attempt_owner=attempt_owner)}
 
 
+def stage_verdict(state, stage):
+    """Safe typed verdict for progress; never worker prose or raw errors."""
+    if stage == "review":
+        return _safe_progress_text((state.get("review") or {}).get("status"), 40)
+    if stage in {"accept", "diagnose"}:
+        report = (state.get("architect_verdict")
+                  or state.get("diagnosis_verdict") or {})
+        return _safe_progress_text(report.get("verdict")
+                                   or report.get("status"), 40)
+    if stage == "integrate":
+        report = state.get("final_verdict") or {}
+        return _safe_progress_text(report.get("verdict"), 40)
+    if stage == "verify":
+        reference = state.get("verification") or {}
+        if reference.get("passed") is True:
+            return "passed"
+        if reference.get("passed") is False:
+            return "failed"
+    return None
+
+
 def stage_outcome(status, error=None):
     """One outcome value shared by the result, journal and recap."""
     if error is not None:
@@ -33303,15 +33444,23 @@ def _display_pause_reason(state, decision=None):
     whether a human gate exists.  Historical state is not rewritten.
     """
     text = state.get("pause_reason")
-    if not isinstance(text, str) or text != _LEGACY_RECONCILE_PAUSE:
+    if not isinstance(text, str) or not text.startswith(_LEGACY_RECONCILE_PAUSE):
         return text
     if state.get("active_job") or state.get("active_check"):
         return text
+    suffix = text[len(_LEGACY_RECONCILE_PAUSE):].strip(" ;")
     typed = decision if isinstance(decision, dict) else decision_view(state)
+    if ("authorization requirement" in suffix.casefold()):
+        return text
     if (typed.get("action") == "orchestrator_resume"
             and typed.get("class") == "retry_stage"):
-        return ("Reconciled a proven-stopped attempt; resume to revalidate the "
+        base = ("Reconciled a proven-stopped attempt; resume to revalidate the "
                 "pending stage.")
+        # Known structured suffixes (lane progress, source blocker) stay
+        # factual; only the contradictory permission clause is replaced.
+        if suffix:
+            base += "; " + suffix
+        return base
     return text
 
 
@@ -34642,6 +34791,25 @@ def launch_view(state, *, started=None, ended=None, job=None, records=None,
             "actor_label": _LAUNCH_ACTOR_LABELS["unknown"],
             "blocked_by": None, "next_action": next_action,
             "statement": "ownership unknown", "state": "unknown"}
+    disposition = state.get("stage_disposition")
+    if (isinstance(disposition, dict) and started
+            and disposition.get("attempt") == started.get("attempt")):
+        reason = _safe_progress_text(disposition.get("reason"), 200)
+        code = _safe_progress_text(disposition.get("code"), 80) or "rewound"
+        view.update({
+            "state": ("rewound" if disposition.get("kind") == "rewound"
+                      else "refused"),
+            "actor": "coordinator",
+            "actor_label": _LAUNCH_ACTOR_LABELS["coordinator"],
+            "worker_started": False, "model_active": False, "model_calls": 0,
+            "next_action": disposition.get("next_action") or next_action,
+            "blocked_by": {"code": code, "reason": reason},
+            "statement": ("zero launches · stage "
+                          + ("skipped (rewind)" if disposition.get("kind")
+                             == "rewound" else "refused")
+                          + " · " + code
+                          + (" · " + reason if reason else ""))})
+        return view
     if check:
         progress = _verification_check_ordinal(state)
         if check.get("status") == "uncertain" or status == "uncertain":
@@ -34973,7 +35141,12 @@ def _progress_projection(records, attempt, started, ended, recent_milestones):
         seen.add(event_id)
         text = None
         if kind == "milestone":
-            text = _safe_progress_text(event.get("milestone"), 160)
+            if event.get("source") == "supervisor":
+                text = _safe_progress_text(event.get("milestone"), 160)
+            else:
+                # Worker-supplied prose stays on its diagnostic surface.  The
+                # canonical progress row carries only a typed confirmation.
+                text = "worker reported progress"
         elif kind == "activity":
             text = _safe_progress_text(event.get("activity"), 80)
         row = {
@@ -34999,14 +35172,17 @@ def _progress_projection(records, attempt, started, ended, recent_milestones):
             row.update({
                 "outcome": _safe_progress_text(event.get("outcome"), 40),
                 "elapsed_seconds": event.get("elapsed_seconds"),
-                "summary": _safe_progress_text(event.get("summary"), 240),
-                "error": _safe_progress_text(event.get("error"), 240),
+                "verdict": _safe_progress_text(event.get("verdict"), 40),
+                "reason_code": _safe_progress_text(event.get("reason_code"), 80),
             })
         rows.append(row)
     announcement = None
     if started:
+        start_row = next((row for row in rows
+                          if row["kind"] == "announcement"), None)
         announcement = {
-            "event_id": "attempt-" + str(attempt) if attempt else None,
+            "event_id": ((start_row or {}).get("event_id")
+                         or ("attempt-" + str(attempt) if attempt else None)),
             "legacy_id": False, "kind": "announcement",
             "event": "stage_start", "at": started.get("started_at"),
             "attempt_id": attempt, "stage": started.get("stage"),
@@ -35021,16 +35197,19 @@ def _progress_projection(records, attempt, started, ended, recent_milestones):
         }
     outcome = None
     if ended:
+        end_row = next((row for row in reversed(rows)
+                        if row["kind"] == "outcome"), None)
         outcome = {
-            "event_id": (ended.get("event_id")
+            "event_id": ((end_row or {}).get("event_id")
+                         or ended.get("event_id")
                          or ("attempt-terminal-" + str(attempt))),
             "kind": "outcome", "event": "stage_end",
             "at": ended.get("at"), "attempt_id": attempt,
             "stage": ended.get("stage"), "role": ended.get("role"),
             "outcome": _safe_progress_text(ended.get("outcome"), 40),
             "elapsed_seconds": ended.get("elapsed_seconds"),
-            "summary": _safe_progress_text(ended.get("summary"), 240),
-            "error": _safe_progress_text(ended.get("error"), 240),
+            "verdict": _safe_progress_text(ended.get("verdict"), 40),
+            "reason_code": _safe_progress_text(ended.get("reason_code"), 80),
             "next_action": _safe_progress_text(ended.get("next_action"), 80),
         }
     # Bounded: retain the announcement and the freshest 15 rows.  Identity is
@@ -35038,9 +35217,12 @@ def _progress_projection(records, attempt, started, ended, recent_milestones):
     bounded = rows
     if len(bounded) > 16:
         bounded = ([rows[0]] if rows else []) + rows[-15:]
+    replay_events = [row for row in rows if row["kind"] in {"milestone",
+                                                            "outcome"}][-12:]
     return {"version": 1, "attempt_id": attempt,
             "announcement": announcement, "outcome": outcome,
-            "events": bounded, "replay": list(recent_milestones or [])}
+            "events": bounded, "replay": list(recent_milestones or []),
+            "replay_events": replay_events}
 
 
 def stage_snapshot(folder, state):
@@ -35067,7 +35249,10 @@ def stage_snapshot(folder, state):
         if age is not None:
             quiet = age
         if event.get("event") == "stage_milestone":
-            text = _safe_progress_text(event.get("milestone"), 160)
+            if event.get("source") == "supervisor":
+                text = _safe_progress_text(event.get("milestone"), 160)
+            else:
+                text = "worker reported progress"
             if text:
                 milestone = text
                 milestone_source = event.get("source") or "supervisor"
@@ -35085,7 +35270,7 @@ def stage_snapshot(folder, state):
     if milestone is None and worker.get("status") == "running":
         stream_milestone = _structured_worker_milestone(folder, worker)
         if stream_milestone:
-            milestone = stream_milestone
+            milestone = "worker reported progress"
             milestone_source = "worker_reported"
     stage = (started or {}).get("stage") or state.get("phase")
     if started and "role" in started:
@@ -35181,6 +35366,19 @@ def stage_snapshot(folder, state):
             "total": ordinal_view.get("total"),
             "ordinal": ordinal_view.get("ordinal"),
             "finished": bool(state["check_progress"].get("finished")),
+        }
+    terminal_totals = state.get("last_check_totals")
+    if (check_progress_view is None and isinstance(terminal_totals, dict)
+            and terminal_totals.get("attempt") == attempt):
+        # Keep the completed count of a finished verification attempt scoped
+        # to that attempt; later transitions must not erase the result.
+        check_progress_view = {
+            "completed": terminal_totals.get("completed"),
+            "total": terminal_totals.get("total"),
+            "ordinal": terminal_totals.get("total"),
+            "finished": bool(terminal_totals.get("finished")),
+            "terminal": True,
+            "passed": bool(terminal_totals.get("passed")),
         }
     progress = _progress_projection(records, attempt, started, ended,
                                     recent_milestones)
@@ -35476,6 +35674,10 @@ def _lifecycle_text(lifecycle, seconds):
         return "Complete"
     if lifecycle == "cancelled":
         return "Cancelled"
+    if lifecycle == "rewound":
+        return "Rewound to verification"
+    if lifecycle == "refused":
+        return "Refused before launch"
     if lifecycle in {"running", "verifying", "preparing", "launching"}:
         phrase = _elapsed_phrase(seconds)
         return (f"{lifecycle.title()} for {phrase}" if phrase
@@ -35575,6 +35777,7 @@ def status_line(snapshot, state=None):
         progress = launch["check"]
         ordinal, total = progress.get("ordinal"), progress.get("total")
         completed = progress.get("completed")
+        check_elapsed = snapshot.get("elapsed_seconds")
     lifecycle = "unknown"
     actor = "Coordinator"
     launch_state = launch.get("state")
@@ -35592,6 +35795,13 @@ def status_line(snapshot, state=None):
         elapsed, model, effort, provider, route_source = None, None, None, None, None
     elif status == "complete":
         lifecycle, actor = "complete", "Complete"
+    elif launch_state in {"rewound", "refused"}:
+        lifecycle, actor = launch_state, "Coordinator"
+        elapsed, model, effort, provider = None, None, None, None
+        task = _safe_progress_text(
+            (snapshot.get("progress") or {}).get("outcome", {}).get("reason_code")
+            or (launch.get("blocked_by") or {}).get("reason")
+            or "verification evidence was ineligible", 200)
     elif status == "running" and launch_state == "verification":
         lifecycle, actor = "verifying", "Supervisor"
         elapsed, model, effort, provider = check_elapsed, None, None, None
@@ -35669,7 +35879,8 @@ def status_line(snapshot, state=None):
         header_parts.append(
             f"check {ordinal}/{total}" if ordinal and total
             else "verification check")
-    elif check_projection or operator_projection or lifecycle == "cancelled":
+    elif (check_projection or operator_projection
+          or lifecycle in {"cancelled", "rewound", "refused"}):
         # Model and effort do not apply to a supervisor check, an operator
         # handoff or a cancelled run.
         pass
@@ -35770,8 +35981,7 @@ def status_line(snapshot, state=None):
         "next_action": snapshot.get("next_action"),
         "route_source": route_source, "run_status": status,
         "attempt_id": snapshot.get("attempt_id"),
-        "check": ({"ordinal": ordinal, "total": total,
-                   "completed": completed}
+        "check": ({"ordinal": ordinal, "total": total}
                   if (check or launch.get("check")) else None),
     }
 
@@ -35779,11 +35989,23 @@ def status_line(snapshot, state=None):
 def stage_payload(folder, state, stage, role, task, expected, elapsed, error=None,
                   *, started=None):
     status = state.get("status")
-    summary = stage_summary(state, stage, folder)
     started = started or {}
+    disposition = state.get("stage_disposition")
+    if not (isinstance(disposition, dict)
+            and disposition.get("attempt") == started.get("attempt")):
+        disposition = None
+    if disposition is not None:
+        summary = disposition.get("reason")
+        outcome = ("rewound" if disposition.get("kind") == "rewound"
+                   else "refused")
+    else:
+        summary = (_safe_progress_text(error, 500) if error
+                   else stage_summary(state, stage, folder))
+        outcome = stage_outcome(status, error)
     label = started.get("agent_label") or agent_label(state, role)
     progress = f"{'✓' if error is None else '⚠'} {label} | {summary} | {elapsed:.1f}s"
-    outcome = stage_outcome(status, error)
+    if disposition is not None:
+        progress = f"↻ {label} | {summary} | {elapsed:.1f}s"
     batch = started.get("batch") or batch_identifier(state)
     live_progress = stage_snapshot(folder, state)
     attempt_owner = live_progress.get("attempt_owner")
@@ -36078,6 +36300,12 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
         crash = None
         try:
             advance(folder, state, cfg, deadline=stage_deadline(cfg))
+            if (error is None
+                    and state.get("status") in {"blocked", "paused",
+                                                "uncertain", "rate_limited"}):
+                # A classified refusal that returns without raising is still a
+                # refused stage attempt: the result must not claim success.
+                error = state.get("pause_reason") or state.get("status")
         except CheckoutOwnedError as exc:
             conflict = exc
             error = str(exc)
@@ -36117,12 +36345,33 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             # Exactly one matching end record, including an early return after
             # admission, so a real in-flight attempt can never look abandoned.
             elapsed = time.monotonic() - started_monotonic
+            disposition = state.get("stage_disposition")
+            if not (isinstance(disposition, dict)
+                    and disposition.get("attempt") == attempt_id):
+                disposition = None
             if crash is not None:
                 outcome = "error"
                 end_error = type(crash).__name__ + ": " + str(crash)
+            elif disposition is not None:
+                outcome = ("rewound" if disposition.get("kind") == "rewound"
+                           else "refused")
+                end_error = None
             else:
                 outcome = stage_outcome(state.get("status"), error)
                 end_error = error
+            if disposition is not None:
+                summary_value = disposition.get("reason")
+                reason_code = disposition.get("code")
+            elif error:
+                summary_value = _safe_progress_text(error, 500)
+                rejection = state.get("verification_rejection") or {}
+                preflight = state.get("preflight_rejection") or {}
+                reason_code = (rejection.get("code")
+                               or preflight.get("reason_code")
+                               or "stage_error")
+            else:
+                summary_value = stage_summary(state, stage, folder)
+                reason_code = "complete"
             stop = (None if conflict is not None else
                     _stop_attribution(folder, state, attempt_id, end_error,
                                       stop_receipt))
@@ -36135,10 +36384,12 @@ def stage_run(run_id, expected_phase=None, on_admit=None):
             if conflict is None and crash is None:
                 save(folder, state)
             end_event = journal_event(folder, state, "stage_end", stage=stage, role=role,
-                          summary=stage_summary(state, stage, folder),
+                          summary=summary_value,
                           elapsed_seconds=round(elapsed, 2),
                           error=end_error, next_action=next_action_for(state),
                           outcome=outcome, attempt=attempt_id,
+                          verdict=stage_verdict(state, stage),
+                          reason_code=reason_code,
                           monotonic_started=started_monotonic,
                           expected=expected,
                           route=started.get("route"),
@@ -38982,10 +39233,32 @@ def _recovery_classification_body(state, *, attempt_owner=None):
             return {"class": "human_authorization", "bounded": True,
                     "next_action": "operator:authorize-route",
                     "reason": reason or "Sensitive authorization is required"}
-        # A legacy prose-only authorization state has no typed gate record.
-        # Preserve that genuine stopping condition; the generic legacy
-        # reconcile sentence does not contain these tokens.
-        if "authorization" in reason.casefold() or "grant" in reason.casefold():
+        lowered = reason.casefold()
+        explicit_gate = any(token in lowered for token in (
+            "authorization required", "requires authorization",
+            "needs authorization", "authorization to dispatch",
+            "authorization requirement", "approve-fallback",
+            "route authorization", "grant required", "approval required",
+            "needs approval", "requires approval"))
+        last = _last_retry_failure(state)
+        decisive_retry = bool(
+            last and last.get("failure_class") in {"transient", "rate_limit"}
+            and not (state.get("permission_blocked")
+                     or state.get("parallel_blocked")
+                     or state.get("active_job")
+                     or state.get("active_check"))
+            and not _typed_source_blocker(state)
+            and not retry_boundary_exhausted(state))
+        if decisive_retry and not explicit_gate:
+            # A positively identified transient/rate-limit attempt with intact
+            # gates is an ordinary resume.  Prose such as "existing
+            # authorization is unchanged" is not a new consent requirement.
+            return {"class": "resume", "bounded": True,
+                    "next_action": "orchestrator_resume",
+                    "reason": reason or "A supported recoverable state; resume without asking"}
+        # A legacy prose-only authorization state has no decisive typed retry
+        # record.  Preserve that genuine stopping condition.
+        if explicit_gate or "authorization" in lowered or "grant" in lowered:
             return {"class": "human_authorization", "bounded": True,
                     "next_action": "operator:authorize-route",
                     "reason": reason or "Sensitive authorization is required"}
