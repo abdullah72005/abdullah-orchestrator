@@ -57,6 +57,26 @@ identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema
   safe outcome fields survive journal rotation and anchor/ownership fallback;
   acceptance and integration rewinds carry their own phase disposition, and a
   post-model invalidation is distinct from a zero-launch rewind.
+- Integration validates each earlier accepted record against the position and
+  candidate where it was accepted. A legitimate superseded batch is ineligible
+  for reuse and runs one fresh integration pass, while missing, foreign,
+  out-of-run or modified historical records and logs still block before checks
+  or a model call.
+- The Desktop verifier treats actor, route, normalized outcome and next action
+  as independent operator-observed facts. It binds C's provider-classified
+  Reviewer failure, exact-job reconciliation, ordinary resume, later retry and
+  acceptance in durable order, and proves checks did not restart.
+- Late invalidation reports recorded model participation truthfully instead of
+  "zero launches"; early refusals/rewinds stay zero-launch and integration or
+  check-only invalidation is labelled separately in stage, status and exact wait.
+- Normal runs are automatic by default with one detached per-run continuation
+  owner. It survives a Desktop turn ending, MCP disconnect and a fresh chat,
+  supports `orchestrator_attach`, and applies a persisted five-attempt,
+  cooldown-bounded, six-hour transient recovery policy without inferring a new
+  route or paid escalation. Explicit foreground runs remain available.
+- The shipped `limits.max_corrections_per_batch` default is now `10`. Correction
+  waves one through ten can proceed; the eleventh persists the exhausted budget
+  without starting another correction. Provider retries use their own ledger.
 
 ### Evidence
 

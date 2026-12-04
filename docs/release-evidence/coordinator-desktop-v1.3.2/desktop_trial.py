@@ -130,11 +130,12 @@ def _load_orc(root, env):
     return orc
 
 
-def _start(project, env):
+def _start(project, env, *, automatic=False):
     orc = _load_orc(None, env)
     started = orc.start_run(
         project=str(project), goal="Add a focused toy line to the disposable project",
-        host="codex", skip_doctor=True, interactive=True)
+        host="codex", skip_doctor=True, interactive=True,
+        automatic=automatic)
     return orc, started["run_id"]
 
 
@@ -244,6 +245,23 @@ def _prompt_c(run_id):
         "reply once with the run ID.\n" % run_id)
 
 
+def _prompt_d(run_id):
+    return (
+        "You are the controlling Codex coordinator for a disposable Abdullah "
+        "Orchestrator v1.3.2 automatic run. Use only the MCP server "
+        "`abdullah-desktop-trial` (orchestrator_* tools). Do not use shell or "
+        "file tools.\n\n"
+        "Scenario D. Run %s is a normal automatic run whose durable per-run "
+        "owner is already progressing. Call orchestrator_attach with run_id "
+        "\"%s\" and report the canonical status, owner state and current "
+        "attempt. Do not call orchestrator_stage to dispatch a replacement. "
+        "End your controlling turn while the worker is still live. In a fresh "
+        "chat, attach again to the same run; report continuation or completion, "
+        "the same verification digest if shown, and the final next_action. The "
+        "run must complete without a second worker launch or a user continue "
+        "message. Then reply once with the run ID.\n" % (run_id, run_id))
+
+
 def _start_implementer(root, run_id):
     log = (root / "implementer-stage.log").open("w")
     child = subprocess.Popen(
@@ -274,13 +292,38 @@ def _prepare_verify(root, orc, run_id):
     return stages, verification
 
 
+def _wait_complete(orc, run_id, timeout=180):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = orc.read_json(Path(orc.run_path(run_id)) / "state.json")
+        if state.get("status") in {"complete", "cancelled", "blocked"}:
+            return state
+        time.sleep(0.2)
+    raise RuntimeError("automatic fixture did not finish")
+
+
 def _verify_supervisor(root, project, env, scenario):
-    orc, run_id = _start(project, env)
+    orc, run_id = _start(project, env, automatic=(scenario == "D"))
     setup = []
     desktop_expected = []
     verification = {}
     review_attempts = []
-    if scenario == "A":
+    if scenario == "D":
+        # The fixture starts a normal automatic run.  Its durable owner plans
+        # and dispatches the Implementer without a Desktop stage call; ending or
+        # closing the fixture-side connection cannot stop it.
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            progress = orc.status_run(run_id).get("stage_progress") or {}
+            if progress.get("phase") == "implement" and progress.get("active"):
+                break
+            time.sleep(0.2)
+        _release(root)
+        state = _wait_complete(orc, run_id)
+        setup = [{"stage": "automatic", "dispatched": "owner"}]
+        desktop = []
+        desktop_expected = []
+    elif scenario == "A":
         desktop_expected = ["plan", "implement", "verify", "review", "accept"]
         _release(root)
         stages = _stage_until(orc, run_id, stop_phases=())
@@ -363,6 +406,13 @@ def _verify_supervisor(root, project, env, scenario):
             "mode": "prestarted", "attempt_id": setup[-1]["attempt"],
             "notice": ("fixture dispatched plan and started Implementer "
                        "attempt before this Desktop turn")}
+    if scenario == "D":
+        summary.update({
+            "automatic": True,
+            "continuation": orc.continuation_owner_status(run_id),
+            "note": ("Automatic run; Desktop attaches by run id, may end its "
+                     "turn, and a fresh chat attaches to the same run."),
+        })
     (Path(root) / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     return summary
@@ -371,7 +421,7 @@ def _verify_supervisor(root, project, env, scenario):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root")
-    parser.add_argument("--scenario", choices=("A", "B", "C"), default="A")
+    parser.add_argument("--scenario", choices=("A", "B", "C", "D"), default="A")
     parser.add_argument("--hold-seconds", type=int, default=600)
     parser.add_argument("--release-after", type=int, default=0)
     parser.add_argument("--internal-stage")
@@ -404,9 +454,10 @@ def main():
     if options.verify_supervisor:
         return 0 if _verify_supervisor(root, project, env, options.scenario) else 1
 
-    orc, run_id = _start(project, env)
+    orc, run_id = _start(project, env, automatic=(options.scenario == "D"))
     summary = {
         "fixture_version": FIXTURE_VERSION, "scenario": options.scenario,
+        "automatic": options.scenario == "D",
         "root": str(root), "project": str(project), "run_id": run_id,
         "checkout": str(CHECKOUT), "source_revision": _revision(),
         "source_tree": _tree(), "transport": "wsl2-mcp",
@@ -443,7 +494,7 @@ def main():
             "desktop_calls_expected": ["verify", "review", "accept"]})
         summary["prompt"] = _prompt_b(run_id, attempt)
         summary["prompt_file"] = str(root / "prompt-b.md")
-    else:
+    elif options.scenario == "C":
         setup_stages, verification = _prepare_verify(root, orc, run_id)
         summary["setup_stages"] = [{"stage": name, "dispatched": "fixture"}
                                    for name in setup_stages]
@@ -455,6 +506,14 @@ def main():
         summary["desktop_calls_expected"] = ["review", "review", "accept"]
         summary["prompt"] = _prompt_c(run_id)
         summary["prompt_file"] = str(root / "prompt-c.md")
+    else:
+        summary.update({
+            "automatic": True,
+            "continuation": orc.continuation_owner_status(run_id),
+            "note": ("Automatic run; Desktop attaches by run id, may end its "
+                     "turn, and a fresh chat attaches to the same run.")})
+        summary["prompt"] = _prompt_d(run_id)
+        summary["prompt_file"] = str(root / "prompt-d.md")
     (root / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     return 0

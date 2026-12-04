@@ -147,7 +147,8 @@ class CoordinatorContinuityTests(unittest.TestCase):
         started, error = tool_call("orchestrator_start", {
             "project": str(self.project), "goal": "Add accessible feature",
             "host": "codex", "skip_doctor": True,
-            "require_explorer": False, "plan_approval": False})
+            "require_explorer": False, "plan_approval": False,
+            "automatic": False})
         self.assertFalse(error, started)
         self.run_id = started["run_id"]
         return started

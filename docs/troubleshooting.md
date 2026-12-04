@@ -224,7 +224,10 @@ intentional.
 
 The Architect produced more work than the configured limits allow, or corrections
 kept failing. Raise `limits.max_batches` / `max_corrections_per_batch` deliberately,
-or reduce scope. Do not loop unbounded.
+or reduce scope. Do not loop unbounded. The shipped candidate default for
+`max_corrections_per_batch` is `10` (waves one through ten proceed; the eleventh
+is refused). An installed older config keeps its explicit value until the operator
+merges or edits it; installing the candidate does not rewrite a live config.
 
 ### A run says `blocked` but I expected `paused`
 

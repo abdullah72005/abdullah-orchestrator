@@ -28,6 +28,28 @@ conversation.
 - Every transition names the acting worker or says nobody is active, the current task or outcome, measured elapsed time and the concrete next step. A pending or preflight state says the model has not launched. Verification says no model is active and gives the current safe check ordinal, never check argv. A blocked result states whether the worker launched, the durable reason code, and who acts next; a prelaunch refusal reads as zero launches with an actionable next step.
 - The coordinator proceeds to the next stage within the same conversation without asking the user to continue. Valid plans progress automatically unless the user explicitly requested a consultation.
 
+### Automatic continuation and explicit foreground mode
+
+`orchestrator_start` defaults to `automatic: true`. The supervisor starts one
+per-run continuation owner (`continuation-owner.json`) in the same WSL runtime;
+it is the existing `serve` stage engine, not a system service, scheduled task or
+second workflow. The owner keeps the same saved run progressing after the
+originating Desktop turn ends, after the MCP stdio connection closes, and after a
+new chat opens. It does not survive stopping WSL or the OS; `orchestrator_attach`
+then starts a new owner from durable state without duplicating an admitted
+worker. `status` and `wait` stay read-only and never launch a replacement while
+an owner is live.
+
+`orchestrator_stage` on an automatic run attaches and relays canonical progress;
+it does not dispatch. Use `automatic: false` at start (or `manual: true` on one
+call) for the explicit foreground path. Transient recovery is persisted: up to
+five proven-stopped transient/rate-limit attempts per logical boundary with
+5/10/20/40/80-second cooldowns (capped at 300) inside a six-hour window. Recovery
+never infers a new route, paid escalation or fallback permission. A user stop,
+source or authority gate, deterministic failure, unproven stop, expired window
+or exhausted attempt cap ends the owner with the exact durable blocked state.
+`retry-boundary` is a budget reset, not a one-attempt authorization.
+
 ### The controlling turn
 
 `orchestrator_stage` runs exactly one attempt. Its `outcome` describes that
@@ -74,11 +96,13 @@ owned attempt or check is live, or while `next_action` is
 commentary; a final answer is appropriate only for a completed run, a genuine
 user stop, or a gate that needs the user's action.
 
-A host can end a turn on its own limits; the supervisor cannot keep that turn
-alive. Reattach with `orchestrator_runs` then `orchestrator_status`, read the
-saved `next_action` and take exactly that action: observe the same live attempt,
+A host can end a turn on its own limits. An automatic run continues under its
+durable owner; a new chat reattaches with `orchestrator_runs` then
+`orchestrator_attach` (or read-only `orchestrator_status`), reads the saved
+`next_action` and takes exactly that action: observe the same live attempt,
 resume only when the run is paused, reconcile uncertain ownership, or run one
-queued stage. Refresh status after contention or a lost tool result. A genuine
+queued stage. A manual run follows the same rule but needs the explicit
+foreground call. Refresh status after contention or a lost tool result. A genuine
 permission gate names the exact protected action and preserved boundary; routine
 corrections, verification, review and acceptance need no new approval.
 

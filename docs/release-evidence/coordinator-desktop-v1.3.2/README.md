@@ -14,6 +14,7 @@
 | **A** | Only `start_run`; no stage dispatched by the fixture. | All stages, including Plan and Implement. | Same-turn yields of the owner Implementer call (at least two pending, same attempt, stage `implement`) **or** blocking proof; accepted without a final answer or user continuation. |
 | **B** | Fixture runs Plan and starts Implementer attempt `X`; records an attachment notice. | Verify, Review, Accept (Plan/Implement are setup, not Desktop dispatches). | At least two `orchestrator_wait` pending results and the terminal result on exactly `X`; zero replacements. |
 | **C** | Fixture runs Plan, Implement, Verify; records the verification digest and enables a one-shot fake Reviewer reset. | Review (fails once), Review (retry), Accept. | Both Reviewer attempts, ordinary MCP `reconcile` then `resume`, unchanged verification digest, no repeated checks, no fabricated approval. |
+| **D** | Fixture starts a normal automatic run; its per-run owner plans and starts Implementer. | Attach only; no stage dispatch. | Original turn ends while the worker is live, the owner continues, a fresh chat attaches to the same run, completion precedes the fresh attach or continues on it, and no replacement worker is launched. |
 
 The fake Reviewer reset is deterministic and one-shot. It goes through the real
 supervisor dispatch failure, retry ledger, reconcile and resume paths; it is not
@@ -36,8 +37,10 @@ python3 docs/release-evidence/coordinator-desktop-v1.3.2/desktop_trial.py \
   --root /tmp/opencode/v132-b --scenario B --verify-supervisor --force
 python3 docs/release-evidence/coordinator-desktop-v1.3.2/desktop_trial.py \
   --root /tmp/opencode/v132-c --scenario C --verify-supervisor --force
+python3 docs/release-evidence/coordinator-desktop-v1.3.2/desktop_trial.py \
+  --root /tmp/opencode/v132-d --scenario D --verify-supervisor --force
 
-for s in a b c; do
+for s in a b c d; do
   python3 docs/release-evidence/coordinator-desktop-v1.3.2/check_trial.py \
     --root /tmp/opencode/v132-$s
 done
@@ -69,7 +72,10 @@ Each run must print `supervisor_verification: PASS` and
    B's prompt attaches to the fixture-started attempt and must state that the
    launch was not a Desktop dispatch. C's prompt calls Review, observes the
    one-shot reset, then calls ordinary `orchestrator_reconcile` and
-   `orchestrator_resume` before the Review retry.
+   `orchestrator_resume` before the Review retry. D's prompt attaches, reports
+   the durable owner/progress, ends the original turn while the worker is live,
+   and attaches again from a fresh chat. Touch `release` for D at any time; the
+   owner does not need the chat to continue.
 
 4. Copy `desktop-trace-template.json` to `<ROOT>/desktop-trace.json` and fill it
    from observed turns. Compute the three evidence hashes from the fixture:
@@ -79,16 +85,19 @@ Each run must print `supervisor_verification: PASS` and
      <ROOT>/summary.json
    ```
 
-   The trace must name exactly one Desktop turn, use a host starting
-   `codex-desktop`, the summary's transport, and the fixture/run IDs.
-   `desktop_calls` must match `<ROOT>/summary.json`'s
-   `desktop_calls_expected` in durable event order. Each call carries its
-   `attempt_id`, an announcement whose task/expected output match the journal,
-   a duration matching the recorded stage, and `durable_outcome` /
-   `durable_next_action` copied from that stage_end. Verify calls need
+   The trace must use a host starting `codex-desktop`, the summary's transport,
+   and the fixture/run IDs. `desktop_calls` must match
+   `<ROOT>/summary.json`'s `desktop_calls_expected` in durable event order. Each
+   call carries its `attempt_id`, the actor/model/effort actually visible, the
+   journal task/expected output, a duration matching the recorded stage, concrete
+   visible result text, and the observed `normalized_outcome` and `next_action`.
+   Do not copy durable outcome fields into the observed values. Verify calls need
    `check_progress` and `model_active: false`; if live progress was unavailable,
-   identify the bounded replay. C recovery must list the same two Reviewer jobs
-   in the journal's failure-then-retry order.
+   identify the bounded replay. C recovery must name the exact failed Reviewer
+   job in both reconcile and resume, then one different later Reviewer
+   completion, before acceptance, with no verification restart. D records at
+   least two turns, the original ending before completion, a fresh attach to the
+   same run, and the durable owner's `mode/state`.
 
 5. Run both verifiers:
 
@@ -112,4 +121,8 @@ acceptance also fails.
 
 `desktop_acceptance: NOT_ASSESSED` until an operator supplies a real Desktop
 trace for a named build and the tested candidate revision/tree. Supervisor and
-synthetic tests do not substitute.
+synthetic tests do not substitute. Verified host events: ending the Desktop turn,
+closing the MCP stdio connection and starting a fresh chat do not stop the WSL
+per-run owner. Stopping WSL or rebooting does; the next attach restarts the owner
+from durable state. If the real Desktop host cannot be exercised, record that
+capability gap and keep release approval pending.

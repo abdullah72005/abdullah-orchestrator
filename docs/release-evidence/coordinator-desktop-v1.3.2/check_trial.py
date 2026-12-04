@@ -183,6 +183,22 @@ def _supervisor_checks(root, summary, durable):
             ordered, key=lambda item: 0 if item["outcome"] == "provider_reset"
             else 1), json.dumps(ordered))
         durable["reviewer_ordered"] = ordered
+    if summary.get("scenario") == "D":
+        owner_path = durable["run_dir"] / "continuation-owner.json"
+        owner = {}
+        if owner_path.is_file():
+            try:
+                owner = json.loads(owner_path.read_text())
+            except ValueError:
+                owner = {}
+        check("D summary records an automatic run",
+              summary.get("automatic") is True)
+        check("D durable continuation owner ran the same run",
+              owner.get("mode") == "per_run_local_supervisor"
+              and owner.get("run_id") == durable["run_id"]
+              and summary.get("continuation", {}).get("mode")
+              == "per_run_local_supervisor",
+              json.dumps(owner)[:200])
     return checks
 
 
@@ -251,17 +267,38 @@ def _desktop_checks(trace, summary, root, durable):
 
     turns = trace.get("turns") if isinstance(trace.get("turns"), list) else []
     recovery_mode = (trace.get("recovery") or {}).get("mode") == "early_exit_reattach"
-    check("original-turn gate requires exactly one turn",
-          len(turns) == 1, "%d turns" % len(turns))
-    check("original-turn gate never accepts an early host exit",
-          bool(turns) and not any(turn.get("ended_before_completion") is True
-                                  for turn in turns),
-          "early_exit_reattach is recovery evidence, not an A/B pass"
-          if recovery_mode else "")
-    check("trace records one final answer in the last turn",
-          len(turns) == 1 and turns[0].get("final_answer") is True)
-
     scenario = summary.get("scenario")
+    if scenario == "D":
+        # D deliberately proves chat independence: the original turn may end
+        # while the owner continues, and a fresh chat attaches to the same run.
+        check("D records the original turn ending before completion",
+              len(turns) >= 2
+              and turns[0].get("ended_before_completion") is True)
+        check("D records a fresh attach to the same run",
+              bool((trace.get("attachment") or {}).get("mode") == "fresh_attach")
+              and (trace.get("attachment") or {}).get("run_id")
+              == durable["run_id"]
+              and (trace.get("attachment") or {}).get("turn") == len(turns))
+        check("D rests only on the durable per-run owner",
+              trace.get("automatic") is True
+              and (trace.get("continuation") or {}).get("mode")
+              == "per_run_local_supervisor"
+              and (trace.get("continuation") or {}).get("state") == "complete")
+        check("D records a final answer only in the last attached turn",
+              bool(turns) and turns[-1].get("final_answer") is True
+              and not any(turn.get("final_answer") is True for turn in turns[:-1]))
+        check("D never launched a replacement worker",
+              trace.get("replacement_launches") == 0)
+    else:
+        check("original-turn gate requires exactly one turn",
+              len(turns) == 1, "%d turns" % len(turns))
+        check("original-turn gate never accepts an early host exit",
+              bool(turns) and not any(turn.get("ended_before_completion") is True
+                                      for turn in turns),
+              "early_exit_reattach is recovery evidence, not an A/B pass"
+              if recovery_mode else "")
+        check("trace records one final answer in the last turn",
+              len(turns) == 1 and turns[0].get("final_answer") is True)
     waits = trace.get("ordered_waits") if isinstance(
         trace.get("ordered_waits"), list) else []
     owner = trace.get("owner_attempt_id")
@@ -323,15 +360,70 @@ def _desktop_checks(trace, summary, root, durable):
         recovery = trace.get("recovery") if isinstance(
             trace.get("recovery"), dict) else {}
         ordered = durable.get("reviewer_ordered") or []
-        check("C records a Reviewer provider reset",
-              recovery.get("reviewer_reset") is True)
+        events = [event for event in durable["events"]
+                  if isinstance(event, dict)]
+
+        def indexed(kind, **matches):
+            found = []
+            for index, event in enumerate(events):
+                if event.get("event") != kind:
+                    continue
+                if all(event.get(key) == value for key, value in matches.items()):
+                    found.append((index, event))
+            return found
+
+        failures = indexed("job_failed", role="reviewer")
+        reconciles = indexed("reconciled")
+        resumes = indexed("resumed")
+        completions = indexed("job_complete", role="reviewer")
+        review_starts = indexed("stage_start", stage="review")
+        accept_starts = indexed("stage_start", stage="accept")
+        failed_index, failed_event = (failures[0] if len(failures) == 1
+                                      else (None, {}))
+        failed_job = failed_event.get("job_id")
+        check("C records exactly one provider-classified Reviewer failure",
+              len(failures) == 1 and bool(failed_job)
+              and (failed_event.get("failure_class") in {"transient", "rate_limit"}
+                   or failed_event.get("reason_code") in {
+                       "provider_reset", "transient_error", "rate_limited"}),
+              json.dumps(failed_event)[:200])
         check("C proves the stopped attempt was reconciled",
-              recovery.get("reconciled") is True
-              and len(durable["reconciles"]) == 1)
+              recovery.get("reconciled") is True and len(reconciles) == 1,
+              str(len(reconciles)))
+        check("C reconciliation names the exact failed Reviewer job",
+              len(reconciles) == 1
+              and bool(failed_job)
+              and reconciles[0][1].get("job") == failed_job
+              and failed_index is not None
+              and reconciles[0][0] > failed_index,
+              "%r vs %r" % ((reconciles[0][1].get("job") if reconciles else None),
+                            failed_job))
         check("C resumes through ordinary MCP with no fabricated approval",
               recovery.get("ordinary_mcp_resume") is True
               and recovery.get("fabricated_approval") is False
-              and len(durable["resumes"]) == 1)
+              and len(resumes) == 1,
+              str(len(resumes)))
+        check("C resume follows reconcile for the same Reviewer job",
+              len(resumes) == 1 and len(reconciles) == 1
+              and bool(failed_job)
+              and resumes[0][1].get("job") == failed_job
+              and resumes[0][0] > reconciles[0][0],
+              "%r vs %r" % ((resumes[0][1].get("job") if resumes else None),
+                            failed_job))
+        check("C records one later Reviewer completion for a different job",
+              len(completions) == 1 and len(resumes) == 1
+              and bool(failed_job)
+              and completions[0][1].get("job_id") != failed_job
+              and completions[0][0] > resumes[0][0],
+              json.dumps(completions[0][1] if completions else {})[:200])
+        retry_index = completions[0][0] if len(completions) == 1 else None
+        check("C runs the later Reviewer retry before acceptance",
+              len(review_starts) >= 2 and retry_index is not None
+              and accept_starts
+              and review_starts[-1][0] > resumes[0][0]
+              and accept_starts[0][0] > retry_index,
+              "%r/%r" % (review_starts[-1][0] if review_starts else None,
+                          accept_starts[0][0] if accept_starts else None))
         check("C preserves the eligible verification digest",
               recovery.get("verification_preserved") is True
               and recovery.get("verification_sha256")
@@ -340,9 +432,21 @@ def _desktop_checks(trace, summary, root, durable):
               recovery.get("reviewer_attempts") == ordered
               and recovery.get("reviewer_retries") == 1,
               "%r vs %r" % (recovery.get("reviewer_attempts"), ordered))
+        verify_between = [
+            index for index, event in enumerate(events)
+            if event.get("event") == "stage_start"
+            and event.get("stage") == "verify"
+            and failed_index is not None
+            and index > failed_index
+            and (not accept_starts or index < accept_starts[0][0])]
         check("C did not run checks again",
               recovery.get("checks_repeated") is False
-              and len(durable["verification_files"]) == 1)
+              and len(durable["verification_files"]) == 1
+              and not verify_between,
+              "%d/%s" % (len(durable["verification_files"]), verify_between))
+    elif scenario == "D":
+        check("D Desktop attached without dispatching a stage",
+              trace.get("desktop_calls") == [])
     else:
         check("trace scenario is known", False, str(scenario))
 
@@ -369,11 +473,25 @@ def _desktop_checks(trace, summary, root, durable):
         durable_order.append(end.get("seq") or start.get("seq") or 0)
         announcement = call.get("announcement") if isinstance(
             call.get("announcement"), dict) else {}
-        check("%s: announcement binds the recorded task/expected output" % stage,
-              bool(str(announcement.get("actor") or "").strip())
+        expected_actor = start.get("agent_label") or start.get("role") or "Supervisor"
+        check("%s: announcement binds the observed actor and task" % stage,
+              announcement.get("actor") == expected_actor
               and announcement.get("task") == start.get("progress_task")
               and announcement.get("expected") == start.get("expected"),
-              json.dumps(announcement)[:160])
+              "%r vs %r" % (announcement.get("actor"), expected_actor))
+        # Route is operator-observed, not copied from the journal.  When the
+        # durable attempt recorded a model, the visible route must agree with
+        # it; supervisor checks have no model and make no such claim.
+        if start.get("model"):
+            check("%s: observed route matches the durable attempt" % stage,
+                  announcement.get("model") == start.get("model")
+                  and announcement.get("effort") == start.get("effort"),
+                  "%r/%r vs %r/%r" % (
+                      announcement.get("model"), announcement.get("effort"),
+                      start.get("model"), start.get("effort")))
+        else:
+            check("%s: supervisor announcement claims no model" % stage,
+                  not announcement.get("model"))
         outcome = call.get("outcome") if isinstance(
             call.get("outcome"), dict) else {}
         elapsed = outcome.get("elapsed_seconds")
@@ -385,14 +503,22 @@ def _desktop_checks(trace, summary, root, durable):
               <= max(2.0, float(recorded) * 0.2),
               "%r vs %r" % (elapsed, recorded))
         text = str(outcome.get("result") or outcome.get("verdict") or "").strip()
-        check("%s: concrete outcome or verdict" % stage,
+        check("%s: concrete visible outcome or verdict" % stage,
               bool(text) and text.casefold() not in {"unknown", "n/a", "none"})
-        check("%s: call outcome/continuation bind the durable stage" % stage,
-              call.get("durable_outcome") == end.get("outcome")
-              and call.get("durable_next_action") == end.get("next_action"),
-              "%r/%r vs %r/%r" % (call.get("durable_outcome"),
-                                  call.get("durable_next_action"),
-                                  end.get("outcome"), end.get("next_action")))
+        # One canonical observed value per fact.  Do not compare duplicated
+        # journal fields: the observed normalized outcome and next action must
+        # themselves agree with the durable attempt.
+        allowed_outcomes = {"complete", "error", "paused", "blocked",
+                            "rate_limited", "uncertain", "rewound",
+                            "invalidated", "refused", "cancelled"}
+        observed_outcome = outcome.get("normalized_outcome")
+        check("%s: observed outcome matches the durable attempt" % stage,
+              observed_outcome == end.get("outcome")
+              and observed_outcome in allowed_outcomes,
+              "%r vs %r" % (observed_outcome, end.get("outcome")))
+        check("%s: observed next action matches the durable attempt" % stage,
+              outcome.get("next_action") == end.get("next_action"),
+              "%r vs %r" % (outcome.get("next_action"), end.get("next_action")))
         if stage == "verify":
             progress = call.get("check_progress") if isinstance(
                 call.get("check_progress"), dict) else {}

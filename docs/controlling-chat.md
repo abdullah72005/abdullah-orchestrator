@@ -42,6 +42,42 @@ and where the trust boundary sits.
 - Routine corrections, verification, review and acceptance need no approval. Do
   not wrap several stages in one call.
 
+## Automatic runs and durable continuation
+
+- `orchestrator_start` defaults to `automatic: true`. It starts one detached,
+  per-run continuation owner (the existing `serve` stage engine, not a system
+  service, scheduled task or second workflow) inside the same WSL runtime. The
+  owner writes `continuation-owner.json`, advertises its own pid identity and
+  follows the same stage, attempt, lease, evidence and consent gates.
+- The owner survives the Desktop turn ending, the MCP stdio connection closing
+  and a new chat opening. It does **not** survive stopping the whole WSL
+  environment or the OS: an `orchestrator_attach` after such a restart starts a
+  new owner from the durable state, never a duplicate admitted worker.
+- `orchestrator_attach` is the supported attach/adopt call. It returns the same
+  canonical status and progress as `status`, starts or restarts a missing owner,
+  and records the one-time adoption of a proven-stopped v1.3.1 transient
+  boundary. `status` and `wait` remain read-only: they never launch a
+  replacement while an owner is live and never reset retry timing.
+- `orchestrator_stage` on an automatic run attaches and relays instead of
+  dispatching. Use `automatic: false` at start (or `manual: true` on a stage)
+  for the explicit foreground path. A live worker, cooldown or queued next stage
+  is reported as `pending`/`orchestrator_status`, not as a new dispatch.
+- Automatic transient recovery is persisted with the run: at most five
+  proven-stopped transient/rate-limit attempts per logical boundary, cooldowns of
+  5, 10, 20, 40 and 80 seconds (capped at 300), and a six-hour recovery window.
+  Within that window the owner retries only the affected stage without asking
+  for an override, preserves eligible verification, and prefers the pinned
+  route. It never infers a new route, paid escalation or fallback permission.
+- Past the window, attempt cap, an unproven stop, a source/authorization gate or
+  a deterministic failure, the run persists its exact blocked state and the
+  owner stops. There is no spin, no fabricated progress and no terminal verdict.
+- `orchestrator_interrupt` stops the exact owned attempt and is observed by the
+  owner during a live worker and during cooldown. A later explicit
+  `orchestrator_resume` restores authorized progression. `retry-boundary` resets
+  a budget; it is not a one-attempt authorization.
+- C: the owner may reconcile a proven-stopped attempt and resume directly. The
+  same durable reconcile/resume events remain available to the Desktop trace.
+
 ## Consent gates and who can pass them
 
 | Gate | Created by | Accepted only by |
@@ -85,9 +121,10 @@ approval runs.
   amendment epoch and lane.
 - An attempt is reserved under the run lock before launch. A reserved attempt
   that never launched is recovered, not duplicated.
-- At most one automatic redispatch is allowed after a proven-stopped transient
-  failure with intact source. Deterministic failures get none. Polling, resume, a
-  new job ID or changed wording cannot reset the budget.
+- A manual/foreground boundary allows at most one automatic redispatch after a
+  proven-stopped transient failure with intact source. A normal automatic run
+  uses the persisted five-attempt policy above. Deterministic failures get none.
+  Polling, resume, a new job ID or changed wording cannot reset either budget.
 - A proven-stopped transient Reviewer reset is an ordinary MCP resume, not an
   operator approval gate. Resume retries only the Reviewer and preserves a still
   eligible verification record; the same source, authorization, ownership and
@@ -104,7 +141,8 @@ approval runs.
 
 - Interrupt, attach and resume preserve an unanswered gate.
 - After a host-ended turn, reattach with `orchestrator_runs` then
-  `orchestrator_status`, and take the returned action.
+  `orchestrator_attach` (or `status` for a read-only check) and take the returned
+  action. An automatic run continues without that call.
 - Silence is not evidence of failure. Observe the same attempt within its
   configured deadline; use `interrupt`/`reconcile` only through their typed
   results. The 45-minute marker, missing milestone/todo, old supervisor
@@ -120,6 +158,6 @@ approval runs.
 
 `orchestrator_status` and the CLI `status` expose the same next-action fields.
 Protected approval commands are human-only and deliberately absent from the MCP
-tool list. `orchestrator_stage`, `status`, `recap`, `runs`, `interrupt`,
+tool list. `orchestrator_stage`, `attach`, `status`, `recap`, `runs`, `interrupt`,
 `reconcile` and `resume` are ordinary model-callable workflow tools; they cannot
 grant consent.

@@ -40,9 +40,12 @@ class DesktopV132Tests(unittest.TestCase):
 
     def stage(self, stage, attempt, *, elapsed=1.5, next_action=None,
               expected=None, task=None):
+        model = None if stage == "verify" else "m"
+        effort = None if stage == "verify" else "high"
         self.event(event="stage_start", stage=stage, attempt=attempt,
                    progress_task=task or f"do {stage}",
-                   expected=expected or "Expected output", role="worker")
+                   expected=expected or "Expected output", role="worker",
+                   agent_label="Worker", model=model, effort=effort)
         end_next = next_action or ("none" if stage == "accept"
                                    else "orchestrator_stage")
         self.event(event="stage_end", stage=stage, attempt=attempt,
@@ -52,13 +55,15 @@ class DesktopV132Tests(unittest.TestCase):
         return {"attempt": attempt, "stage": stage, "elapsed": elapsed,
                 "outcome": "complete", "next_action": end_next,
                 "task": task or f"do {stage}",
-                "expected": expected or "Expected output"}
+                "expected": expected or "Expected output",
+                "model": model, "effort": effort}
 
     def summary(self, scenario):
         expected = {
             "A": ["plan", "implement", "verify", "review", "accept"],
             "B": ["verify", "review", "accept"],
-            "C": ["review", "review", "accept"]}[scenario]
+            "C": ["review", "review", "accept"],
+            "D": []}[scenario]
         data = {
             "fixture_version": "1.3.2", "scenario": scenario,
             "root": str(self.root), "run_id": self.run_id,
@@ -76,9 +81,15 @@ class DesktopV132Tests(unittest.TestCase):
         return data
 
     def build(self, scenario):
+        # Each build is a fresh fixture; never carry journal events from a
+        # previous scenario into this one's ordering checks.
+        self.events = []
+        self.seq = 0
+        for stale in (self.run / "jobs").glob("verification-0-*.json"):
+            stale.unlink()
         summary = self.summary(scenario)
         stages = []
-        if scenario == "A":
+        if scenario in {"A", "D"}:
             stages = [self.stage(name, "att-" + name) for name in
                       ("plan", "implement", "verify", "review", "accept")]
             owner = "att-implement"
@@ -92,10 +103,11 @@ class DesktopV132Tests(unittest.TestCase):
             self.stage("plan", "att-plan")
             self.stage("implement", "att-implement")
             self.stage("verify", "att-setup-verify")
-            self.event(event="job_failed", role="reviewer", job_id="r1")
+            self.event(event="job_failed", role="reviewer", job_id="r1",
+                       failure_class="transient", reason_code="provider_reset")
             first = self.stage("review", "att-review-1")
             self.event(event="reconciled", job="r1")
-            self.event(event="resumed")
+            self.event(event="resumed", job="r1")
             self.event(event="job_complete", role="reviewer", job_id="r2")
             second = self.stage("review", "att-review-2")
             accept = self.stage("accept", "att-accept")
@@ -116,18 +128,28 @@ class DesktopV132Tests(unittest.TestCase):
             calls.append({
                 "stage": item["stage"], "attempt_id": item["attempt"],
                 "announcement": {"actor": "Worker", "task": item["task"],
-                                 "expected": item["expected"], "model": "m",
-                                 "effort": "high"},
+                                 "expected": item["expected"],
+                                 "model": item["model"],
+                                 "effort": item["effort"]},
                 "outcome": {"elapsed_seconds": item["elapsed"],
                             "result": item["stage"] + " complete",
+                            "normalized_outcome": item["outcome"],
                             "next_action": item["next_action"]},
-                "durable_outcome": item["outcome"],
-                "durable_next_action": item["next_action"],
                 "model_active": False if item["stage"] == "verify" else True,
                 "check_progress": ({"completed": 1, "total": 1,
                                     "finished": True}
                                    if item["stage"] == "verify" else None),
             })
+        if scenario == "D":
+            calls = []
+            summary.update({
+                "automatic": True,
+                "continuation": {"mode": "per_run_local_supervisor",
+                                 "run_id": self.run_id, "state": "complete"}})
+            (self.root / "summary.json").write_text(json.dumps(summary))
+            (self.run / "continuation-owner.json").write_text(json.dumps({
+                "mode": "per_run_local_supervisor", "run_id": self.run_id,
+                "status": "complete"}))
         trace = {
             "fixture": {"version": "1.3.2", "source_revision": REV,
                         "source_tree": TREE, "run_id": self.run_id,
@@ -159,6 +181,18 @@ class DesktopV132Tests(unittest.TestCase):
         }
         if scenario == "A":
             trace["blocking_foreground_owned_through_completion"] = True
+        if scenario == "D":
+            trace["automatic"] = True
+            trace["turns"] = [
+                {"index": 1, "ended_before_completion": True,
+                 "final_answer": False, "notes": "original chat ended"},
+                {"index": 2, "ended_before_completion": False,
+                 "final_answer": True, "notes": "fresh attach"}]
+            trace["attachment"] = {"mode": "fresh_attach",
+                                   "run_id": self.run_id, "turn": 2}
+            trace["continuation"] = {"mode": "per_run_local_supervisor",
+                                     "state": "complete"}
+            trace["owner_attempt_id"] = None
         if scenario == "B":
             trace["ordered_waits"] = [
                 {"turn": 1, "invocation": "reattach",
@@ -192,8 +226,8 @@ class DesktopV132Tests(unittest.TestCase):
         self.assertTrue(any(not item["ok"] for item in CHECK._desktop_checks(
             trace, summary, str(self.root), durable)))
 
-    def test_a_b_c_positive_traces(self):
-        for scenario in ("A", "B", "C"):
+    def test_a_b_c_d_positive_traces(self):
+        for scenario in ("A", "B", "C", "D"):
             with self.subTest(scenario=scenario):
                 trace, summary, durable = self.build(scenario)
                 self.assert_pass(trace, summary, durable)
@@ -217,6 +251,51 @@ class DesktopV132Tests(unittest.TestCase):
     def test_architect_probe_b_cross_attempt_wait_is_rejected(self):
         trace, summary, durable = self.build("B")
         trace["ordered_waits"][1]["attempt_id"] = "att-other"
+        self.assert_fail(trace, summary, durable)
+
+    def test_single_observed_field_mutations_fail(self):
+        for mutate in (
+                lambda call: call["announcement"].__setitem__("actor", "Wrong"),
+                lambda call: call["outcome"].__setitem__(
+                    "normalized_outcome", "garbage"),
+                lambda call: call["outcome"].__setitem__("next_action", "garbage")):
+            with self.subTest(mutation=mutate):
+                trace, summary, durable = self.build("A")
+                mutate(trace["desktop_calls"][2])
+                self.assert_fail(trace, summary, durable)
+
+    def test_c_recovery_order_and_job_binding_fail(self):
+        trace, summary, durable = self.build("C")
+        reconciled = next(index for index, event in enumerate(self.events)
+                          if event.get("event") == "reconciled")
+        resumed = next(index for index, event in enumerate(self.events)
+                       if event.get("event") == "resumed")
+        self.events[reconciled], self.events[resumed] = (
+            self.events[resumed], self.events[reconciled])
+        (self.run / "journal.jsonl").write_text("\n".join(
+            json.dumps(item) for item in self.events) + "\n")
+        trace["evidence"]["journal_sha256"] = _sha(self.run / "journal.jsonl")
+        self.assert_fail(trace, summary, CHECK._durable(self.root, summary))
+
+        trace, summary, durable = self.build("C")
+        for event in self.events:
+            if event.get("event") == "reconciled":
+                event["job"] = "unrelated-job"
+        (self.run / "journal.jsonl").write_text("\n".join(
+            json.dumps(item) for item in self.events) + "\n")
+        trace["evidence"]["journal_sha256"] = _sha(self.run / "journal.jsonl")
+        self.assert_fail(trace, summary, CHECK._durable(self.root, summary))
+
+    def test_d_requires_chat_independence_and_one_owner(self):
+        trace, summary, durable = self.build("D")
+        trace["turns"] = [{"index": 1, "ended_before_completion": False,
+                           "final_answer": True}]
+        self.assert_fail(trace, summary, durable)
+        trace, summary, durable = self.build("D")
+        trace["replacement_launches"] = 1
+        self.assert_fail(trace, summary, durable)
+        trace, summary, durable = self.build("D")
+        trace["attachment"] = {"mode": "fresh_attach", "run_id": "other"}
         self.assert_fail(trace, summary, durable)
 
     def test_empty_or_unrelated_journal_is_rejected(self):
@@ -312,14 +391,17 @@ class LauncherPathTests(unittest.TestCase):
             end = durable["attempts"][start.get("attempt")]["end"]
             calls.append({
                 "stage": stage, "attempt_id": start.get("attempt"),
-                "announcement": {"actor": "Worker",
-                                 "task": start.get("progress_task"),
-                                 "expected": start.get("expected")},
+                "announcement": {
+                    "actor": start.get("agent_label") or start.get("role")
+                             or "Supervisor",
+                    "task": start.get("progress_task"),
+                    "expected": start.get("expected"),
+                    "model": start.get("model"),
+                    "effort": start.get("effort")},
                 "outcome": {"elapsed_seconds": end.get("elapsed_seconds"),
                             "result": end.get("outcome"),
+                            "normalized_outcome": end.get("outcome"),
                             "next_action": end.get("next_action")},
-                "durable_outcome": end.get("outcome"),
-                "durable_next_action": end.get("next_action"),
                 "model_active": False if stage == "verify" else True,
                 "check_progress": ({"completed": 1, "total": 1}
                                    if stage == "verify" else None)})
@@ -526,7 +608,7 @@ class FixtureExecutionTests(unittest.TestCase):
         script = CHECKOUT / "docs/release-evidence/coordinator-desktop-v1.3.2/desktop_trial.py"
         check = CHECKOUT / "docs/release-evidence/coordinator-desktop-v1.3.2/check_trial.py"
         with tempfile.TemporaryDirectory() as folder:
-            for scenario in ("A", "B", "C"):
+            for scenario in ("A", "B", "C", "D"):
                 root = Path(folder) / f"fixture-{scenario}"
                 run = subprocess.run(
                     [sys.executable, str(script), "--root", str(root),

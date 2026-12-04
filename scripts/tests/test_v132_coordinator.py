@@ -610,11 +610,21 @@ class CoordinatorV132Tests(unittest.TestCase):
         self.assertEqual(result["outcome"], "rewound")
         self.assertEqual(result["launch"]["state"], "rewound")
         self.assertEqual(result["launch"]["model_calls"], 0)
+        self.assertFalse(result["launch"]["worker_started"])
+        self.assertIn("zero launches", result["launch"]["statement"])
         self.assertNotIn("no verdict", result["summary"])
         self.assertEqual(result["next_action"], "orchestrator_stage")
         status = orc.status_run("test-run00")
         self.assertEqual(status["stage_progress"]["outcome"], "rewound")
         self.assertEqual(status["status_line"]["lifecycle"], "rewound")
+        self.assertEqual(status["launch"]["statement"],
+                         result["launch"]["statement"])
+        attempt = status["stage_progress"]["attempt_id"]
+        waited = orc.wait_run("test-run00", attempt_id=attempt,
+                              timeout_seconds=0.05)
+        self.assertEqual(waited["outcome"], "rewound")
+        self.assertEqual(waited["launch"]["model_calls"], 0)
+        self.assertIn("zero launches", waited["launch"]["statement"])
 
     def test_late_acceptance_invalidation_is_distinct_from_rewind(self):
         check = self.root / "late-check"
@@ -636,7 +646,143 @@ class CoordinatorV132Tests(unittest.TestCase):
         self.assertEqual(result["outcome"], "invalidated")
         self.assertEqual(result["launch"]["state"], "invalidated")
         self.assertEqual(result["launch"]["model_calls"], 1)
+        self.assertTrue(result["launch"]["worker_started"])
+        self.assertIn("1 model call", result["launch"]["statement"])
+        self.assertIn("no model is active", result["launch"]["statement"])
+        self.assertNotIn("zero launches", result["launch"]["statement"])
+        status = orc.status_run("test-run00")
+        self.assertEqual(status["launch"]["model_calls"], 1)
+        self.assertTrue(status["launch"]["worker_started"])
+        self.assertIn("model call", status["launch"]["statement"])
+        attempt = status["stage_progress"]["attempt_id"]
+        waited = orc.wait_run("test-run00", attempt_id=attempt,
+                              timeout_seconds=0.05)
+        self.assertFalse(waited["pending"])
+        self.assertEqual(waited["outcome"], "invalidated")
+        self.assertEqual(waited["launch"]["model_calls"], 1)
+        self.assertEqual(waited["launch"]["statement"],
+                         status["launch"]["statement"])
         self.assertEqual(self.reload()["phase"], "verify")
+
+    def test_check_only_invalidation_is_distinct_from_a_model_launch(self):
+        self.prepare(phase="integrate")
+        attempt = "integration-invalidated"
+        identity = orc.process_identity(os.getpid()) or {}
+        self.state.update({"status": "blocked", "active_attempt": attempt,
+                           "active_job": None, "active_check": None})
+        orc.save(self.rundir, self.state)
+        orc.journal_event(
+            self.rundir, self.state, "stage_start", event_id="int-start",
+            terminal_event_id="int-end", stage="integrate", role="architect",
+            agent_label="Architect", task="Integrate", expected="Verdict",
+            attempt=attempt, owner_pid=os.getpid(),
+            owner_pid_start=identity.get("pid_start"),
+            boot_id=orc._boot_identity(), monotonic_started=0)
+        self.state["stage_disposition"] = {
+            "attempt": attempt, "stage": "integrate", "kind": "invalidated",
+            "code": "log_bytes_changed", "reason": "check log changed",
+            "next_action": "orchestrator_stage", "model_calls": 0,
+            "at": orc.now()}
+        orc.save(self.rundir, self.state)
+        status = orc.status_run("test-run00")
+        launch = status["launch"]
+        self.assertEqual(launch["state"], "invalidated")
+        self.assertFalse(launch["worker_started"])
+        self.assertEqual(launch["model_calls"], 0)
+        self.assertIn("integration/check", launch["statement"])
+        self.assertNotIn("zero launches", launch["statement"])
+
+    def _accept_two_batches(self):
+        plan = make_plan()
+        plan["batches"].append({
+            "title": "batch two", "goal": "change app again",
+            "acceptance": ["still works"],
+            "checks": [[sys.executable, "-c", "pass"]], "risk": "ordinary"})
+        state = self.reload()
+        state.update({
+            "phase": "verify", "plan": plan,
+            "plan_version": orc.content_hash(plan), "plan_revision": 1,
+            "amendment_epoch": 0, "authority_epoch": 0, "batch_index": 0,
+            "corrections": 0, "correction": "", "review": None,
+            "verification": None, "single_batch_fast_path": False,
+            "plan_authority": {
+                "approved": True,
+                "approval": {"plan_version": orc.content_hash(plan),
+                             "plan_revision": 1, "amendment_epoch": 0}}})
+        orc.save(self.rundir, state)
+        first = orc.run_checks(self.rundir, state, self.cfg, self.project,
+                               plan["batches"][0])
+        self.assertTrue(first["passed"], first)
+        state = self.reload()
+        state.update({"phase": "accept", "check_progress": None,
+                      "review": {"status": "complete", "findings": [],
+                                 "summary": "first batch reviewed"}})
+        orc.save(self.rundir, state)
+        approved = {"contract_version": 2, "verdict": "approved",
+                    "reason": "inspected", "inspected": ["app.py"],
+                    "correction": "", "dismissed_findings": []}
+        with patch.object(orc, "strong_call", return_value=dict(approved)):
+            one = orc.stage_run("test-run00")
+        self.assertTrue(one["ok"], one)
+        self.assertEqual(self.reload()["phase"], "implement")
+
+        (self.project / "app.py").write_text("value = 2\n")
+        state = self.reload()
+        state.update({"phase": "verify", "batch_index": 1, "review": None,
+                      "verification": None, "check_progress": None,
+                      "correction": "", "corrections": 0})
+        orc.save(self.rundir, state)
+        second = orc.run_checks(self.rundir, state, self.cfg, self.project,
+                                plan["batches"][1])
+        self.assertTrue(second["passed"], second)
+        state = self.reload()
+        state.update({"phase": "accept", "check_progress": None,
+                      "review": {"status": "complete", "findings": [],
+                                 "summary": "second batch reviewed"}})
+        orc.save(self.rundir, state)
+        with patch.object(orc, "strong_call", return_value=dict(approved)):
+            two = orc.stage_run("test-run00")
+        self.assertTrue(two["ok"], two)
+        state = self.reload()
+        self.assertEqual(state["phase"], "integrate")
+        self.assertEqual(len(state["accepted_batches"]), 2)
+        return state
+
+    def test_superseded_batch_evidence_allows_one_fresh_integration_pass(self):
+        self._accept_two_batches()
+        approved = {"contract_version": 2, "verdict": "approved",
+                    "reason": "integrated", "inspected": ["app.py"],
+                    "correction": "", "dismissed_findings": []}
+        with patch.object(orc, "run_checks", wraps=orc.run_checks) as checks, \
+                patch.object(orc, "strong_call",
+                             return_value=dict(approved)) as strong:
+            result = orc.stage_run("test-run00")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(checks.call_count, 1)
+        self.assertEqual(strong.call_count, 1)
+        state = self.reload()
+        self.assertEqual(state["status"], "complete")
+        self.assertEqual(result["outcome"], "complete")
+
+    def test_tampered_superseded_batch_log_blocks_before_integration_checks(self):
+        state = self._accept_two_batches()
+        reference = state["accepted_batches"][0]["verification"]
+        record = orc.read_json(Path(reference["path"]))
+        log = Path(record["commands"][0]["log"])
+        log.write_bytes(log.read_bytes() + b"\ntampered\n")
+        approved = {"contract_version": 2, "verdict": "approved",
+                    "reason": "integrated", "inspected": ["app.py"],
+                    "correction": "", "dismissed_findings": []}
+        with patch.object(orc, "run_checks") as checks, \
+                patch.object(orc, "strong_call") as strong:
+            result = orc.stage_run("test-run00")
+        checks.assert_not_called()
+        strong.assert_not_called()
+        self.assertFalse(result["ok"], result)
+        state = self.reload()
+        self.assertEqual(state["verification_rejection"]["code"],
+                         "log_bytes_changed")
+        self.assertEqual(state["phase"], "integrate")
 
     def test_acceptance_missing_record_blocks_before_load_rewind(self):
         self.prepare(phase="accept")

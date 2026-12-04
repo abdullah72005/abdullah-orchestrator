@@ -57,9 +57,18 @@ unverified "it works" cannot silently become accepted work.
       complete
 ```
 
-Every stage is one visible foreground call. The coordinator announces the worker
-and expected output first, then reports the structured result. Nothing is hidden
+Each stage is one visible call. The coordinator announces the worker and
+expected output first, then reports the structured result. Nothing is hidden
 inside a single "do everything" call.
+
+Normal runs are automatic by default: `orchestrator_start` starts one per-run
+continuation owner in the same WSL runtime, so the saved run keeps progressing
+after the initiating chat ends. A fresh chat uses `orchestrator_attach` and sees
+the same attempt or durable completion; `status`/`wait` remain read-only. The
+explicit foreground path is preserved with `automatic: false` at start or
+`manual: true` on one stage. Transient recovery is a persisted, capped policy
+(five proven-stopped attempts, 5–80 s cooldowns, six-hour window), never an
+inferred new route or paid escalation.
 
 | Concern | Owner |
 |---|---|
@@ -285,7 +294,8 @@ Inside the chat, the skill drives thirteen MCP tools:
 | Tool | Purpose |
 |---|---|
 | `orchestrator_start` | Create durable run state; does not dispatch a worker. |
-| `orchestrator_stage` | Run exactly one stage in the foreground. |
+| `orchestrator_stage` | Attach to an automatic run, or run exactly one stage on an explicit foreground run. |
+| `orchestrator_attach` | Reattach a chat to the same saved run and ensure its durable continuation owner. |
 | `orchestrator_status` | Deterministic status, plan view, execution environment and verdict; no model call. |
 | `orchestrator_wait` | Read-only, bounded, attempt-scoped wait for a reattached turn; never dispatches. |
 | `orchestrator_recap` | Quick or developer recap from recorded evidence. |

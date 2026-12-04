@@ -72,7 +72,7 @@ show individual keys to merge into your config, not standalone files.
     "require_per_run_consent": true
   },
   "limits": {
-    "max_corrections_per_batch": 3,
+    "max_corrections_per_batch": 10,
     "max_batches": 12,
     "max_worker_seconds": 14400,
     "max_architect_seconds": 14400,
@@ -623,7 +623,7 @@ tool.
 
 | Key | Meaning |
 |---|---|
-| `max_corrections_per_batch` | Bounded correction waves before escalation |
+| `max_corrections_per_batch` | Bounded correction waves before escalation (shipped default `10`; the eleventh correction cannot start unless the limit is deliberately overridden) |
 | `max_batches` | Maximum planned batches |
 | `max_worker_seconds` | Hard cap for one worker stage |
 | `max_architect_seconds` | Hard cap for one Architect call |
@@ -639,6 +639,26 @@ timeout. The previous per-child caps are still enforced independently.
 Keep the Codex MCP `tool_timeout_sec` strictly above the largest of the three
 stage caps. Raising a stage cap without raising the MCP timeout lets the client
 race the supervisor at the boundary.
+
+### Carrying forward an existing correction limit
+
+The shipped example now defaults to ten correction waves. An existing
+configuration file is never rewritten in place. When the operator approves the
+candidate for installation, merge the candidate's `scripts/config.example.json`
+into the installed `~/.config/abdullah-orchestrator/config.json` or set only the
+desired value explicitly:
+
+```json
+"limits": {
+  "max_corrections_per_batch": 10
+}
+```
+
+Deliberate lower/higher overrides remain authoritative. The counter counts
+correction waves per batch; provider transport retries use their own ledger and
+never consume this limit. The eleventh correction request is refused before a
+new correction begins. This document describes the candidate only; installing
+it does not edit the live operator configuration.
 
 ## Parallel writer permission and explicit skills
 

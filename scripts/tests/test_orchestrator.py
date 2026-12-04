@@ -358,11 +358,12 @@ class ControlTests(unittest.TestCase):
             calls.append("final" if final else "check")
             snapshot = orc.source_snapshot(project)
             fingerprint = orc.signature(snapshot)
-            log = self.rundir / "jobs" / "mock-check.log"
+            label = "final" if final else f"batch-{state.get('batch_index', 0)}"
+            log = self.rundir / "jobs" / f"mock-check-{label}.log"
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("ok\n")
             policy = orc.verification_command_policy(["true"], _cfg, project=project)
-            evidence_path = self.rundir / "jobs" / "mock-verification.json"
+            evidence_path = self.rundir / "jobs" / f"mock-verification-{label}.json"
             evidence = {"evidence_version": 2,
                 "provenance": {"version": orc.SOURCE_PROVENANCE_VERSION, "source": snapshot,
                     "configuration": snapshot.get("configuration"),
@@ -462,6 +463,30 @@ class ControlTests(unittest.TestCase):
         self.state["corrections"] = self.cfg["limits"]["max_corrections_per_batch"]
         orc.handle_repair(self.rundir, self.state, self.cfg, "still failing")
         self.assertEqual(self.state["status"], "blocked")
+
+    def test_ten_correction_waves_proceed_and_the_eleventh_does_not(self):
+        maximum = self.cfg["limits"]["max_corrections_per_batch"]
+        self.assertEqual(maximum, 10)
+        for wave in range(1, maximum + 1):
+            state = self.state
+            state.update({"corrections": wave - 1, "status": "running",
+                          "pause_reason": None, "phase": "accept"})
+            with patch.object(orc, "save"):
+                orc.handle_repair(self.rundir, state, self.cfg, "fix %d" % wave)
+            self.assertEqual(state["corrections"], wave)
+            self.assertNotIn("exhausted", (state.get("pause_reason") or "").casefold())
+            self.assertEqual(state["phase"],
+                             "implement" if wave == 1 else "diagnose")
+        # The eleventh request reaches the bound and starts no correction.
+        state = self.state
+        state.update({"corrections": maximum, "status": "running",
+                      "pause_reason": None, "phase": "accept"})
+        with patch.object(orc, "save"):
+            orc.handle_repair(self.rundir, state, self.cfg, "fix eleven")
+        self.assertEqual(state["corrections"], maximum + 1)
+        self.assertEqual(state["status"], "blocked")
+        self.assertIn("Correction budget exhausted", state["pause_reason"])
+        self.assertEqual(state["phase"], "accept")
 
     def test_docker_source_requires_exact_project_mount(self):
         good = {"services": {"web": {"working_dir": "/workspace",
