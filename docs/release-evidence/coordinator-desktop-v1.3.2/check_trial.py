@@ -82,8 +82,15 @@ def _visible_route_matches(announcement, model, effort):
     associated = announcement.get("observed_route")
     if associated and not str(announcement.get("observed_route_source") or "").strip():
         return False
-    claims = [claim for claim in (inline, associated) if claim]
-    return bool(claims) and all(_route_matches(claim, model, effort) for claim in claims)
+    if associated and not _route_matches(associated, model, effort):
+        return False
+    if inline:
+        if re.search(r"[·|]", inline):
+            return _route_matches(inline, model, effort)
+        # A model-only actor is supported only when the same announcement
+        # separately supplies a sourced, matching model and effort.
+        return bool(associated) and _route_matches(f"{inline} · {effort}", model, effort)
+    return bool(associated)
 
 
 def _durable(root, summary):

@@ -273,6 +273,15 @@ class DesktopV132Tests(unittest.TestCase):
         announcement.update(actor="Architect — Codex / GPT 6.2 Sol · High",
                             observed_route=None)
         self.assert_pass(trace, summary, durable)
+        announcement.update(actor="Architect — Sol gpt-6.2-sol",
+                            observed_route="Sol gpt-6.2-sol · High",
+                            observed_route_source="announcement body")
+        self.assert_pass(trace, summary, durable)
+        announcement['actor'] = 'Architect — Sol wrong-model'
+        self.assert_fail(trace, summary, durable)
+        announcement.update(actor='Architect — Sol gpt-6.2-sol',
+                            observed_route='Sol gpt-6.2-sol · Low')
+        self.assert_fail(trace, summary, durable)
         announcement.update(actor="Architect", observed_route=None)
         self.assert_fail(trace, summary, durable)
         announcement.update(observed_route="Codex / GPT 6.2 Sol · High",
