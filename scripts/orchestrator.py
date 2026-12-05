@@ -27926,6 +27926,20 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                                     assignment=assignment, next_action="synthesize helper evidence")
     for assignment, lane in sorted(lanes.items()):
         result = _safe_read(Path(lane["lane_dir"]) / "helper-result.json") or {}
+        error = str(result.get("error") or "").casefold()
+        if result.get("status") == "failed" and ("rate_limited" in error or "rate limit" in error):
+            cooldown = group.get("rate_limit_until")
+            if not cooldown:
+                cooldown = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(
+                    seconds=AUTOMATIC_RECOVERY_COOLDOWN_BASE_SECONDS)).isoformat()
+                group["rate_limit_until"] = cooldown
+            try:
+                waiting = dt.datetime.now(dt.timezone.utc) < dt.datetime.fromisoformat(cooldown)
+            except (TypeError, ValueError):
+                waiting = True
+            if waiting:
+                save(run_dir, state)
+                raise RuntimeError(f"rate_limited: helper {assignment}; same-route cooldown until {cooldown}")
         report = result.get("report")
         if (result.get("binding") == binding and result.get("status") == "complete"
                 and content_hash(report) == result.get("report_sha256")):

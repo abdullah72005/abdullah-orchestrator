@@ -83,7 +83,7 @@ class HelperStageTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
-    def test_failed_helper_is_covered_by_lead_without_retry(self):
+    def test_rate_limited_helper_does_not_launch_lead_on_same_route(self):
         baseline.fast_route_resolution(self)
         plan = coordinator.make_plan()
         plan['batches'][0]['acceptance'] = ['first area works', 'second area works']
@@ -119,11 +119,10 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
         launches = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(len([item for item in launches if item['agent'] == 'abdullah-explorer']), 2)
         lead = [item for item in launches if item['agent'] == 'abdullah-implementer']
-        self.assertEqual(len(lead), 1, result)
-        self.assertIn('second slice evidence', lead[0]['prompt'])
-        self.assertIn('cover any missing slices', lead[0]['prompt'])
+        self.assertEqual(len(lead), 0, result)
         saved = orc.read_json(self.rundir / 'state.json')
-        self.assertEqual(saved['phase'], 'verify')
+        self.assertEqual(saved['phase'], 'implement')
+        self.assertEqual(saved['status'], 'rate_limited')
         self.assertEqual(sorted(lane['status'] for lane in
                                 saved['parallel_helpers']['lanes'].values()),
                          ['complete', 'failed'])
