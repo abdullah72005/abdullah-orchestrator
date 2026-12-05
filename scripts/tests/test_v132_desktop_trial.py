@@ -232,6 +232,19 @@ class DesktopV132Tests(unittest.TestCase):
                 trace, summary, durable = self.build(scenario)
                 self.assert_pass(trace, summary, durable)
 
+    def test_display_actor_binds_role_not_exact_label(self):
+        trace, summary, durable = self.build("A")
+        call = trace["desktop_calls"][0]
+        start = durable["attempts"][call["attempt_id"]]["start"]
+        start.update(role="architect", agent_label="Architect — Sol m · High")
+        call["announcement"]["actor"] = "Architect — Codex / m · High"
+        self.assert_pass(trace, summary, durable)
+        call["announcement"]["actor"] = "Architect"
+        self.assert_pass(trace, summary, durable)
+        for actor in ("", "Reviewer", "Architect / Reviewer", "Codex / m · High"):
+            call["announcement"]["actor"] = actor
+            self.assert_fail(trace, summary, durable)
+
     def test_architect_probe_a_is_rejected(self):
         trace, summary, durable = self.build("A")
         trace["turns"][0]["ended_before_completion"] = True

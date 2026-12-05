@@ -48,6 +48,15 @@ def _tree():
                           capture_output=True, text=True).stdout.strip()
 
 
+def _visible_role(actor):
+    """Extract a single explicit role from the observed display label."""
+    if not isinstance(actor, str):
+        return None
+    roles = set(re.findall(r"\b(architect|explorer|implementer|reviewer|supervisor|worker)\b",
+                           actor.casefold()))
+    return next(iter(roles)) if len(roles) == 1 else None
+
+
 def _durable(root, summary):
     runs = sorted(path for path in (Path(root) / "state").glob("*")
                   if path.is_dir())
@@ -473,9 +482,9 @@ def _desktop_checks(trace, summary, root, durable):
         durable_order.append(end.get("seq") or start.get("seq") or 0)
         announcement = call.get("announcement") if isinstance(
             call.get("announcement"), dict) else {}
-        expected_actor = start.get("agent_label") or start.get("role") or "Supervisor"
+        expected_actor = start.get("role") or "supervisor"
         check("%s: announcement binds the observed actor and task" % stage,
-              announcement.get("actor") == expected_actor
+              _visible_role(announcement.get("actor")) == expected_actor.casefold()
               and announcement.get("task") == start.get("progress_task")
               and announcement.get("expected") == start.get("expected"),
               "%r vs %r" % (announcement.get("actor"), expected_actor))
