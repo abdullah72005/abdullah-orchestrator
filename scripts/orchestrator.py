@@ -27799,12 +27799,23 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                               == source_write_sha(source)) if role == "implementer" else (
                                   job.get("role") == "reviewer" and projection is not None
                                   and packet_binding_matches(job.get("review_packet_binding"), projection))
-            if (valid_dispatch
-                    and not (job.get("source_integrity") or {}).get("mutated")
-                    and isinstance(saved_report, dict)):
+            integrity = job.get("source_integrity") or {}
+            expected_sha = source_write_sha(source)
+            try:
+                report_valid = (isinstance(saved_report, dict)
+                                and validate_report(role, saved_report).get("status") == "complete")
+            except (ValueError, TypeError, KeyError):
+                report_valid = False
+            if (valid_dispatch and job.get("status") == "complete"
+                    and integrity.get("mutated") is False
+                    and integrity.get("dispatch_sha256") == expected_sha
+                    and integrity.get("completion_sha256") == expected_sha
+                    and report_valid):
                 outcome = {"binding": binding, "status": "complete", "report": saved_report,
                            "report_sha256": content_hash(saved_report), "job_id": job.get("id")}
                 atomic_json(outcome_path, outcome)
+            elif jobs:
+                raise RuntimeError(f"Helper {assignment} completion cannot be attested for recovery")
         if (isinstance(outcome, dict) and outcome.get("binding") == binding
                 and outcome.get("status") == "complete"
                 and content_hash(outcome.get("report")) == outcome.get("report_sha256")):
@@ -27928,6 +27939,32 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
         result = _safe_read(Path(lane["lane_dir"]) / "helper-result.json") or {}
         error = str(result.get("error") or "").casefold()
         if result.get("status") == "failed" and ("rate_limited" in error or "rate limit" in error):
+            promoted = group.setdefault("promoted_rate_limits", {})
+            if assignment not in promoted:
+                slot_state = _safe_read(Path(lane["lane_dir"]) / "state.json") or {}
+                child_key = retry_boundary_key(slot_state, lane=assignment)
+                child_boundary = _retry_boundary_for_key(slot_state, child_key) or {}
+                failures = [item for item in child_boundary.get("attempts", [])
+                            if item.get("failure_class") == "rate_limit"
+                            and item.get("budgeted") and item.get("stopped") is True
+                            and item.get("source_intact") is True]
+                if not failures:
+                    save(run_dir, state)
+                    raise RuntimeError("Helper rate-limit recovery lacks proven stopped retry evidence")
+                child = failures[-1]
+                key, boundary = _retry_boundary(state, create=True)
+                attempt = {**child, "attempt_id": "helper-" + child["attempt_id"],
+                           "boundary_key": key, "outcome": None}
+                existing = next((item for item in boundary["attempts"]
+                                 if item.get("attempt_id") == attempt["attempt_id"]), None)
+                if existing is None:
+                    boundary["attempts"].append(attempt)
+                    record_stage_attempt_outcome(
+                        state, attempt, outcome=child["outcome"],
+                        failure_class="rate_limit", reason_code="rate_limited",
+                        job_id=child.get("job_id"), stopped=True, source_intact=True,
+                        budgeted=True, at=child.get("finished_at"))
+                promoted[assignment] = attempt["attempt_id"]
             cooldown = group.get("rate_limit_until")
             if not cooldown:
                 cooldown = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(

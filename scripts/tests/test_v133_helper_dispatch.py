@@ -83,6 +83,74 @@ class HelperStageTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
+    def test_recovery_refuses_unattested_completed_helper(self):
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['acceptance'] = ['first', 'second']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0)
+        source = orc.source_snapshot(self.project)
+        binding = orc.content_hash({'role': 'implementer', 'projection': None,
+            'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
+            'batch': 0, 'source': orc.signature(source), 'slices': ['first', 'second']})
+        slot = self.rundir / 'helpers' / binding / 'analysis-1'
+        slot.mkdir(parents=True)
+        job_dir = slot / 'jobs' / 'old'
+        job_dir.mkdir(parents=True)
+        orc.atomic_json(job_dir / 'report.json', {'status': 'blocked'})
+        child = copy.deepcopy(self.state)
+        child['completed_jobs'] = [{'id': 'old', 'status': 'complete',
+            'path': str(job_dir), 'access_mode': 'read_only',
+            'read_projection': {'source_sha256': orc.source_write_sha(source)}}]
+        orc.save(slot, child)
+        self.state['parallel_helpers'] = {'binding': binding, 'role': 'implementer',
+            'lanes': {'analysis-1': {'status': 'interrupted', 'lane_dir': str(slot),
+                                      'slice': 'first'}}}
+        with self.assertRaisesRegex(RuntimeError, 'completion.*attest'):
+            orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
+                                 batch, source, None)
+
+    def test_helper_rate_limit_enters_automatic_recovery_ledger(self):
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['acceptance'] = ['first', 'second']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0, automatic_continuation={'enabled': True})
+        source = orc.source_snapshot(self.project)
+        binding = orc.content_hash({'role': 'implementer', 'projection': None,
+            'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
+            'batch': 0, 'source': orc.signature(source), 'slices': ['first', 'second']})
+        lanes = {}
+        for index, text in enumerate(batch['acceptance'], 1):
+            name = f'analysis-{index}'
+            slot = self.rundir / 'helpers' / binding / name
+            slot.mkdir(parents=True)
+            lanes[name] = {'status': 'failed', 'lane_dir': str(slot), 'slice': text}
+            orc.atomic_json(slot / 'helper-result.json', {
+                'binding': binding, 'status': 'failed',
+                'error': 'rate_limited' if index == 1 else 'failed'})
+            if index == 1:
+                child = copy.deepcopy(self.state)
+                child['id'] = 'test-run00--analysis-1'
+                attempt = orc.reserve_stage_attempt(child, lane=name, job_id='rate-job')['attempt']
+                attempt['dispatched'] = True
+                orc.record_stage_attempt_outcome(
+                    child, attempt, outcome='failed', failure_class='rate_limit',
+                    reason_code='rate_limited', job_id='rate-job', stopped=True,
+                    source_intact=True, budgeted=True)
+                orc.save(slot, child)
+        self.state['parallel_helpers'] = {'binding': binding, 'role': 'implementer',
+                                          'phase': 'implement', 'lanes': lanes}
+        orc.save(self.rundir, self.state)
+        with self.assertRaisesRegex(RuntimeError, 'rate_limited'):
+            orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
+                                 batch, source, None)
+        view = orc._automatic_recovery_view(self.state)
+        self.assertEqual(view['state'], 'cooling')
+        self.assertEqual(view['last_failure_class'], 'rate_limit')
+
     def test_rate_limited_helper_does_not_launch_lead_on_same_route(self):
         baseline.fast_route_resolution(self)
         plan = coordinator.make_plan()
@@ -126,6 +194,18 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
         self.assertEqual(sorted(lane['status'] for lane in
                                 saved['parallel_helpers']['lanes'].values()),
                          ['complete', 'failed'])
+        saved['parallel_helpers']['rate_limit_until'] = '2000-01-01T00:00:00+00:00'
+        orc.save(self.rundir, saved)
+        resumed = orc.resume_run('test-run00')
+        self.assertTrue(resumed['ok'], resumed)
+        final = orc.stage_run('test-run00')
+        launches = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len([item for item in launches if item['agent'] == 'abdullah-explorer']), 2)
+        lead = [item for item in launches if item['agent'] == 'abdullah-implementer']
+        self.assertEqual(len(lead), 1, final)
+        self.assertIn('second slice evidence', lead[0]['prompt'])
+        self.assertIn('cover any missing slices', lead[0]['prompt'])
+        self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'verify')
 
     def test_serial_and_parallel_equivalent_work_timing(self):
         import time
@@ -300,7 +380,13 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
             reused = orc._helper_evidence(self.rundir, saved, self.cfg, self.project,
                                           plan['batches'][0],
                                           orc.source_snapshot(self.project), None)
+            first_slot = Path(saved['parallel_helpers']['lanes']['analysis-1']['lane_dir'])
+            (first_slot / 'helper-result.json').unlink()
+            recovered = orc._helper_evidence(self.rundir, saved, self.cfg, self.project,
+                                             plan['batches'][0],
+                                             orc.source_snapshot(self.project), None)
         self.assertEqual(len(reused), 2)
+        self.assertEqual(len(recovered), 2)
         saved['phase'] = 'verify'
         orc.save(self.rundir, saved)
         verification = orc.stage_run('test-run00')
