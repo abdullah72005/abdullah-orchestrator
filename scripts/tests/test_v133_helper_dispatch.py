@@ -70,3 +70,73 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_helper',
                            'Inspect', self.project, route=refused,
                            control_dir=self.rundir, assignment='slice-a',
                            access_mode='read_only')
+
+
+class HelperStageTests(unittest.TestCase):
+    setUp = baseline.ControlTests.setUp
+    tearDown = baseline.ControlTests.tearDown
+
+    def test_two_helpers_overlap_and_lead_receives_their_evidence(self):
+        import sys
+        baseline.fast_route_resolution(self)
+        plan = {'contract_version': 2, 'status': 'complete', 'summary': 'plan',
+                'invariants': [], 'blocker': '', 'required_exploration': {},
+                'batches': [{'title': 'substantial', 'goal': 'change two areas',
+                             'acceptance': ['first area works', 'second area works'],
+                             'checks': [[sys.executable, '-c', 'pass']],
+                             'risk': 'ordinary'}]}
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0, authority_epoch=0,
+                          plan_authority={'approved': True},
+                          model_routes={'implementer': orc.model_route(
+                              self.cfg, 'codex', 'implementer', project=self.project)})
+        orc.save(self.rundir, self.state)
+        worker = self.root / 'fixture-bin' / 'opencode'
+        log = self.root / 'launches'
+        barrier = self.root / 'barrier'
+        barrier.mkdir()
+        worker.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+if '--version' in sys.argv:
+    print('1.18.35'); sys.exit(0)
+agent = sys.argv[sys.argv.index('--agent') + 1]
+with pathlib.Path(%r).open('a') as out:
+    out.write(json.dumps({'agent':agent, 'prompt':sys.argv[-1]}) + '\\n')
+if agent == 'abdullah-explorer':
+    directory = pathlib.Path(%r)
+    (directory / str(os.getpid())).write_text('started')
+    limit = time.monotonic() + 15
+    while len(list(directory.iterdir())) < 2 and time.monotonic() < limit:
+        time.sleep(.02)
+    if len(list(directory.iterdir())) < 2:
+        sys.exit(2)
+    summary = 'slice evidence ' + str(os.getpid())
+else:
+    summary = 'lead complete'
+report = {'contract_version':2, 'status':'complete', 'summary':summary,
+          'files':[], 'tests':[], 'evidence':[summary], 'unknowns':[], 'blocker':''}
+print(json.dumps({'type':'text','sessionID':'ses_fixture',
+                  'part':{'type':'text','text':json.dumps(report)}}))
+print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
+                  'part':{'type':'step-finish','reason':'stop'}}))
+""" % (str(log), str(barrier)))
+        worker.chmod(0o755)
+        result = orc.stage_run('test-run00')
+        launches = [json.loads(line) for line in log.read_text().splitlines()]
+        helpers = [item for item in launches if item['agent'] == 'abdullah-explorer']
+        lead = [item for item in launches if item['agent'] == 'abdullah-implementer']
+        self.assertEqual(len(helpers), 2, result)
+        self.assertEqual(len(lead), 1, result)
+        self.assertEqual(len(list(barrier.iterdir())), 2)
+        self.assertGreaterEqual(lead[0]['prompt'].count('slice evidence'), 2)
+        saved = orc.read_json(self.rundir / 'state.json')
+        self.assertEqual(saved['phase'], 'verify')
+        self.assertEqual([item['status'] for item in
+                          saved['parallel_helpers']['lanes'].values()],
+                         ['complete', 'complete'])
+        self.assertTrue(all((Path(item['lane_dir']) / 'intent.json').is_file()
+                            for item in saved['parallel_helpers']['lanes'].values()))
+        verification = orc.stage_run('test-run00')
+        self.assertTrue(verification['ok'], verification)
+        self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'review')
