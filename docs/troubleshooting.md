@@ -89,7 +89,9 @@ Native Windows Claude registration is refused before creating links, settings,
 backups or MCP entries. Run the installer and the Claude Code CLI inside WSL,
 then register the WSL supervisor there. If a WSL login shell does not have the
 Claude directory on `PATH`, set one absolute `ABDULLAH_CLAUDE_BIN` executable
-and re-register so the stdio supervisor receives the same value.
+and re-register so the stdio supervisor receives the same value. Re-running
+with it unset returns to `PATH` discovery and removes the stale managed
+override.
 
 See [Installation](installation.md#claude-code-host).
 

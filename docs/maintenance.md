@@ -61,8 +61,10 @@ endpoint is a host connection problem, not a missing registration. A missing
 CLI or an unverifiable write exits non-zero and prints the manual command. Set
 `ABDULLAH_CLAUDE_BIN` to one absolute executable when a WSL login shell omits
 the Claude directory from `PATH`, and keep that value in the MCP entry
-environment (or the controlling CLI environment) for stdio dispatch. Do not set
-the timeout globally for every MCP server.
+environment (or the controlling CLI environment) for stdio dispatch. Re-run with
+it unset to return to `PATH` discovery; the installer removes the stale managed
+override while preserving user-owned keys. Do not set the timeout globally for
+every MCP server.
 
 Set the per-server tool timeout in `~/.codex/config.toml`; do not set it
 globally for every MCP server:

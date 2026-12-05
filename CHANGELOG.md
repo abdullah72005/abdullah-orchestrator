@@ -11,14 +11,19 @@ Last verified public release remains `1.3.2`; this candidate is not published.
 ### Fixed
 
 - Claude setup reports endpoint configuration and connection health separately.
-  Connected, failed, pending, disabled, auth-required and unknown states are no
-  longer collapsed into "connected"; a failed connection with the same endpoint
-  still counts as a correctly configured registration. Older CLI output that
-  omits health is reported as unknown.
+  Only an explicit positive current status proves a connection; negative,
+  stale, contradictory or uncertain text such as `Not healthy`,
+  `Unknown (last known: connected)` or `No longer connected` is never reported
+  as connected. Connected, failed, pending, disabled, auth-required and unknown
+  states are not collapsed; a failed connection with the same endpoint still
+  counts as a correctly configured registration. Older CLI output that omits
+  health is reported as unknown, and printed diagnostics are bounded,
+  de-controlled and credential-redacted.
 - Repair preserves user-owned MCP environment such as `ABDULLAH_STATE_DIR`,
   overlays only installer-owned values, and keeps the pre-repair environment
-  when the registration CLI replaces the server entry. Malformed existing host
-  JSON fails before writes or backups.
+  when the registration CLI replaces the server entry. Re-registering without
+  `ABDULLAH_CLAUDE_BIN` returns to PATH discovery and removes the stale managed
+  override. Malformed existing host JSON fails before writes or backups.
 - One explicit `ABDULLAH_CLAUDE_BIN` absolute executable is shared by the
   installer, the manual command it emits, doctor/preflight and Architect
   launch. Invalid overrides fail clearly; PATH discovery is unchanged when
@@ -28,8 +33,11 @@ Last verified public release remains `1.3.2`; this candidate is not published.
 - Claude Architect/Implementer launches use `--strict-mcp-config` with a
   supervisor-generated minimal MCP configuration, excluding the controlling
   Orchestrator and unrelated inherited servers. The Architect's registered
-  read-only LeanCTX evidence server is preserved with run-confined read roots.
-  This is application-level isolation, not an OS sandbox.
+  read-only LeanCTX evidence server is preserved with run-confined read roots;
+  an absent, malformed or unusable optional evidence store yields a valid empty
+  strict configuration and does not abort the launch. Launches without an
+  evidence root skip the optional store lookup entirely. This is
+  application-level isolation, not an OS sandbox.
 - Preflight refuses a Claude route that requests `bypassPermissions` when a
   local setting explicitly sets
   `permissions.disableBypassPermissionsMode: "disable"`, with a typed reason

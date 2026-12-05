@@ -12452,18 +12452,25 @@ def claude_minimal_mcp_config(path, evidence_root=None):
     roots confined to this run's evidence directory.
     """
     servers = {}
+    # A launch without an evidence root has no optional store dependency at all.
+    if evidence_root is None:
+        config_path = Path(path) / "claude-mcp.json"
+        atomic_json(config_path, {"mcpServers": servers})
+        return config_path
     store_path = _claude_mcp_store_path()
     try:
         store = read_json(store_path)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         store = None
-    registered = (store.get("mcpServers", {}).get("lean-ctx")
-                  if isinstance(store, dict) else None)
-    if (evidence_root is not None and isinstance(registered, dict)
+    registered_servers = (store.get("mcpServers")
+                          if isinstance(store, dict) else None)
+    registered = (registered_servers.get("lean-ctx")
+                  if isinstance(registered_servers, dict) else None)
+    if (isinstance(registered, dict)
+            and str(registered.get("type") or "stdio").casefold() == "stdio"
             and isinstance(registered.get("command"), str)
             and registered["command"].strip()):
-        entry = {"type": str(registered.get("type") or "stdio").lower(),
-                 "command": registered["command"]}
+        entry = {"type": "stdio", "command": registered["command"]}
         args = registered.get("args")
         if isinstance(args, list):
             entry["args"] = [str(item) for item in args]

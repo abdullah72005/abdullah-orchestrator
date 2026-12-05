@@ -181,7 +181,9 @@ Legacy detached `start --background` mode is optional, is **not** the default, a
    command and Architect launch; it must also be present in the managed MCP
    entry environment (or the controlling CLI environment) so the stdio
    supervisor receives it. An invalid override fails clearly; `PATH` discovery
-   is preserved when it is unset.
+   is preserved when it is unset. Re-running the installer with it unset
+   selects `PATH` discovery again and removes the stale managed override from
+   the effective entry while preserving user-owned keys.
 5. Restart Codex, open **one** chat with Luna Medium, and invoke `$abdullah-orchestrator`.
 
 ### Antigravity CLI in WSL2

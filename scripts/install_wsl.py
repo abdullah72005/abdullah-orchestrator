@@ -49,6 +49,7 @@ def redact_diagnostic(value):
 SKILL = Path(__file__).resolve().parent.parent
 MCP_SERVER_NAME = "abdullah-orchestrator"
 CLAUDE_BIN_ENV = "ABDULLAH_CLAUDE_BIN"
+CLAUDE_MANAGED_ENV_KEYS = ("ABDULLAH_CONFIG", CLAUDE_BIN_ENV)
 FOREGROUND_ENV = {"CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0"}
 RECOMMENDED_SERVER_TIMEOUT_MS = 18_000_000  # 5 hours; >=1000 also raises the idle floor
 # A host communication bound must finish strictly after the supervisor's whole
@@ -182,7 +183,10 @@ def manual_claude_snippets(python=None, skill=None, timeout_ms=None,
                    f"timeout {entry['timeout']}.",
                    "If ABDULLAH_CLAUDE_BIN is used, set it in the MCP server "
                    "entry environment (or the controlling CLI environment) so "
-                   "the stdio supervisor receives the same absolute executable.",
+                   "the stdio supervisor receives the same absolute executable. "
+                   "Re-run with it unset to return to PATH discovery; the "
+                   "installer removes the stale managed override while keeping "
+                   "user-owned keys.",
                    "A foreground tool call should not auto-background; Ctrl-C/Esc should "
                    "cancel it and the supervisor should preserve recoverable state."],
         "timeout_bound": entry["timeout_bound"],
@@ -199,19 +203,76 @@ def _normalise_command(text):
         return text.strip().split()
 
 
+_DIAGNOSTIC_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+
+def _redact_embedded_diagnostics(text):
+    """Redact credentials inside free-form diagnostics, not only whole URLs."""
+    def redact_url(match):
+        url = match.group(0)
+        trailing = ""
+        while url and url[-1] in ".,;:)]}":
+            trailing = url[-1] + trailing
+            url = url[:-1]
+        return redact_diagnostic(url) + trailing
+
+    text = _DIAGNOSTIC_URL_RE.sub(redact_url, text)
+    text = re.sub(
+        r"(?i)\b(token|api[_-]?key|secret|password|passwd|authorization)"
+        r"(\s*[:=]\s*)[^\s,;]+", r"\1\2<redacted>", text)
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer <redacted>",
+                  text)
+    return text
+
+
+def _safe_diagnostic(value, limit=300):
+    """Bound, de-control and credential-redact a text diagnostic."""
+    try:
+        text = str(value)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    text = "".join(char if char.isprintable() else " " for char in text)
+    text = re.sub(r"\s+", " ", text).strip()
+    try:
+        text = _redact_embedded_diagnostics(text)
+    except (TypeError, ValueError):
+        pass
+    return text[:limit]
+
+
+_POSITIVE_CLAUDE_STATUS = frozenset({
+    "connected", "healthy", "ready", "operational", "reachable", "ok",
+})
+
+
 def _claude_health_text(value):
-    """Classify one reported connection status; never infer connected from identity."""
+    """Confirm only an explicit positive current status.
+
+    Negative, uncertain, stale or contradictory diagnostics never prove a
+    connection.  The status is matched as a whole phrase rather than by broad
+    substring, so ``Unknown (last known: connected)`` is not connected.
+    """
     if isinstance(value, bool):
         return "connected" if value else "failed"
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, (str, int, float)):
         return "unknown"
-    text = value.strip().casefold()
-    if any(marker in text for marker in (
-            "failed", "failure", "error", "unreachable", "not connected",
-            "disconnected", "refused", "denied", "cannot connect",
-            "unable to connect", "timed out", "timeout", "not ready",
-            "not running", "not available")):
+    text = _safe_diagnostic(value, limit=200).casefold()
+    if not text:
+        return "unknown"
+    if re.search(
+            r"\b(?:not|no longer|n't)\s+(?:currently\s+)?"
+            r"(?:connected|healthy|ready|running|available|operational|ok)\b",
+            text):
         return "failed"
+    if any(marker in text for marker in (
+            "failed", "failure", "error", "unreachable", "disconnected",
+            "refused", "denied", "cannot connect", "unable to connect",
+            "timed out", "timeout")):
+        return "failed"
+    if any(marker in text for marker in (
+            "unknown", "last known", "stale", "uncertain", "not reported",
+            "unavailable", "no status")):
+        return "unknown"
     if any(marker in text for marker in (
             "auth", "login", "credential", "unauthorized", "unauthorised",
             "forbidden", "token expired", "needs sign")):
@@ -221,19 +282,24 @@ def _claude_health_text(value):
     if any(marker in text for marker in (
             "pending", "connecting", "starting", "initializing", "initialising")):
         return "pending"
-    if re.search(r"\b(?:connected|healthy|ready|operational|reachable|ok)\b", text):
+    normalized = re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", text).strip()
+    if normalized in _POSITIVE_CLAUDE_STATUS:
+        return "connected"
+    if re.fullmatch(
+            r"(?:connected|healthy|ready|operational|reachable)\s*\([^)]*\)",
+            normalized):
         return "connected"
     return "unknown"
 
 
 def _claude_issue_list(text, limit=4):
     issues = []
-    for line in (text or "").splitlines():
+    for line in str(text or "").splitlines():
         match = re.match(
             r"\s*(Issue|Issues|Error|Errors|Problem|Warning|Info)\s*:\s*(.+?)\s*$",
             line, re.IGNORECASE)
         if match:
-            issues.append(redact_diagnostic(match.group(2))[:300])
+            issues.append(_safe_diagnostic(match.group(2)))
     return issues[:limit]
 
 
@@ -254,15 +320,15 @@ def _claude_health(value, server, text):
     if isinstance(value, dict):
         raw_issues = value.get("issues") or value.get("problems")
         if isinstance(raw_issues, str):
-            issues.append(redact_diagnostic(raw_issues)[:300])
+            issues.append(_safe_diagnostic(raw_issues))
         elif isinstance(raw_issues, list):
-            issues.extend(redact_diagnostic(str(item))[:300] for item in raw_issues[:4])
+            issues.extend(_safe_diagnostic(item) for item in raw_issues[:4])
         for key in ("issue", "error", "problem"):
             if isinstance(value.get(key), str):
-                issues.append(redact_diagnostic(value[key])[:300])
+                issues.append(_safe_diagnostic(value[key]))
     state = _claude_health_text(status) if status is not None else "unknown"
-    detail = (redact_diagnostic(str(status).strip())[:300]
-              if isinstance(status, str) else None)
+    detail = (_safe_diagnostic(status)
+              if isinstance(status, (str, int, float)) else None)
     return {"state": state, "detail": detail, "issues": issues[:4],
             "reported": status is not None}
 
@@ -287,7 +353,11 @@ def parse_claude_mcp_get(output):
         if isinstance(server, dict):
             command = server.get("command") or server.get("cmd")
             args = server.get("args") or []
-            health = _claude_health(value, server, text)
+            try:
+                health = _claude_health(value, server, text)
+            except (AttributeError, TypeError, ValueError, RecursionError):
+                health = {"state": "unknown", "detail": None, "issues": [],
+                          "reported": False}
             return {"scope": str(server.get("scope") or value.get("scope") or "").lower(),
                     "transport": str(server.get("type") or server.get("transport") or "stdio").lower(),
                     "command": command, "args": [str(item) for item in args] if isinstance(args, list) else [],
@@ -319,7 +389,7 @@ def parse_claude_mcp_get(output):
     state = _claude_health_text(status_values[-1]) if reported else "unknown"
     record["health"] = {
         "state": state,
-        "detail": redact_diagnostic(status_values[-1])[:300] if reported else None,
+        "detail": _safe_diagnostic(status_values[-1]) if reported else None,
         "issues": _claude_issue_list(text),
         "reported": reported,
     }
@@ -355,7 +425,8 @@ def inspect_claude_registration(cli, env=None):
 
 def _registration_matches(record, python, skill, env=None):
     expected = manual_claude_command(python, skill, env=env)
-    if not isinstance(record, dict) or not record.get("command"):
+    if not isinstance(record, dict) or not isinstance(record.get("command"), str) \
+            or not record.get("command"):
         return False
     scope = record.get("scope", "")
     if scope and "user" not in scope:
@@ -444,6 +515,12 @@ def _claude_store_with_entry(value, entry, required_env, preserved_env=None):
     merged_env.update({str(key): value
                        for key, value in (preserved_env or {}).items()})
     merged_env.update({str(key): value for key, value in required_env.items()})
+    # Managed keys are reset when the current registration does not own them.
+    # In particular, switching back to PATH discovery removes a stale
+    # ABDULLAH_CLAUDE_BIN; user-owned keys and unrelated servers are untouched.
+    for key in CLAUDE_MANAGED_ENV_KEYS:
+        if key not in required_env:
+            merged_env.pop(key, None)
     servers[MCP_SERVER_NAME] = {
         "type": "stdio",
         "command": entry["command"],

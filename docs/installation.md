@@ -279,6 +279,10 @@ for the manual registration command and records it in the managed MCP entry's
 registered, set `ABDULLAH_CLAUDE_BIN` in that entry environment (or the
 controlling CLI environment) and restart the session. An invalid override is a
 clear failure; it is never silently replaced by a different `PATH` binary.
+Re-running the installer with `ABDULLAH_CLAUDE_BIN` unset selects ordinary
+`PATH` discovery again and removes the stale managed override from the
+effective entry while preserving user-owned keys such as
+`ABDULLAH_STATE_DIR` and unrelated servers.
 
 [Claude Code CLI validation evidence](release-evidence/v1.2.0/README.md#claude-code-cli-compatibility)
 

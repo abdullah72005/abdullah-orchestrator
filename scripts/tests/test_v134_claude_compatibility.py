@@ -56,6 +56,9 @@ if args[:2] == ['mcp', 'get']:
         if mode == 'connect_failed':
             print('  Status: Failed to connect')
             print('  Issue: authentication required for this host')
+        elif mode == 'weird_diagnostics':
+            print('  Status: Unknown (last known: connected)')
+            print('  Issue: \x1b[31mhttps://user:pass@example.com?token=secret\x07')
         else:
             print('  Status: Connected')
     print('  Command: ' + server['command'])
@@ -195,6 +198,38 @@ class ClaudeInstallerTests(unittest.TestCase):
                     + "\n  Command: /bin/claude\n")
                 self.assertEqual(parsed["health"]["state"], state)
 
+    def test_health_never_infers_connection_from_negative_or_stale_text(self):
+        cases = {
+            "Not healthy": "failed",
+            "Unknown (last known: connected)": "unknown",
+            "No longer connected": "failed",
+            "not connected": "failed",
+            "Connected": "connected",
+            "\u2713 Connected": "connected",
+            "Healthy": "connected",
+            "Ready": "connected",
+        }
+        for status, state in cases.items():
+            with self.subTest(status=status):
+                parsed = install_wsl.parse_claude_mcp_get(
+                    "server:\n  Scope: user\n  Status: " + status
+                    + "\n  Command: /bin/claude\n")
+                self.assertEqual(parsed["health"]["state"], state)
+
+    def test_weird_diagnostics_are_bounded_sanitized_and_do_not_fail(self):
+        self.store.unlink(missing_ok=True)
+        self.settings.unlink(missing_ok=True)
+        self.env["FAKE_CLAUDE_MODE"] = "weird_diagnostics"
+        result = self.register()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["health"]["state"], "unknown")
+        rendered = json.dumps(result["health"])
+        self.assertNotIn("\\u001b", rendered)
+        self.assertNotIn("\\u0007", rendered)
+        self.assertNotIn("pass@", rendered)
+        self.assertNotIn("token=secret", rendered)
+        self.assertLessEqual(len(result["health"]["issues"][0]), 300)
+
     def test_repair_preserves_custom_environment_and_cli_replacement(self):
         self.seed({install_wsl.MCP_SERVER_NAME: {
             "scope": "user", "type": "stdio",
@@ -281,6 +316,36 @@ class ClaudeInstallerTests(unittest.TestCase):
                     self.register(cli=None)
                 self.assertFalse(self.store.exists())
 
+    def test_switching_back_to_path_removes_stale_managed_override(self):
+        explicit = write_executable(self.root / "explicit-bin/claude", FAKE_CLAUDE)
+        on_path = write_executable(self.root / "path-bin/claude", FAKE_CLAUDE)
+        self.env["PATH"] = str(on_path.parent)
+        self.env[install_wsl.CLAUDE_BIN_ENV] = str(explicit)
+        self.seed({"unrelated": {"type": "stdio", "command": "/usr/bin/other",
+                                 "args": ["serve"]}})
+        first = self.register(cli=None)
+        self.assertTrue(first["ok"], first)
+        stored = json.loads(self.store.read_text())
+        managed = stored["mcpServers"][install_wsl.MCP_SERVER_NAME]
+        self.assertEqual(managed["env"][install_wsl.CLAUDE_BIN_ENV],
+                         str(explicit))
+        # A user-owned key survives the later managed-key reset.
+        managed["env"]["ABDULLAH_STATE_DIR"] = "/custom/runs"
+        self.store.write_text(json.dumps(stored))
+
+        explicit.unlink()
+        self.env.pop(install_wsl.CLAUDE_BIN_ENV, None)
+        second = self.register(cli=None)
+        self.assertTrue(second["ok"], second)
+        stored = json.loads(self.store.read_text())
+        managed = stored["mcpServers"][install_wsl.MCP_SERVER_NAME]
+        self.assertNotIn(install_wsl.CLAUDE_BIN_ENV, managed["env"])
+        self.assertEqual(managed["env"]["ABDULLAH_STATE_DIR"], "/custom/runs")
+        self.assertEqual(managed["env"]["ABDULLAH_CONFIG"], str(self.config))
+        self.assertIn("unrelated", stored["mcpServers"])
+        self.assertEqual(orc.claude_executable_path(self.env),
+                         (str(on_path), None))
+
     def test_missing_cli_still_points_at_the_override_contract(self):
         with patch.object(install_wsl.shutil, "which", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "ABDULLAH_CLAUDE_BIN|install it"):
@@ -348,6 +413,41 @@ class ClaudeLaunchAndPreflightTests(unittest.TestCase):
         config = json.loads(
             Path(cmd[cmd.index("--mcp-config") + 1]).read_text())
         self.assertEqual(config, {"mcpServers": {}})
+
+    def test_no_evidence_root_skips_the_optional_store_lookup(self):
+        with patch.dict(os.environ, self.env), \
+                patch.object(orc, "read_json",
+                             side_effect=AssertionError("optional store read")):
+            cmd, _env, _fmt = orc.cli_command(
+                "claude", "implementer", self.route(), "prompt", self.jpath)
+        config = json.loads(
+            Path(cmd[cmd.index("--mcp-config") + 1]).read_text())
+        self.assertEqual(config, {"mcpServers": {}})
+
+    def test_malformed_optional_evidence_store_cannot_abort_launch(self):
+        cases = (
+            {"mcpServers": None},
+            {"mcpServers": []},
+            {"mcpServers": {"lean-ctx": None}},
+            {"mcpServers": {"lean-ctx": {"type": "http", "url": "https://x"}}},
+            {"mcpServers": {"lean-ctx": {"command": ["/bin/lean-ctx"]}}},
+            "{not json",
+        )
+        for value in cases:
+            with self.subTest(store=value):
+                if isinstance(value, str):
+                    self.store.write_text(value)
+                else:
+                    self.store.write_text(json.dumps(value))
+                with patch.dict(os.environ, self.env):
+                    cmd, _env, _fmt = orc.cli_command(
+                        "claude", "architect", self.route(), "prompt",
+                        self.jpath, evidence_root=self.evidence)
+                self.assertIn("--strict-mcp-config", cmd)
+                config = json.loads(
+                    Path(cmd[cmd.index("--mcp-config") + 1]).read_text())
+                self.assertEqual(config, {"mcpServers": {}})
+                self.assertNotIn("abdullah-orchestrator", config["mcpServers"])
 
     def test_ordinary_path_discovery_is_preserved_when_override_is_unset(self):
         fake = write_executable(self.root / "path-bin/claude", "#!/bin/sh\nexit 0\n")
