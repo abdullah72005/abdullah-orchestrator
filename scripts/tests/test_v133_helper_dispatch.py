@@ -51,7 +51,7 @@ class HelperPlanTests(unittest.TestCase):
         orc.validate_report('plan', plan)
         self.assertEqual(len(orc._helper_plan_records(plan['batches'][0])), 5)
 
-    def test_duplicate_overlapping_dependent_and_unbound_slices_are_rejected(self):
+    def test_invalid_helper_proposals_stay_usable_and_solo(self):
         for mutation in ('duplicate', 'case_duplicate', 'overlap', 'dependent', 'fix_test',
                          'unbound', 'glob', 'nul', 'drive', 'empty', 'six'):
             plan = coordinator.make_plan()
@@ -69,8 +69,51 @@ class HelperPlanTests(unittest.TestCase):
             if mutation == 'nul': batch['helper_slices'][1]['paths'] = ['src/\x00.py']
             if mutation == 'drive': batch['helper_slices'][1]['paths'] = ['C:/outside.py']
             if mutation == 'empty': batch['helper_slices'][1]['deliverable'] = ' '
-            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+            with self.subTest(mutation=mutation):
+                with self.assertRaises(ValueError):
+                    orc._helper_plan_records(batch)
                 orc.validate_report('plan', plan)
+
+    def test_invalid_helper_proposal_does_not_weaken_core_plan_validation(self):
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['helper_slices'] = helper_slices(2)
+        batch['helper_slices'][1]['depends_on'] = ['analysis-1']
+        batch['checks'] = []
+        with self.assertRaises(ValueError):
+            orc.validate_report('plan', plan)
+
+    def test_helper_scope_symlink_alias_counts_as_overlap(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'project'
+            (root / 'src').mkdir(parents=True)
+            (root / 'src' / 'app.py').write_text('value = 1\n')
+            (root / 'alias').symlink_to(Path('src'), target_is_directory=True)
+            for paths in (['src/app.py', 'alias/app.py'], ['src', 'alias/app.py']):
+                batch = coordinator.make_plan()['batches'][0]
+                batch['helper_slices'] = helper_slices(2)
+                batch['helper_slices'][0]['paths'] = [paths[0]]
+                batch['helper_slices'][1]['paths'] = [paths[1]]
+                with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, 'overlap'):
+                    orc._helper_plan_records(batch, project=root)
+
+    def test_disjoint_alias_scope_keeps_lexical_display_path(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'project'
+            (root / 'src').mkdir(parents=True)
+            (root / 'other').mkdir()
+            (root / 'src' / 'app.py').write_text('value = 1\n')
+            (root / 'other' / 'app.py').write_text('value = 2\n')
+            (root / 'alias').symlink_to(Path('other'), target_is_directory=True)
+            batch = coordinator.make_plan()['batches'][0]
+            batch['helper_slices'] = helper_slices(2)
+            batch['helper_slices'][0]['paths'] = ['src/app.py']
+            batch['helper_slices'][1]['paths'] = ['alias/app.py']
+            records = orc._helper_plan_records(batch, project=root)
+            self.assertEqual(records[0]['paths'], ['src/app.py'])
+            self.assertEqual(records[1]['paths'], ['alias/app.py'])
 
     def test_helper_scope_symlink_escape_is_refused(self):
         import tempfile
@@ -307,6 +350,79 @@ class HelperStageTests(unittest.TestCase):
         self.assertEqual(log.read_text().splitlines(), ['abdullah-implementer'])
         self.assertIn('dependent', orc.read_json(self.rundir / 'state.json')
                       ['parallel_helpers']['solo_reason'])
+
+    def test_invalid_generated_helper_proposal_proceeds_solo(self):
+        from unittest.mock import patch
+        baseline.fast_route_resolution(self)
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['acceptance'] = ['first area', 'second area']
+        batch['helper_slices'] = helper_slices(2, batch['acceptance'])
+        batch['helper_slices'][1]['depends_on'] = ['analysis-1']
+        log = self.root / 'plan-solo-launches'
+        fake = """#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+name = pathlib.Path(sys.argv[0]).name
+if '--version' in args:
+    print('1.18.35'); sys.exit(0)
+with pathlib.Path(%r).open('a') as out:
+    out.write((('architect' if name == 'codex' else
+                args[args.index('--agent') + 1].replace('abdullah-', '')) + '\\n'))
+if name == 'codex':
+    output = pathlib.Path(args[args.index('--output-last-message') + 1])
+    output.write_text(%r)
+    sys.exit(0)
+report = {'contract_version': 2, 'status': 'complete', 'summary': 'solo complete',
+          'files': [], 'tests': [], 'evidence': ['inspected'], 'unknowns': [],
+          'findings': [], 'blocker': ''}
+print(json.dumps({'type': 'text', 'sessionID': 'ses_plan',
+                  'part': {'type': 'text', 'text': json.dumps(report)}}))
+print(json.dumps({'type': 'step_finish', 'sessionID': 'ses_plan',
+                  'part': {'type': 'step-finish', 'reason': 'stop'}}))
+""" % (str(log), json.dumps(plan))
+        for name in ('codex', 'opencode'):
+            worker = self.root / 'fixture-bin' / name
+            worker.write_text(fake)
+            worker.chmod(0o755)
+        with patch.object(orc, '_reserve_parallel_authority',
+                          wraps=orc._reserve_parallel_authority) as reserve:
+            planning = orc.stage_run('test-run00')
+            self.assertTrue(planning['ok'], planning)
+            self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'],
+                             'implement')
+            implementation = orc.stage_run('test-run00')
+        self.assertTrue(implementation['ok'], implementation)
+        reserve.assert_not_called()
+        saved = orc.read_json(self.rundir / 'state.json')
+        self.assertEqual(saved['phase'], 'verify')
+        self.assertEqual(saved['parallel_helpers']['lanes'], {})
+        self.assertIn('invalid helper assignments',
+                      saved['parallel_helpers']['solo_reason'])
+        self.assertEqual(log.read_text().splitlines(), ['architect', 'implementer'])
+
+    def test_aliased_helper_scopes_fall_back_solo_without_reservation(self):
+        from unittest.mock import patch
+        (self.project / 'src').mkdir()
+        (self.project / 'src' / 'app.py').write_text('value = 1\n')
+        (self.project / 'alias').symlink_to(Path('src'), target_is_directory=True)
+        source = orc.source_snapshot(self.project)
+        for paths in (['src/app.py', 'alias/app.py'], ['src', 'alias/app.py']):
+            batch = coordinator.make_plan()['batches'][0]
+            batch['helper_slices'] = helper_slices(2)
+            batch['helper_slices'][0]['paths'] = [paths[0]]
+            batch['helper_slices'][1]['paths'] = [paths[1]]
+            self.state.pop('parallel_helpers', None)
+            with self.subTest(paths=paths), patch.object(
+                    orc, '_reserve_parallel_authority') as reserve:
+                result = orc._helper_evidence(
+                    self.rundir, self.state, self.cfg, self.project, batch,
+                    source, None)
+                self.assertEqual(result, [])
+                reserve.assert_not_called()
+                self.assertIn('overlap',
+                              self.state['parallel_helpers']['solo_reason'])
+                self.assertEqual(self.state['parallel_helpers']['lanes'], {})
 
     def test_invalid_saved_assignments_fall_back_before_reservation(self):
         from unittest.mock import patch

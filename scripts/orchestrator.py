@@ -10099,8 +10099,9 @@ def validate_report(kind, result):
                     raise ValueError("Batch repeat_checks must be boolean or null")
                 if item.get("writers") is not None:
                     _writer_assignment_records(item["writers"])
-                if item.get("helper_slices") is not None:
-                    _helper_plan_records(item)
+                # Optional helper proposals are admitted at launch by
+                # _helper_evidence.  An unusable proposal must fall back solo
+                # with a durable reason instead of rejecting the whole plan.
                 if not isinstance(item["checks"], list) or not item["checks"] or not all(
                     isinstance(c, list) and c and all(isinstance(token, str) for token in c) for c in item["checks"]
                 ):
@@ -22456,6 +22457,7 @@ def _helper_plan_records(batch, project=None):
         paths = item.get("paths")
         if not isinstance(paths, list) or not paths or len(paths) > 10:
             raise ValueError("Helper scope needs bounded checkout-relative paths")
+        root = Path(project).resolve() if project is not None else None
         normalized = []
         for path in paths:
             if (not isinstance(path, str) or len(path) > 512
@@ -22463,11 +22465,17 @@ def _helper_plan_records(batch, project=None):
                     or any(ord(char) < 32 for char in path)):
                 raise ValueError("Helper scope must use literal paths")
             value = _writer_relative_path(path, "helper scope").rstrip("/")
-            if project is not None and not (Path(project) / value).resolve().is_relative_to(Path(project).resolve()):
-                raise ValueError("Helper scope resolves outside the checkout")
-            folded = value.casefold()
-            if any(folded == old or folded.startswith(old + "/")
-                   or old.startswith(folded + "/") for old in scopes):
+            physical = value.casefold()
+            if root is not None:
+                resolved = (root / value).resolve()
+                if not resolved.is_relative_to(root):
+                    raise ValueError("Helper scope resolves outside the checkout")
+                # Equality and ancestor overlap use checkout-relative physical
+                # identity, so symlink aliases cannot name the same scope twice.
+                physical = resolved.relative_to(root).as_posix().casefold()
+            if any(physical == "." or old == "."
+                   or physical == old or physical.startswith(old + "/")
+                   or old.startswith(physical + "/") for old in scopes):
                 raise ValueError("Helper scopes overlap")
             parts = Path(value).parts
             stem = Path(value).stem.casefold()
@@ -22478,7 +22486,7 @@ def _helper_plan_records(batch, project=None):
                                for old_subject, old_test, owner in subjects):
                 raise ValueError("Helper fix and verification scopes are dependent")
             subjects.append((subject, is_test, name))
-            scopes.append(folded)
+            scopes.append(physical)
             normalized.append(value)
         records.append({"id": name, "paths": normalized,
                         "focus": item["focus"].strip(),
