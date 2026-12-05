@@ -4,6 +4,77 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.4] — 2026-12-05
+
+**Release tag `v1.3.4`.** The public product version is `1.3.4`. Internal
+identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. This release includes
+the v1.3.3 worker-concurrency changes and the v1.3.4 Claude compatibility fixes.
+
+### Fixed
+
+- Claude setup reports endpoint configuration and connection health separately.
+  Only an explicit trusted positive current status proves a connection; negative
+  indicators (including status symbols), stale/uncertain text, and conflicting
+  current statuses from text or structured fields are never reported as
+  connected. `Not healthy`, `✘ Connected`,
+  `Unknown (last known: connected)`, `No longer connected`, and a
+  `Failed to connect` plus `Health: Connected` conflict are covered. Older CLI
+  output that omits health is unknown, malformed or missing identity is an
+  inspection error rather than proof of absence, and installer-facing output
+  uses a fixed bounded summary instead of raw host diagnostics. Credential-like
+  diagnostic content, malformed URLs and formatted authorization values are
+  redacted or omitted. A failed connection with the same endpoint still counts
+  as a correctly configured registration.
+- Repair preserves user-owned MCP environment such as `ABDULLAH_STATE_DIR`,
+  overlays only installer-owned values, and keeps the pre-repair environment
+  when the registration CLI replaces the server entry. Re-registering without
+  `ABDULLAH_CLAUDE_BIN` returns to PATH discovery and removes the stale managed
+  override. Malformed existing host JSON fails before writes or backups.
+- One explicit `ABDULLAH_CLAUDE_BIN` absolute executable is shared by the
+  installer, the manual command it emits, doctor/preflight and Architect
+  launch. Invalid overrides fail clearly; PATH discovery is unchanged when
+  unset.
+- Native Windows Claude registration is refused before links, settings,
+  backups or MCP entries are created, with WSL guidance.
+- Claude Architect/Implementer launches use `--strict-mcp-config` with a
+  supervisor-generated minimal MCP configuration, excluding the controlling
+  Orchestrator and unrelated inherited servers. The Architect's registered
+  read-only LeanCTX evidence server is preserved with run-confined read roots;
+  an absent, malformed or unusable optional evidence store yields a valid empty
+  strict configuration and does not abort the launch. Launches without an
+  evidence root skip the optional store lookup entirely. This is
+  application-level isolation, not an OS sandbox.
+- Preflight refuses a Claude route that requests `bypassPermissions` when a
+  local setting explicitly sets
+  `permissions.disableBypassPermissionsMode: "disable"`, with a typed reason
+  before spending the stage. Unobservable managed/account policy is reported as
+  unverified, and a runtime policy refusal is surfaced rather than retried in
+  another mode.
+- MCP refuses run-mutating and continuation-owner-acquiring calls from marked
+  dispatched workers before admission or mutation, including regular,
+  asynchronous and batched dispatch.
+
+### Verified / unverified
+
+- Disposable fixtures cover installer health states, repair environment
+  preservation, native-Windows zero-write refusal, executable override and
+  preflight, strict Claude command shape and marked-worker refusal. Interactive
+  Claude/Code trials, Desktop WSL Code progress/observer behavior,
+  cancellation and reattach remain unverified.
+
+## [1.3.3] — candidate
+
+- Substantial, explicitly separable Implementer and independent Reviewer stages
+  can dispatch two to five supervisor-owned read-only analysis helpers. The lead retains the final
+  candidate or verdict, and the supervisor verifies the candidate.
+- Helper dispatch uses the role's route and a confined read-only projection;
+  writer permissions and the existing authorized writer ceiling remain separate.
+- Desktop announcement checking accepts a model-only actor when the same
+  announcement supplies a sourced matching model and effort.
+- Interactive host trials were skipped at the operator's request; this candidate
+  is not a published release.
+
 ## [1.3.2] — 2026-12-04
 
 **Release tag `v1.3.2`.** The public product version is `1.3.2`. Internal
@@ -1205,7 +1276,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.2...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.4...main
+[1.3.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.4
 [1.3.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.2
 [1.3.1]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.1
 [1.3.0]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3

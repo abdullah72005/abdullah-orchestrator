@@ -9,6 +9,8 @@ Emit valid JSON: escape double quotes inside string values; no trailing commas o
 
 Contract v2 requires a nonempty invariant list and nonempty acceptance criteria per batch. Reports without `contract_version: 2` are accepted only as marked legacy evidence. Checks remain argv arrays; wrappers, interpreter code strings and indirect Docker execution are recorded by the supervisor command policy.
 
+Each newly generated batch includes nullable `helper_slices`. For substantial separable work it contains two to five objects, each with `id`, disjoint literal checkout-relative `paths`, `focus`, independently useful `deliverable`, zero-based `acceptance_refs`, and an empty `depends_on` array. Use `null` for small or coupled work. The supervisor validates these assignments before admission; legacy plans without this field remain solo.
+
 `verification_purpose` is part of the batch schema and is always emitted: a specific, nonempty description of what the checks prove for `"risk":"high"` batches, and `null` otherwise. The supervisor rejects a high-risk batch whose purpose is missing, empty or null; a non-high-risk batch may leave it null.
 
 When required exploration is in scope, include `"required_exploration":{"job_id":"...","scope_satisfied":true}` only if the Architect dispatched and consumed that Explorer and it covers the required scope; otherwise use an empty job_id and false.

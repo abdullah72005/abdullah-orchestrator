@@ -169,6 +169,7 @@ Coverage areas:
 | Read-only stage invariants (AOR-02) | `test_v31_stage_invariants.py`: real Git/fake CLIs, tracked/staged/untracked/HEAD mutation, malformed/nonzero failure paths, recovered-report mismatch |
 | Host and dispatch preflight (AOR-04/05/07) | `test_v31_dispatch_safety.py`: missing host, contradictory resume, provider flags, settings helper/malformed settings, inert AWS creds, durable rejection without a job, spawn-failure distinction, Doctor parity; alternate `CLAUDE_CONFIG_DIR`, provider-managed host, managed settings, fallback/model routing keys, post-Doctor contamination, authorized alternate billing |
 | Claude setup and stage deadline (AOR-03/06) | `test_v31_claude_setup.py`, `test_v31_stage_deadline.py`: idempotent/conflicting registration, rollback, separate settings/MCP-store destinations and timeout path, whole-stage clipping, genuine accept-stage checks+decision timeout |
+| Claude compatibility (v1.3.4) | `test_v134_claude_compatibility.py`: connected/failed/unknown connection health with a failed same-endpoint registration, conservative negative/stale/conflicting text and structured status handling, sanitized redacted diagnostics and fixed installer-facing health summary, malformed/null/list JSON identity as inspection error rather than missing, custom MCP environment preserved across repair and CLI replacement with stale override reset on PATH re-registration, malformed-store zero-write refusal, native-Windows zero-write refusal, explicit `ABDULLAH_CLAUDE_BIN` with spaces/PATH omission and invalid-override failure, strict Claude MCP isolation with confined LeanCTX evidence, malformed/absent optional evidence stores that cannot abort launch, local bypass-policy denial before dispatch, runtime bypass refusal classification, and marked-worker MCP mutation refusal through sync, async and batch dispatch |
 | Worker providers and migration | `test_v31_worker_routes.py`, `test_v31_route_migration.py`: mixed routes, non-Go `go`/missing-billing rejection before spawn, bounded non-Go subscription grants, fallback, session boundaries, effective V1/V2 project routing drift, JSONC/env expansion, unreadable config fail-closed, migration pins, restore validation/write-failure, rollback, newer schemas |
 | Durable grants across processes | `test_v31_grant_ledger.py`: real separate-process parent→`explore` path, stale parent save, concurrent reservation bound, replay idempotence, public `authorize-route --fallback` sequence; `test_v31_grant_contention.py`: bounded/cancellable separate-process lock, capacity, crash/replay, deadline, nonblocking supervisor ownership |
 | AOR31 correction round 01 | `test_v31_aor31_corrections.py`: V1 home/legacy source order, V2 disjoint legacy/native providers and inspector-failure refusal, inspector freshness/parent-above-root drift, prepared-launch inline immutability, unpinned/stale grants, nested symlink content/cycles/budgets, inspector cancel/deadline/descendant cleanup |
@@ -227,7 +228,19 @@ foreground call, so **Windows desktop, in-app Stop and desktop fresh-thread
 recovery were not exercised and remain an open acceptance gate.** Supervisor
 verification success is reported separately from Desktop acceptance.
 
-## 1c. v1.3.2 coordinator candidate
+## 1c. v1.3.4 release
+
+The v1.3.4 release includes the v1.3.3 worker-concurrency changes and the
+Claude setup, health, executable-discovery, strict-MCP isolation and
+worker-boundary fixes. Internal supervisor, schema, report and evidence
+identifiers are unchanged. Claude Code CLI in WSL has repository fixture
+coverage for registration/setup health, repair, strict launch configuration and
+marked-worker boundaries; the fixtures use disposable files and fake CLIs.
+Interactive Claude CLI and Desktop Code trials were skipped at the operator's
+request, so no live host compatibility, desktop progress/observer, cancellation
+or reattach claim is made from this release.
+
+## 1d. v1.3.2 coordinator candidate
 
 The v1.3.2 candidate continues the interactive foreground workflow and keeps the
 supervisor protocol, state/config schema, report contract and evidence schema

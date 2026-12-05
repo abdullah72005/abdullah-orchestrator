@@ -6,7 +6,7 @@ what each one controls.
 
 | Identifier | Current value | Where it lives | What breaks if you change it |
 |---|---|---|---|
-| **Public product version** | `1.3.2` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
+| **Public product version** | `1.3.4` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
 | **Supervisor protocol version** | `3.1.0` | `SUPERVISOR_VERSION`; pinned in `runtime.supervisor_version` | A pin mismatch refuses to run; saved runs record it and report `supervisor_changed`. |
 | **State schema version** | `3` | `state.json` → `schema_version` | Older state needs an explicit, backup-first `migrate-run`; newer state is refused. |
 | **Config schema version** | `3` | `config.json` → `schema_version` | A newer config schema is refused rather than silently reinterpreted. |
@@ -24,7 +24,7 @@ python3 scripts/orchestrator.py version
 ```json
 {
   "product": "abdullah-orchestrator",
-  "product_version": "1.3.2",
+  "product_version": "1.3.4",
   "supervisor_version": "3.1.0",
   "state_schema_version": 3,
   "config_schema_version": 3,
@@ -68,6 +68,7 @@ schema ordering.
 | **`v1.3`** | **QA remediation: consent, retry budgets, custody, verification proof, transport and reporting** | Release tag and GitHub Release published |
 | `v1.3.1` | Migration route proof, controlling-turn continuity and long-running activity evidence | Public patch release |
 | `v1.3.2` | Reviewer-reset recovery, pre-dispatch evidence admission and identity-bound progress | Public patch release; Desktop acceptance pending |
+| `v1.3.4` | v1.3.3 worker concurrency plus Claude setup health, isolation and recovery fixes | Public release; Claude CLI fixtures cover setup/isolation, interactive Claude and Desktop Code trials skipped |
 | `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
 | `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
 | `v1.2.3` | Bounded Reviewer handoffs and quiet-Implementer observation | Previous release tag and GitHub Release published |
@@ -78,6 +79,16 @@ schema ordering.
 The `v1.3` tag and GitHub Release identify that release; at that tag
 `PRODUCT_VERSION` was `1.3.0`. Tags are never force-moved or deleted. If a release
 must be corrected, publish a new patch tag rather than rewriting an existing one.
+
+## Migrating to 1.3.4
+
+Version `1.3.4` keeps supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. Existing `1.3.2`
+runs stay readable without a configuration rewrite or state migration. The
+release includes the v1.3.3 worker-concurrency changes and the Claude setup,
+health, executable-discovery, strict-MCP and worker-boundary fixes. Claude Code
+CLI in WSL has repository fixture coverage; interactive Claude CLI and Desktop
+Code trials were skipped, so those remain unverified.
 
 ## Migrating to 1.3.2
 

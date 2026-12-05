@@ -1,5 +1,29 @@
 # Model and workflow configuration
 
+## Candidate helper dispatch
+
+For substantial separable work, an approved batch can declare two to five
+independent read-only `helper_slices` with disjoint checkout-relative scopes,
+deliverables and acceptance references. The supervisor validates those scopes
+and dispatches the helpers on that role's pinned route. A null, missing, or
+invalid declaration stays solo; acceptance items alone do not trigger fan-out.
+Legacy saved plans remain readable and solo without an amendment. Fixes and
+their tests belong in one assignment; declared dependencies, overlapping
+scopes and conventional source/test pairs are rejected. Helper
+slots are separate from writer lanes: they cannot edit, invoke shell commands,
+access external directories, or delegate recursively. Parallel writer batches
+continue to use their existing isolated worktrees and authorized writer limit
+(one by default, at most three when explicitly approved). The lead owns the
+final candidate or review, and supervisor checks run on the integrated candidate.
+The Reviewer must provide coverage evidence for any missing helper slice before
+its review can advance.
+
+The `1.3.4` release's interactive host trials were skipped at the operator's
+request. Claude Code CLI in WSL has repository fixture coverage; interactive
+Claude CLI and Desktop Code trials were skipped. The `1.3.3` helper-dispatch
+evidence remains historical host-compatibility evidence; it is not evidence of a
+new Desktop or Claude Code acceptance run.
+
 All model choices, limits, permissions, and verification policy live in one
 JSON file. This page documents every field, what is actually configurable, and
 which values the supervisor refuses.
@@ -118,8 +142,13 @@ tokens; a missing CLI or unsupported model/effort is a blocker, not a fallback.
   It rejects provider-managed host control
   (`CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`), endpoint/token/helper overrides,
   model/fallback routing keys, malformed/non-object fragments and unreadable
-  files or directories before spawn. Server/MDM-delivered settings that cannot
-  be observed are reported as unverified, not certified. A deliberately
+  files or directories before spawn. A local setting that explicitly sets
+  `permissions.disableBypassPermissionsMode: "disable"` blocks an
+  Architect/Implementer route before the stage because those roles request
+  `bypassPermissions`; the refusal is typed and the supervisor never switches
+  permission mode or route silently. Server/MDM-delivered and account policies
+  that cannot be observed are reported as unverified, not certified, and a
+  runtime refusal is surfaced. A deliberately
   authorized API/local alternate sets `auth` accordingly and uses the
   route-grant path instead.
 - Model IDs are passed through unchanged. Verify them against the installed CLI

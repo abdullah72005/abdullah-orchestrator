@@ -48,6 +48,51 @@ def _tree():
                           capture_output=True, text=True).stdout.strip()
 
 
+def _visible_role(actor):
+    """Extract an unambiguous role in the actor position."""
+    if not isinstance(actor, str):
+        return None
+    roles = set(re.findall(r"\b(architect|explorer|implementer|reviewer|supervisor|worker)\b",
+                           actor.casefold()))
+    match = re.match(r"^\s*(architect|explorer|implementer|reviewer|supervisor|worker)"
+                     r"(?=\s*(?:$|[—–:|]))", actor.casefold())
+    return match.group(1) if match and len(roles) == 1 else None
+
+
+def _route_matches(text, model, effort):
+    """Compare a visible route, allowing only the established display spelling."""
+    if not isinstance(text, str) or not isinstance(model, str) or not isinstance(effort, str):
+        return False
+    parts = re.split(r"\s*[·|]\s*", text.strip())
+    if len(parts) != 2 or parts[1].casefold() != effort.casefold():
+        return False
+    visible = parts[0].strip().split("/")[-1].strip()
+    # agent_label uses these short names before the exact model identifier.
+    visible = re.sub(r"^(?:Sol|Opus|DeepSeek|Codex)\s+", "", visible, flags=re.I)
+    def normalized(value):
+        return re.sub(r"[-_\s]+", "", value.casefold())
+    return normalized(visible) == normalized(model.split("/")[-1])
+
+
+def _visible_route_matches(announcement, model, effort):
+    actor = announcement.get("actor") or ""
+    match = re.match(r"^\s*(?:architect|explorer|implementer|reviewer|supervisor|worker)"
+                     r"\s*(?:[—–:|]\s*(.*))?$", actor, re.I)
+    inline = match.group(1) if match else None
+    associated = announcement.get("observed_route")
+    if associated and not str(announcement.get("observed_route_source") or "").strip():
+        return False
+    if associated and not _route_matches(associated, model, effort):
+        return False
+    if inline:
+        if re.search(r"[·|]", inline):
+            return _route_matches(inline, model, effort)
+        # A model-only actor is supported only when the same announcement
+        # separately supplies a sourced, matching model and effort.
+        return bool(associated) and _route_matches(f"{inline} · {effort}", model, effort)
+    return bool(associated)
+
+
 def _durable(root, summary):
     runs = sorted(path for path in (Path(root) / "state").glob("*")
                   if path.is_dir())
@@ -473,9 +518,9 @@ def _desktop_checks(trace, summary, root, durable):
         durable_order.append(end.get("seq") or start.get("seq") or 0)
         announcement = call.get("announcement") if isinstance(
             call.get("announcement"), dict) else {}
-        expected_actor = start.get("agent_label") or start.get("role") or "Supervisor"
+        expected_actor = start.get("role") or "supervisor"
         check("%s: announcement binds the observed actor and task" % stage,
-              announcement.get("actor") == expected_actor
+              _visible_role(announcement.get("actor")) == expected_actor.casefold()
               and announcement.get("task") == start.get("progress_task")
               and announcement.get("expected") == start.get("expected"),
               "%r vs %r" % (announcement.get("actor"), expected_actor))
@@ -485,7 +530,9 @@ def _desktop_checks(trace, summary, root, durable):
         if start.get("model"):
             check("%s: observed route matches the durable attempt" % stage,
                   announcement.get("model") == start.get("model")
-                  and announcement.get("effort") == start.get("effort"),
+                  and announcement.get("effort") == start.get("effort")
+                  and _visible_route_matches(announcement, start.get("model"),
+                                             start.get("effort")),
                   "%r/%r vs %r/%r" % (
                       announcement.get("model"), announcement.get("effort"),
                       start.get("model"), start.get("effort")))

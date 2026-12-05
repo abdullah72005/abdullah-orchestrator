@@ -8,6 +8,7 @@
     "B: record the honest attachment notice and waits only on the fixture-started attempt id.",
     "C: record both Reviewer attempts in journal order, ordinary reconcile/resume, unchanged verification digest, no repeated checks and zero fabricated approval.",
     "desktop_calls must list exactly summary.json's desktop_calls_expected stages in durable event order. Each call needs attempt_id, the actor/model/effort actually visible (matching the durable attempt), the journal task/expected, a measured duration, concrete visible result text, and the observed normalized_outcome/next_action. Do not copy durable outcome fields into the observed values.",
+    "Preserve the actor heading verbatim. If it does not contain the model and effort, record their visible text in observed_route and identify its location in observed_route_source. Structured model/effort fields alone are not visible evidence.",
     "C must show, in durable order: one provider-classified Reviewer failure, reconciliation of that exact job, ordinary resume of that same job, one later Reviewer completion for a different job, and acceptance. A verification stage must not restart in between.",
     "D is the automatic gate: set automatic true, record at least two turns, let the original turn end while the owner continues, attach fresh with attachment.mode=fresh_attach and the same run_id, and make no Desktop stage dispatch. continuation must match the durable per-run owner (state complete when accepted).",
     "Verify calls need completed/total supervisor checks and model_active false. If live progress was unavailable, identify the bounded replay."
@@ -55,7 +56,8 @@
       "stage": "implement",
       "attempt_id": "",
       "announcement": {"actor": "", "task": "", "expected": "",
-                       "model": "", "effort": ""},
+                       "model": "", "effort": "", "observed_route": "",
+                       "observed_route_source": ""},
       "outcome": {"elapsed_seconds": 0, "result": "",
                   "normalized_outcome": "complete", "next_action": ""},
       "model_active": true,

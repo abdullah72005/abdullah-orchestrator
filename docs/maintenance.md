@@ -46,15 +46,25 @@ For Claude Code, `python3 scripts/install_wsl.py --register-claude` adds a
 user-scoped stdio server through the official CLI:
 `claude mcp add --scope user --transport stdio abdullah-orchestrator -- <python>
 <SKILL>/scripts/orchestrator.py mcp`. It is idempotent for an identical
-registration, repairs a stale user-scoped entry, refuses an entry in another
-scope, distinguishes a missing server from a CLI/config failure, and rolls back
-only its own partial artifact.
-Verify with `claude mcp get abdullah-orchestrator` and `/mcp`. The installer
-writes the foreground setting and per-server `"timeout": 18000000` plus the
-`ABDULLAH_CONFIG` environment with a private `0600` backup, repairs a stale
-user-scoped entry and verifies the effective record twice. A missing CLI or an
-unverifiable write exits non-zero and prints the manual command. Do not set the
-timeout globally for every MCP server.
+registration, preserves user-owned entry environment such as
+`ABDULLAH_STATE_DIR`, repairs a stale user-scoped entry, refuses an entry in
+another scope, distinguishes a missing server from a CLI/config failure, and
+rolls back only its own partial artifact. Native Windows Claude registration is
+refused before any write; run this inside WSL.
+Verify in a fresh session with `/mcp` and inspect
+`claude mcp get abdullah-orchestrator`. The installer writes the foreground
+setting and per-server `"timeout": 18000000` plus the `ABDULLAH_CONFIG`
+environment with a private `0600` backup, and verifies the effective record
+twice. Its verification is a file/endpoint check, not a live connection: a
+reported failed/pending/disabled/auth-required/unknown status with the same
+endpoint is a host connection problem, not a missing registration. A missing
+CLI or an unverifiable write exits non-zero and prints the manual command. Set
+`ABDULLAH_CLAUDE_BIN` to one absolute executable when a WSL login shell omits
+the Claude directory from `PATH`, and keep that value in the MCP entry
+environment (or the controlling CLI environment) for stdio dispatch. Re-run with
+it unset to return to `PATH` discovery; the installer removes the stale managed
+override while preserving user-owned keys. Do not set the timeout globally for
+every MCP server.
 
 Set the per-server tool timeout in `~/.codex/config.toml`; do not set it
 globally for every MCP server:
