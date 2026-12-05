@@ -83,6 +83,144 @@ class HelperStageTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
+    def test_controller_loss_reconciles_helpers_before_lead(self):
+        import os
+        import subprocess
+        import sys
+        import time
+        baseline.fast_route_resolution(self)
+        plan = coordinator.make_plan()
+        plan['batches'][0]['acceptance'] = ['first area', 'second area']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0, authority_epoch=0,
+                          plan_authority={'approved': True})
+        orc.save(self.rundir, self.state)
+        worker = self.root / 'fixture-bin' / 'opencode'
+        markers = self.root / 'loss-markers'
+        markers.mkdir()
+        worker.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+if '--version' in sys.argv:
+    print('1.18.35'); sys.exit(0)
+agent = sys.argv[sys.argv.index('--agent') + 1]
+(pathlib.Path(%r) / (agent + str(os.getpid()))).write_text('started')
+if agent == 'abdullah-explorer': time.sleep(60)
+report = {'contract_version':2, 'status':'complete', 'summary':'lead covered slices',
+          'files':[], 'tests':[], 'evidence':['covered'], 'unknowns':[], 'blocker':''}
+print(json.dumps({'type':'text','sessionID':'ses_loss',
+                  'part':{'type':'text','text':json.dumps(report)}}))
+print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
+                  'part':{'type':'step-finish','reason':'stop'}}))
+""" % str(markers))
+        worker.chmod(0o755)
+        command = ("import os, pathlib, unittest, test_orchestrator as b; "
+                   "b.orc.DEFAULT_STATE=pathlib.Path(os.environ['FIXTURE_RUNS']); "
+                   "b.orc.CONFIG_PATH=pathlib.Path(os.environ['FIXTURE_CONFIG']); "
+                   "os.environ['ABDULLAH_STATE_DIR']=os.environ['FIXTURE_RUNS']; "
+                   "os.environ['ABDULLAH_CONFIG']=os.environ['FIXTURE_CONFIG']; "
+                   "t=unittest.TestCase(); b.fast_route_resolution(t); "
+                   "b.orc.stage_run('test-run00')")
+        env = dict(os.environ)
+        env['PYTHONPATH'] = str(Path(__file__).parent)
+        env['FIXTURE_RUNS'] = str(self.root / 'runs')
+        env['FIXTURE_CONFIG'] = str(self.root / 'config.json')
+        controller = subprocess.Popen([sys.executable, '-c', command], env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: controller.kill() if controller.poll() is None else None)
+        self.addCleanup(controller.stderr.close)
+        limit = time.monotonic() + 35
+        while len(list(markers.iterdir())) < 2 and time.monotonic() < limit:
+            if controller.poll() is not None:
+                self.fail(f'controller exited early: {controller.stderr.read()}')
+            time.sleep(.1)
+        self.assertEqual(len(list(markers.iterdir())), 2)
+        controller.kill()
+        controller.wait(timeout=10)
+        limit = time.monotonic() + 25
+        problems = [1]
+        while problems and time.monotonic() < limit:
+            saved = orc.read_json(self.rundir / 'state.json')
+            problems = orc._reconcile_parallel_lane_processes(self.rundir, saved)
+            if problems: time.sleep(.2)
+        self.assertFalse(problems)
+        result = orc.stage_run('test-run00')
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'verify')
+        self.assertEqual(len([p for p in markers.iterdir()
+                              if p.name.startswith('abdullah-explorer')]), 2)
+        self.assertEqual(len([p for p in markers.iterdir()
+                              if p.name.startswith('abdullah-implementer')]), 1)
+
+    def test_stopped_orphan_helper_recovers_without_redispatch(self):
+        from unittest.mock import patch
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['acceptance'] = ['first', 'second']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0)
+        source = orc.source_snapshot(self.project)
+        binding = orc.content_hash({'role': 'implementer', 'projection': None,
+            'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
+            'batch': 0, 'source': orc.signature(source), 'slices': ['first', 'second']})
+        lanes = {}
+        for index, text in enumerate(batch['acceptance'], 1):
+            name = f'analysis-{index}'
+            slot = self.rundir / 'helpers' / binding / name
+            slot.mkdir(parents=True)
+            lanes[name] = {'status': 'running' if index == 1 else 'complete',
+                           'lane_dir': str(slot), 'slice': text}
+            if index == 1:
+                job_dir = slot / 'jobs' / 'orphan'
+                job_dir.mkdir(parents=True)
+                orc.atomic_json(job_dir / 'dispatch.json', {
+                    'source': source, 'kind': 'implementer', 'role': 'implementer',
+                    'access_mode': 'read_only'})
+                child = copy.deepcopy(self.state)
+                child.update(id='test-run00--analysis-1', parent_run_id='test-run00',
+                             active_job={'id': 'orphan', 'kind': 'implementer',
+                                         'role': 'implementer', 'status': 'running',
+                                         'path': str(job_dir), 'access_mode': 'read_only'})
+                attempt = orc.reserve_stage_attempt(child, lane=name, job_id='orphan')['attempt']
+                attempt.update(dispatched=True, attempt_state='dispatched')
+                orc.save(slot, child)
+            else:
+                report = {'contract_version': 2, 'status': 'complete', 'summary': 'second',
+                          'files': [], 'tests': [], 'evidence': ['second'],
+                          'unknowns': [], 'blocker': ''}
+                orc.atomic_json(slot / 'helper-result.json', {'binding': binding,
+                    'status': 'complete', 'report': report, 'report_sha256': orc.content_hash(report)})
+        self.state['parallel_helpers'] = {'binding': binding, 'role': 'implementer',
+                                          'phase': 'implement', 'lanes': lanes}
+        live = {'stopped': False, 'survivors': [{'pid': 123}],
+                'reasons': ['live'], 'liveness': {'alive': True}}
+        with patch.object(orc, 'inspect_execution', return_value=live), \
+             patch.object(orc, 'call_model', side_effect=AssertionError('duplicate launch')):
+            with self.assertRaisesRegex(RuntimeError, 'custody is unproven'):
+                orc._helper_evidence(self.rundir, self.state, self.cfg,
+                                     self.project, batch, source, None)
+        inspection = {'stopped': True, 'survivors': [], 'reasons': [], 'liveness': {'alive': False}}
+        dispatch_path = Path(lanes['analysis-1']['lane_dir']) / 'jobs' / 'orphan' / 'dispatch.json'
+        orc.atomic_json(dispatch_path, {'source': {}, 'kind': 'implementer',
+                                        'role': 'implementer', 'access_mode': 'read_only'})
+        with patch.object(orc, 'inspect_execution', return_value=inspection), \
+             patch.object(orc, 'recover_finished_dispatch', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, 'source cannot be proven'):
+                orc._helper_evidence(self.rundir, self.state, self.cfg,
+                                     self.project, batch, source, None)
+        orc.atomic_json(dispatch_path, {'source': source, 'kind': 'implementer',
+                                        'role': 'implementer', 'access_mode': 'read_only'})
+        with patch.object(orc, 'inspect_execution', return_value=inspection), \
+             patch.object(orc, 'recover_finished_dispatch', return_value=False), \
+             patch.object(orc, 'call_model', side_effect=AssertionError('duplicate launch')):
+            result = orc._helper_evidence(self.rundir, self.state, self.cfg,
+                                          self.project, batch, source, None)
+        self.assertEqual([item['assignment'] for item in result], ['analysis-2'])
+        child = orc.read_json(Path(lanes['analysis-1']['lane_dir']) / 'state.json')
+        self.assertIsNone(child['active_job'])
+        self.assertEqual(lanes['analysis-1']['status'], 'failed')
+
     def test_recovery_refuses_unattested_completed_helper(self):
         plan = coordinator.make_plan()
         batch = plan['batches'][0]

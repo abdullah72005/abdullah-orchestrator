@@ -27739,6 +27739,45 @@ def _record_permission_blocked(run_dir, state, *, role, assignment, action,
     return record
 
 
+def _recover_stopped_helper(slot, slot_state, source, role, projection):
+    """Close an orphaned read-only attempt only after proving custody and scope."""
+    job = slot_state.get("active_job") or {}
+    job_path = Path(job.get("path") or slot).resolve()
+    if not job_path.is_relative_to(Path(slot).resolve()):
+        raise RuntimeError("Orphan helper job path is outside its execution slot")
+    dispatch = _safe_read(job_path / "dispatch.json")
+    inspection = inspect_execution(job, run_id=slot_state.get("id"), include_run=True)
+    if (not inspection.get("stopped") or not isinstance(dispatch, dict)
+            or job.get("role") != role or job.get("kind") != role
+            or dispatch.get("role") != role or dispatch.get("kind") != role
+            or signature(dispatch.get("source")) != signature(source)
+            or signature(source_snapshot(Path(slot_state["project"]))) != signature(source)
+            or slot_state.get("source_integrity_failure")):
+        raise RuntimeError("Orphan helper custody or source cannot be proven")
+    if role == "implementer" and (job.get("access_mode") != "read_only"
+                                   or dispatch.get("access_mode") != "read_only"):
+        raise RuntimeError("Orphan Implementer helper lacks read-only dispatch evidence")
+    if role == "reviewer" and (projection is None or not packet_binding_matches(
+            job.get("review_packet_binding"), projection)):
+        raise RuntimeError("Orphan Reviewer helper packet binding cannot be proven")
+    if any((job_path / name).exists() for name in ("execution.json", "completion.json", "report.json")):
+        raise RuntimeError("Orphan helper completion evidence needs reconciliation")
+    _, _, attempt = _find_retry_attempt(slot_state, job_id=job.get("id"))
+    if not isinstance(attempt, dict) or not attempt.get("dispatched"):
+        raise RuntimeError("Orphan helper lacks a durable dispatched attempt")
+    record_stage_attempt_outcome(slot_state, attempt, outcome="failed",
+                                 failure_class="transient", reason_code="controller_lost",
+                                 job_id=job.get("id"), stopped=True,
+                                 source_intact=True, budgeted=True,
+                                 attempt_state="incomplete")
+    job.update(status="failed", error="controller_lost", stopped=True)
+    slot_state.setdefault("failed_jobs", []).append(job)
+    slot_state["active_job"] = None
+    slot_state["retry_session"] = None
+    save(slot, slot_state)
+    return {"status": "failed", "error": "controller_lost", "job_id": job.get("id")}
+
+
 def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                      *, role="implementer", projection=None, lead_context=None):
     """Run bounded read-only analysis in supervisor-owned, recoverable slots."""
@@ -27789,8 +27828,18 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
         if not isinstance(outcome, dict) and isinstance(slot_state, dict):
             if slot_state.get("active_job"):
                 if not recover_finished_dispatch(slot, slot_state):
-                    raise RuntimeError(f"Helper {assignment} needs reconciliation before reuse")
+                    slot_state = _safe_read(slot / "state.json") or slot_state
+                    outcome = {"binding": binding, **_recover_stopped_helper(
+                        slot, slot_state, source, role, projection)}
+                    atomic_json(outcome_path, outcome)
                 slot_state = _safe_read(slot / "state.json") or slot_state
+            if not isinstance(outcome, dict):
+                interrupted = [item for item in slot_state.get("failed_jobs") or []
+                               if item.get("error") == "controller_lost"]
+                if interrupted:
+                    outcome = {"binding": binding, "status": "failed",
+                               "error": "controller_lost", "job_id": interrupted[-1].get("id")}
+                    atomic_json(outcome_path, outcome)
             jobs = slot_state.get("completed_jobs") or []
             job = jobs[-1] if jobs else {}
             saved_report = _safe_read(Path(job.get("path") or slot) / "report.json")
