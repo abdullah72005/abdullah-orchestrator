@@ -11,6 +11,30 @@ orc = baseline.orc
 
 
 class HelperDispatchTests(baseline.ControlTests):
+    def test_helper_grant_reuse_does_not_steal_writer_reservation(self):
+        from unittest.mock import patch
+        route = {'provider': 'opencode', 'model': 'provider/model',
+                 'effort': 'high', 'billing': 'api'}
+        route_sha = orc.route_authorization_sha(route)
+        ledger = {'grants': {'grant': {'role': 'implementer', 'route_sha256': route_sha,
+            'reservations': [
+                {'id': 'writer', 'state': 'reserved', 'role': 'implementer',
+                 'route_sha256': route_sha, 'lane': 'analysis-1'},
+                {'id': 'helper', 'state': 'reserved', 'role': 'implementer',
+                 'route_sha256': route_sha, 'lane': 'analysis-1',
+                 'reservation_scope': 'helper'}]}}}
+        with patch.object(orc, 'load_grant_ledger', return_value=ledger):
+            writers = orc._held_lane_reservations(self.rundir, self.state,
+                                                  'implementer', route, scope='writer')
+            helpers = orc._held_lane_reservations(self.rundir, self.state,
+                                                  'implementer', route, scope='helper')
+        self.assertEqual(writers['analysis-1']['id'], 'writer')
+        self.assertEqual(helpers['analysis-1']['id'], 'helper')
+        problem = orc._reservation_expectation_problem(
+            writers['analysis-1'], {'reservation_scope': 'helper'}, self.state,
+            'implementer', route_sha, 0, ledger['grants']['grant'])
+        self.assertIn('reservation scope', problem)
+
     def test_implementer_helper_is_confined_and_writer_remains_writable(self):
         baseline.fast_route_resolution(self)
         worker = self.root / "fixture-bin" / "opencode"

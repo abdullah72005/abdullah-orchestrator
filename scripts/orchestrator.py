@@ -5320,7 +5320,7 @@ def register_route_grant(run_dir, entry, *, cfg=None, deadline=None, cancel=None
 
 def _reservation_metadata(metadata):
     """Bounded, non-secret launch-attempt identity attached to a reservation."""
-    allowed = ("run_id", "batch_index", "lane", "attempt_id", "role_generation",
+    allowed = ("run_id", "batch_index", "lane", "attempt_id", "role_generation", "reservation_scope",
                "job_id")
     return {key: metadata[key] for key in allowed
             if isinstance(metadata, dict) and metadata.get(key) is not None}
@@ -5485,7 +5485,7 @@ def _mark_in_ledger_launched(run_dir, entry, reservation_id, role, route_sha, *,
         return _grant_usage(grant), grant
 
 
-def _held_lane_reservations(run_dir, state, role, route, *, batch_index=None):
+def _held_lane_reservations(run_dir, state, role, route, *, batch_index=None, scope="writer"):
     """Held (reserved, unlaunched) reservations keyed by their admitted lane."""
     if not isinstance(route, dict):
         return {}
@@ -5505,6 +5505,8 @@ def _held_lane_reservations(run_dir, state, role, route, *, batch_index=None):
             if not isinstance(item, dict):
                 continue
             if item.get("state") != "reserved":
+                continue
+            if (item.get("reservation_scope") or "writer") != scope:
                 continue
             if item.get("route_sha256") != sha or item.get("role") != role:
                 continue
@@ -5593,6 +5595,7 @@ def _reservation_expectation_problem(reservation, expectation, state, role, sha,
                 and not str(expected_run).startswith(str(recorded_run) + "--")):
             return "the route reservation belongs to a different run"
     for key, label in (("lane", "lane"), ("attempt_id", "lane attempt"),
+                       ("reservation_scope", "reservation scope"),
                        ("batch_index", "batch")):
         expected = (expectation or {}).get(key)
         if expected is None:
@@ -14786,7 +14789,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                grant_dir=None, expected_source=None, dispatch_evidence=None,
                skill_assignment=None, control_dir=None, assignment=None,
                grant_state_dir=None, grant_reservation_id=None,
-               grant_attempt_id=None, expected_binding=None, access_mode=None):
+               grant_attempt_id=None, expected_binding=None, access_mode=None,
+               grant_scope=None):
     """Persist intent -> spawn -> observe; never replay a completed command.
 
     ``control_dir`` lets an isolated parallel-writer execution slot share the
@@ -14960,6 +14964,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         reservation_expectation = {
             "id": grant_reservation_id, "lane": assignment,
             "attempt_id": grant_attempt_id,
+            "reservation_scope": grant_scope,
             "batch_index": ((state or {}).get("batch_index")
                             if isinstance(state, dict) else None)}
     ownership = ({"run_dir": run_dir, "state": state, "role": role,
@@ -25154,7 +25159,7 @@ def _parallel_transaction_active(state, batch_index):
 
 
 def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_index,
-                                targets=None, role="implementer"):
+                                targets=None, role="implementer", scope="writer"):
     """Consume one run-ledger reservation per admitted lane before any launch.
 
     ``targets`` binds each slot to the exact lane attempt it admits.  A held
@@ -25174,7 +25179,7 @@ def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_inde
         return [], None
     try:
         held = _held_lane_reservations(
-            run_dir, state, role, route, batch_index=batch_index)
+            run_dir, state, role, route, batch_index=batch_index, scope=scope)
     except RuntimeError as exc:
         return [], {
             "kind": "parallel_grant", "role": "implementer",
@@ -25200,7 +25205,7 @@ def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_inde
                 cfg=cfg, deadline=deadline,
                 metadata={"run_id": run_id, "batch_index": batch_index,
                           "lane": lane, "attempt_id": attempt,
-                          "role_generation": generation})
+                          "role_generation": generation, "reservation_scope": scope})
         except (RuntimeError, ValueError) as exc:
             for reserved in reservation_ids:
                 try:
@@ -27901,7 +27906,7 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
     reservations, problem = _reserve_parallel_authority(
         state, run_dir, len(prepared), cfg, deadline, state.get("batch_index", 0),
         targets=[{"writer_id": item[0], "attempt_id": item[3]} for item in prepared],
-        role=role)
+        role=role, scope="helper")
     if problem:
         for assignment, _, _, _ in prepared:
             lanes[assignment]["status"] = "blocked"
@@ -27940,6 +27945,7 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                     expected_source=source, control_dir=run_dir, assignment=assignment,
                     grant_dir=run_dir, grant_state_dir=slot,
                     grant_reservation_id=reservation, grant_attempt_id=attempt_id,
+                    grant_scope="helper",
                     access_mode="read_only" if role == "implementer" else None,
                     dispatch_evidence=projection)
                 payload = {"binding": binding,
