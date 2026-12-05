@@ -6,8 +6,52 @@ import unittest
 
 import test_orchestrator as baseline
 import test_v132_coordinator as coordinator
+import test_v31_worker_routes as worker_routes
 
 orc = baseline.orc
+
+
+class PaidHelperTests(worker_routes.WorkerRouteTests):
+    def test_insufficient_helper_grant_starts_no_worker(self):
+        import os
+        self.write_config(self.api_workers())
+        route = orc.model_route(self.cfg, 'codex', 'implementer', project=self.project)
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['acceptance'] = ['first', 'second']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          model_routes={'implementer': route})
+        self.grant('implementer', route, count=1)
+        os.environ['FAKE_HISTORY'] = str(self.root / 'paid-history')
+        reports = orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
+                                       batch, orc.source_snapshot(self.project), None)
+        self.assertEqual(reports, [])
+        self.assertFalse((self.root / 'paid-history').exists())
+        self.assertEqual({lane['status'] for lane in
+                          self.state['parallel_helpers']['lanes'].values()}, {'blocked'})
+        ledger = orc.load_grant_ledger(self.rundir)
+        grant = ledger['grants']['grant-implementer']
+        self.assertEqual(orc._grant_usage(grant), 0)
+
+    def test_paid_helpers_use_separately_reserved_slots(self):
+        self.write_config(self.api_workers())
+        route = orc.model_route(self.cfg, 'codex', 'implementer', project=self.project)
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['acceptance'] = ['first', 'second']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          model_routes={'implementer': route})
+        self.grant('implementer', route, count=2)
+        reports = orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
+                                       batch, orc.source_snapshot(self.project), None)
+        self.assertEqual(len(reports), 2)
+        ledger = orc.load_grant_ledger(self.rundir)
+        reservations = ledger['grants']['grant-implementer']['reservations']
+        self.assertEqual(len(reservations), 2)
+        self.assertEqual({item['reservation_scope'] for item in reservations}, {'helper'})
+        self.assertEqual({item['state'] for item in reservations}, {'launched'})
 
 
 class HelperDispatchTests(baseline.ControlTests):
