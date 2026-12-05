@@ -14786,7 +14786,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                grant_dir=None, expected_source=None, dispatch_evidence=None,
                skill_assignment=None, control_dir=None, assignment=None,
                grant_state_dir=None, grant_reservation_id=None,
-               grant_attempt_id=None, expected_binding=None):
+               grant_attempt_id=None, expected_binding=None, access_mode=None):
     """Persist intent -> spawn -> observe; never replay a completed command.
 
     ``control_dir`` lets an isolated parallel-writer execution slot share the
@@ -14796,6 +14796,24 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     calls keep the established parent-snapshot behavior.
     """
     control_dir = Path(control_dir) if control_dir is not None else run_dir
+    helper_read_only = access_mode == "read_only"
+    if access_mode not in (None, "read_only"):
+        raise ValueError("Unknown worker access mode")
+    if helper_read_only:
+        if (role != "implementer" or kind != "implementer" or not assignment
+                or not isinstance(state, dict) or not state.get("parent_run_id")
+                or Path(run_dir).resolve() == control_dir.resolve()
+                or not Path(run_dir).resolve().is_relative_to(control_dir.resolve())
+                or state.get("id") == state.get("parent_run_id")):
+            raise ValueError("Read-only Implementer helper requires an isolated supervisor-owned slot")
+        if state.get("active_job") or state.get("retry_session"):
+            raise ValueError("Read-only helper slot must not contain another job or session")
+        parent = _safe_read(control_dir / "state.json")
+        if not isinstance(parent, dict) or parent.get("id") != state.get("parent_run_id"):
+            raise ValueError("Read-only helper slot is not bound to its parent run")
+        if dispatch_evidence is not None:
+            raise ValueError("Implementer helpers cannot receive review evidence")
+    access_role = "explorer" if helper_read_only else role
     if _run_wide_stop_requested(control_dir):
         raise InterruptedError(
             "Run pause/cancel requested before dispatch admission; no worker "
@@ -14811,6 +14829,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     authorization_state = grant_state or state
     pinned = ((authorization_state or {}).get("model_routes") or {}).get(role)
     route = copy.deepcopy(route or pinned or model_route(cfg, host, role, project=project))
+    if helper_read_only and pinned and route_authorization_sha(route) != route_authorization_sha(pinned):
+        raise ValueError("Read-only helper route must match the approved Implementer route")
     fallback_slot = _fallback_authorization_slot(authorization_state, role)
     fallback = authorization_state.get("fallback_authorization") if authorization_state else None
     host_fallback_selected = fallback_slot == "host" and isinstance(fallback, dict)
@@ -14942,12 +14962,13 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                   "stage": kind} if isinstance(state, dict) else None)
     read_projection = None
     worker_root = Path(project)
-    if role in READ_ONLY_PROJECTION_ROLES:
+    projection_source = source_snapshot(project) if helper_read_only else None
+    if access_role in READ_ONLY_PROJECTION_ROLES:
         # A read-only role may only launch through an adapter whose *launched*
         # process stays inside the projection. An adapter that cannot prove
         # that is refused here, before any projection or model child exists.
         adapter_problem = read_only_adapter_boundary_blocker(
-            route.get("provider"), role)
+            route.get("provider"), access_role)
         if adapter_problem:
             raise RuntimeError(
                 "Dispatch not attempted (read adapter boundary): "
@@ -14957,7 +14978,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         # projection outside the checkout instead of claiming a boundary the
         # installed adapter cannot enforce.
         projected = read_only_worker_projection(
-            role, project,
+            access_role, project,
             Path(tempfile.mkdtemp(prefix="abdr-", dir=tempfile.gettempdir())),
             state=state if isinstance(state, dict) else None)
         if not projected.get("ok"):
@@ -14965,6 +14986,11 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 "Dispatch not attempted (read projection): "
                 + (projected.get("blocker") or "projection unavailable"))
         read_projection = projected
+        if helper_read_only:
+            if signature(projection_source) != signature(source_snapshot(project)):
+                shutil.rmtree(projected["root"], ignore_errors=True)
+                raise RuntimeError("Source changed while building helper projection")
+            projected["source_sha256"] = source_write_sha(projection_source)
         worker_root = Path(projected["root"])
     launch = None
     if not strong:
@@ -14992,8 +15018,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             raise RuntimeError(str(exc)) from exc
         dialect = validated.get("dialect")
         if dialect in {"v1", "v2"}:
+            if helper_read_only:
+                validate_worker_profile(access_role, dialect)
             launch = _opencode_launch_context(
-                role, dialect, project,
+                access_role, dialect, project,
                 allow_free=route.get("billing") == "free",
                 deadline=deadline,
                 cancel=cancel_run,
@@ -15148,7 +15176,9 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     jpath = archive / f"{kind}-{job_id}"
     jpath.mkdir(parents=True, exist_ok=False)
     dispatch_snapshot = source_snapshot(project)
-    if expected_source is not None and signature(dispatch_snapshot) != signature(expected_source):
+    if ((helper_read_only and signature(dispatch_snapshot) != signature(projection_source))
+            or (expected_source is not None
+                and signature(dispatch_snapshot) != signature(expected_source))):
         # The candidate changed between evidence construction and the launch
         # boundary. Refuse before a model child exists; nothing is billable.
         if reservation is not None:
@@ -15179,7 +15209,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             "Dispatch not attempted: candidate changed before launch "
             f"(diagnostic: {rejection_path})")
     boundary = None
-    if role == "implementer" and kind == "implementer" and state is not None:
+    if role == "implementer" and kind == "implementer" and state is not None and not helper_read_only:
         # Persist retrievable before-images so the batch delta can be reproduced
         # against the pre-writer worktree rather than inferred from a hash list.
         try:
@@ -15198,6 +15228,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         review_packet = (dispatch_evidence.get("binding")
                          or review_packet_binding(dispatch_evidence))
     atomic_json(jpath / "dispatch.json", {"kind": kind, "role": role, "route": route,
+                                           "access_mode": access_mode,
                                            "role_generation": _role_generation(state, role),
                                            "source": dispatch_snapshot,
                                            "decision_binding": decision_binding,
@@ -15366,7 +15397,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 pass
         raise
     cmd, env, output_format = cli_command(
-        route["provider"] if strong else host, role, route, prompt, jpath, continuation,
+        route["provider"] if strong else host, access_role, route, prompt, jpath, continuation,
         evidence_root=run_dir if role == "architect" else None,
         prepared=launch)
     cmd, executable_problem = bind_exact_executable(cmd, route, preflight)
@@ -15439,7 +15470,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             compaction_error = str(exc)
             break
         cmd, env, output_format = cli_command(
-            route["provider"] if strong else host, role, route, prompt, jpath,
+            route["provider"] if strong else host, access_role, route, prompt, jpath,
             continuation, evidence_root=run_dir if role == "architect" else None,
             prepared=launch)
         cmd, compaction_executable_problem = bind_exact_executable(
@@ -15602,6 +15633,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         save(grant_state_dir, authorization_state)
     stdin_data = prompt if output_format in {"codex", "claude", "antigravity"} else None
     job = {"id": job_id, "kind": kind, "role": role, "route": route, "status": "dispatched",
+           "access_mode": access_mode,
            "attempt": _current_attempt(),
            "role_generation": _role_generation(state, role),
            "path": str(jpath), "created_at": now(), "pid": None,
@@ -15813,7 +15845,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 f"got {contract_version!r}")
         final_snapshot = source_snapshot(project)
         final_checkout_sha = None
-        if role == "implementer" and kind == "implementer":
+        if role == "implementer" and kind == "implementer" and not helper_read_only:
             try:
                 final_checkout_sha = _checkout_content_sha(project)
             except (OSError, subprocess.SubprocessError, ValueError):
@@ -15841,7 +15873,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             "session_id": session_id,
             "checkout_sha256": final_checkout_sha})
         violation = None
-        if kind in READ_ONLY_STAGE_KINDS and integrity["mutated"]:
+        if (kind in READ_ONLY_STAGE_KINDS or helper_read_only) and integrity["mutated"]:
             violation = _read_only_source_violation(
                 dispatch_snapshot, final_snapshot, kind=kind, job_id=job_id)
             atomic_json(jpath / "source-mutation.json", violation.diagnostics)
@@ -15911,7 +15943,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                               sid=job.get("sid"))
                 handled_failure = True
                 raise violation
-            if role == "implementer" and kind == "implementer":
+            if role == "implementer" and kind == "implementer" and not helper_read_only:
                 # Record only after the existing containment gate proves the
                 # writer's execution stopped and no source violation blocks it.
                 _record_batch_delta(run_dir, state, project, job_id, boundary,
@@ -28981,7 +29013,7 @@ def recover_finished_dispatch(run_dir, state):
         completion = read_json(completion_file)
         final_snapshot = completion["final_snapshot"]
         dispatch_record = _safe_read(path / "dispatch.json")
-        if job["kind"] in READ_ONLY_STAGE_KINDS:
+        if job["kind"] in READ_ONLY_STAGE_KINDS or job.get("access_mode") == "read_only":
             if not isinstance(dispatch_record, dict):
                 raise ValueError("read-only dispatch metadata missing")
             dispatch = dispatch_record
