@@ -25150,7 +25150,7 @@ def _parallel_transaction_active(state, batch_index):
 
 
 def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_index,
-                                targets=None):
+                                targets=None, role="implementer"):
     """Consume one run-ledger reservation per admitted lane before any launch.
 
     ``targets`` binds each slot to the exact lane attempt it admits.  A held
@@ -25159,10 +25159,10 @@ def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_inde
     """
     if count <= 0:
         return [], None
-    route = ((state or {}).get("model_routes") or {}).get("implementer")
+    route = ((state or {}).get("model_routes") or {}).get(role)
     if not isinstance(route, dict):
         try:
-            route = model_route(cfg, state.get("host"), "implementer",
+            route = model_route(cfg, state.get("host"), role,
                                 project=Path(state["project"]))
         except (OSError, ValueError, RuntimeError):
             route = None
@@ -25170,7 +25170,7 @@ def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_inde
         return [], None
     try:
         held = _held_lane_reservations(
-            run_dir, state, "implementer", route, batch_index=batch_index)
+            run_dir, state, role, route, batch_index=batch_index)
     except RuntimeError as exc:
         return [], {
             "kind": "parallel_grant", "role": "implementer",
@@ -25180,7 +25180,7 @@ def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_inde
                           "was started."}
     group = uuid.uuid4().hex[:12]
     reservation_ids = []
-    generation = _role_generation(state, "implementer")
+    generation = _role_generation(state, role)
     run_id = (state or {}).get("id")
     for index in range(count):
         target = targets[index] if targets and index < len(targets) else {}
@@ -25191,7 +25191,7 @@ def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_inde
             f"parallel-{batch_index}-{group}-{index + 1}")
         try:
             reserve_route_grant(
-                state, run_dir, "implementer", route,
+                state, run_dir, role, route,
                 reservation_id=reservation_id, job_kind="parallel_writer",
                 cfg=cfg, deadline=deadline,
                 metadata={"run_id": run_id, "batch_index": batch_index,
@@ -25201,7 +25201,7 @@ def _reserve_parallel_authority(state, run_dir, count, cfg, deadline, batch_inde
             for reserved in reservation_ids:
                 try:
                     release_route_grant(
-                        state, run_dir, "implementer", route,
+                        state, run_dir, role, route,
                         "parallel launch never attempted",
                         reservation_id=reserved, cfg=cfg, deadline=deadline)
                 except (RuntimeError, ValueError, GrantLedgerTimeout):
@@ -27050,7 +27050,7 @@ def _review_evidence_attempt_problem(packet, state):
     if not isinstance(state, dict):
         return None
     expected = {
-        "run_id": state.get("id"),
+        "run_id": state.get("parent_run_id") or state.get("id"),
         "batch_index": state.get("batch_index", 0),
         "plan_version": state.get("plan_version"),
         "plan_revision": state.get("plan_revision", 0),
@@ -27740,7 +27740,8 @@ def _record_permission_blocked(run_dir, state, *, role, assignment, action,
     return record
 
 
-def _implementer_helper_evidence(run_dir, state, cfg, project, batch, source, deadline):
+def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
+                     *, role="implementer", projection=None):
     """Run bounded read-only analysis in supervisor-owned, recoverable slots."""
     slices = [str(item).strip() for item in batch.get("acceptance", [])
               if isinstance(item, str) and item.strip()]
@@ -27748,7 +27749,8 @@ def _implementer_helper_evidence(run_dir, state, cfg, project, batch, source, de
     if len(slices) < 2:
         journal_event(run_dir, state, "helper_solo", reason="fewer than two independent acceptance slices")
         return []
-    binding = content_hash({"plan": state.get("plan_version"),
+    binding = content_hash({"role": role, "projection": (projection or {}).get("projection_sha256"),
+                            "plan": state.get("plan_version"),
                             "revision": state.get("plan_revision", 0),
                             "amendment": state.get("amendment_epoch", 0),
                             "batch": state.get("batch_index", 0),
@@ -27779,8 +27781,7 @@ def _implementer_helper_evidence(run_dir, state, cfg, project, batch, source, de
             job = jobs[-1] if jobs else {}
             saved_report = _safe_read(Path(job.get("path") or slot) / "report.json")
             if (job.get("access_mode") == "read_only"
-                    and (job.get("read_projection") or {}).get("source_sha256")
-                    == source_write_sha(source)
+                    and (job.get("read_projection") or {}).get("source_sha256") == source_write_sha(source)
                     and not (job.get("source_integrity") or {}).get("mutated")
                     and isinstance(saved_report, dict)):
                 outcome = {"binding": binding, "status": "complete", "report": saved_report,
@@ -27806,7 +27807,8 @@ def _implementer_helper_evidence(run_dir, state, cfg, project, batch, source, de
     save(run_dir, state)
     reservations, problem = _reserve_parallel_authority(
         state, run_dir, len(prepared), cfg, deadline, state.get("batch_index", 0),
-        targets=[{"writer_id": item[0], "attempt_id": item[3]} for item in prepared])
+        targets=[{"writer_id": item[0], "attempt_id": item[3]} for item in prepared],
+        role=role)
     if problem:
         for assignment, _, _, _ in prepared:
             lanes[assignment]["status"] = "blocked"
@@ -27825,8 +27827,10 @@ def _implementer_helper_evidence(run_dir, state, cfg, project, batch, source, de
                           active_job=None, active_check=None, completed_jobs=[], failed_jobs=[],
                           retry_session=None)
         for key in ("parallel_helpers", "parallel_writers", "checkout_lease", "project_lease",
-                    "fallback_authorization", "worker_fallback_authorization", "review_projection"):
+                    "fallback_authorization", "worker_fallback_authorization"):
             slot_state.pop(key, None)
+        if role != "reviewer":
+            slot_state.pop("review_projection", None)
         save(slot, slot_state)
         def target(slot=slot, slot_state=slot_state, assignment=assignment,
                    slice_text=slice_text, attempt_id=attempt_id, reservation=reservation):
@@ -27835,12 +27839,13 @@ def _implementer_helper_evidence(run_dir, state, cfg, project, batch, source, de
                 context = {"batch": batch, "slice": slice_text,
                            "instruction": "Analyze this slice read-only. Return concrete evidence and unknowns; do not edit or delegate."}
                 report, job = call_model(
-                    slot, slot_state, cfg, "implementer", "implementer",
-                    prompt_request("implementer", context), project, deadline=deadline,
+                    slot, slot_state, cfg, role, role,
+                    prompt_request(role, context), project, deadline=deadline,
                     expected_source=source, control_dir=run_dir, assignment=assignment,
                     grant_dir=run_dir, grant_state_dir=slot,
                     grant_reservation_id=reservation, grant_attempt_id=attempt_id,
-                    access_mode="read_only")
+                    access_mode="read_only" if role == "implementer" else None,
+                    dispatch_evidence=projection)
                 payload = {"binding": binding, "status": "complete", "report": report,
                            "report_sha256": content_hash(report), "job_id": job["id"]}
             except BaseException as exc:
@@ -27849,7 +27854,7 @@ def _implementer_helper_evidence(run_dir, state, cfg, project, batch, source, de
                 _STAGE_CONTEXT.attempt = None
             atomic_json(slot / "helper-result.json", payload)
         journal_event(run_dir, state, "helper_admitted", assignment=assignment,
-                      role="implementer", slice=slice_text, expected="read-only analysis")
+                      role=role, slice=slice_text, expected="read-only analysis")
         thread = threading.Thread(target=target, name=f"helper-{assignment}", daemon=True)
         threads.append(thread)
         thread.start()
@@ -28433,7 +28438,7 @@ def advance(run_dir, state, cfg, deadline=None):
             # attempt is still counted and the loss reaches the Reviewer.
             _record_recovered_writer_attempt(run_dir, state, project, job)
         elif report is None:
-            helper_evidence = _implementer_helper_evidence(
+            helper_evidence = _helper_evidence(
                 run_dir, state, cfg, project, batch, prompt_source, deadline)
             context["helper_evidence"] = _untrusted_block(
                 "read-only helper evidence",
@@ -28614,6 +28619,15 @@ def advance(run_dir, state, cfg, deadline=None):
             report, job = recovered
             state["last_consumed_recovery_job_id"] = job["id"]
         elif report is None:
+            helper_evidence = _helper_evidence(
+                run_dir, state, cfg, project, batch, current, deadline,
+                role="reviewer", projection=projection)
+            context["helper_evidence"] = _untrusted_block(
+                "independent review helper evidence",
+                json.dumps(helper_evidence, ensure_ascii=False)[:30000])
+            context["instruction"] += (
+                " Synthesize the helper evidence, personally cover any missing slices, "
+                "review the whole candidate and issue the sole final verdict.")
             report, job = call_model(run_dir, state, cfg, "reviewer", "reviewer",
                                      prompt_request("reviewer", context), project,
                                      deadline=deadline, expected_source=current,

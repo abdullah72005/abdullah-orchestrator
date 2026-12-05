@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 
 import test_orchestrator as baseline
+import test_v132_coordinator as coordinator
 
 orc = baseline.orc
 
@@ -140,3 +141,48 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
         verification = orc.stage_run('test-run00')
         self.assertTrue(verification['ok'], verification)
         self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'review')
+
+
+class ReviewerHelperStageTests(coordinator.CoordinatorV132Tests):
+    def test_reviewer_helpers_overlap_and_lead_synthesizes(self):
+        from unittest.mock import patch
+        plan = coordinator.make_plan()
+        plan['batches'][0]['acceptance'] = ['first area works', 'second area works']
+        with patch.object(coordinator, 'make_plan', return_value=plan):
+            self.prepare(phase='review')
+        worker = self.root / 'fixture-bin' / 'opencode'
+        log = self.root / 'review-launches'
+        barrier = self.root / 'review-barrier'
+        barrier.mkdir()
+        worker.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+if '--version' in sys.argv:
+    print('1.18.35'); sys.exit(0)
+prompt = sys.argv[-1]
+helper = 'Analyze this slice read-only' in prompt
+with pathlib.Path(%r).open('a') as out:
+    out.write(json.dumps({'helper':helper, 'prompt':prompt}) + '\\n')
+if helper:
+    directory = pathlib.Path(%r)
+    (directory / str(os.getpid())).write_text('started')
+    limit = time.monotonic() + 15
+    while len(list(directory.iterdir())) < 2 and time.monotonic() < limit:
+        time.sleep(.02)
+    if len(list(directory.iterdir())) < 2: sys.exit(2)
+summary = ('review slice evidence ' + str(os.getpid())) if helper else 'whole review'
+report = {'contract_version':2, 'status':'complete', 'summary':summary, 'findings':[],
+          'files':[], 'tests':[], 'evidence':[summary], 'unknowns':[], 'blocker':''}
+print(json.dumps({'type':'text','sessionID':'ses_review',
+                  'part':{'type':'text','text':json.dumps(report)}}))
+print(json.dumps({'type':'step_finish','sessionID':'ses_review',
+                  'part':{'type':'step-finish','reason':'stop'}}))
+""" % (str(log), str(barrier)))
+        worker.chmod(0o755)
+        result = orc.stage_run('test-run00')
+        launches = [json.loads(line) for line in log.read_text().splitlines()]
+        helpers = [item for item in launches if item['helper']]
+        leads = [item for item in launches if not item['helper']]
+        self.assertEqual(len(helpers), 2, result)
+        self.assertEqual(len(leads), 1, result)
+        self.assertGreaterEqual(leads[0]['prompt'].count('review slice evidence'), 2)
+        self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'accept')
