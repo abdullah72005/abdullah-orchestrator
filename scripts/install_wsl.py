@@ -204,24 +204,25 @@ def _normalise_command(text):
 
 
 _DIAGNOSTIC_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+_AUTHORIZATION_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization)\b\s*[:=]\s*"
+    r"(?:(?:bearer|basic|digest|token)\s+)?"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)")
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?i)\b(token|api[_-]?key|secret|password|passwd)"
+    r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b(?:Basic|Digest|Token)\s+[A-Za-z0-9+/=._~-]{8,}")
 
 
 def _redact_embedded_diagnostics(text):
     """Redact credentials inside free-form diagnostics, not only whole URLs."""
-    def redact_url(match):
-        url = match.group(0)
-        trailing = ""
-        while url and url[-1] in ".,;:)]}":
-            trailing = url[-1] + trailing
-            url = url[:-1]
-        return redact_diagnostic(url) + trailing
-
-    text = _DIAGNOSTIC_URL_RE.sub(redact_url, text)
-    text = re.sub(
-        r"(?i)\b(token|api[_-]?key|secret|password|passwd|authorization)"
-        r"(\s*[:=]\s*)[^\s,;]+", r"\1\2<redacted>", text)
-    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer <redacted>",
-                  text)
+    text = _DIAGNOSTIC_URL_RE.sub("<url-redacted>", text)
+    text = _AUTHORIZATION_RE.sub(r"\1: <redacted>", text)
+    text = _BEARER_RE.sub("Bearer <redacted>", text)
+    text = _AUTH_SCHEME_RE.sub("<redacted>", text)
+    text = _CREDENTIAL_KEY_RE.sub(r"\1\2<redacted>", text)
     return text
 
 
@@ -236,13 +237,15 @@ def _safe_diagnostic(value, limit=300):
     try:
         text = _redact_embedded_diagnostics(text)
     except (TypeError, ValueError):
-        pass
+        return "<diagnostic omitted>"
     return text[:limit]
 
 
 _POSITIVE_CLAUDE_STATUS = frozenset({
     "connected", "healthy", "ready", "operational", "reachable", "ok",
 })
+_NEGATIVE_STATUS_SYMBOL_RE = re.compile(r"[\u2716\u2717\u2718\u274c\u26d4\U0001F6AB]")
+_CLAUDE_HEALTH_KEYS = ("status", "health", "connection", "connected")
 
 
 def _claude_health_text(value):
@@ -250,7 +253,8 @@ def _claude_health_text(value):
 
     Negative, uncertain, stale or contradictory diagnostics never prove a
     connection.  The status is matched as a whole phrase rather than by broad
-    substring, so ``Unknown (last known: connected)`` is not connected.
+    substring, so ``Unknown (last known: connected)`` is not connected and a
+    negative status symbol wins over the word "Connected".
     """
     if isinstance(value, bool):
         return "connected" if value else "failed"
@@ -259,6 +263,8 @@ def _claude_health_text(value):
     text = _safe_diagnostic(value, limit=200).casefold()
     if not text:
         return "unknown"
+    if _NEGATIVE_STATUS_SYMBOL_RE.search(text):
+        return "failed"
     if re.search(
             r"\b(?:not|no longer|n't)\s+(?:currently\s+)?"
             r"(?:connected|healthy|ready|running|available|operational|ok)\b",
@@ -292,6 +298,51 @@ def _claude_health_text(value):
     return "unknown"
 
 
+def _claude_status_values(value, server):
+    """All current-status indicators, including conflicting structured fields."""
+    values = []
+    for container in (server, value):
+        if not isinstance(container, dict):
+            continue
+        for key in _CLAUDE_HEALTH_KEYS:
+            if key not in container:
+                continue
+            item = container[key]
+            if isinstance(item, list):
+                values.extend(entry for entry in item
+                              if isinstance(entry, (str, int, float, bool)))
+            elif isinstance(item, (str, int, float, bool)):
+                values.append(item)
+    return values
+
+
+def _combine_claude_status(values, issues):
+    """Combine every reported current status conservatively."""
+    states = [_claude_health_text(value) for value in values]
+    if not states:
+        state = "unknown"
+        detail = None
+    elif "failed" in states:
+        state = "failed"
+        detail = ("conflicting connection status reports"
+                  if len(set(states)) > 1 else
+                  (_safe_diagnostic(values[0])
+                   if isinstance(values[0], str) else None))
+    elif len(set(states)) == 1:
+        state = states[0]
+        detail = (_safe_diagnostic(values[0])
+                  if state != "unknown" and isinstance(values[0], str)
+                  else None)
+    elif set(states) == {"connected"}:
+        state = "connected"
+        detail = None
+    else:
+        state = "unknown"
+        detail = "conflicting connection status reports"
+    return {"state": state, "detail": detail, "issues": issues[:4],
+            "reported": bool(values)}
+
+
 def _claude_issue_list(text, limit=4):
     issues = []
     for line in str(text or "").splitlines():
@@ -303,20 +354,8 @@ def _claude_issue_list(text, limit=4):
     return issues[:limit]
 
 
-def _claude_health(value, server, text):
-    """Connection health is separate from the configured endpoint identity."""
+def _claude_issues(value, text):
     issues = _claude_issue_list(text)
-    status = None
-    if isinstance(server, dict):
-        for key in ("status", "health", "connection", "connected"):
-            if key in server:
-                status = server.get(key)
-                break
-    if status is None and isinstance(value, dict):
-        for key in ("status", "health", "connection", "connected"):
-            if key in value:
-                status = value.get(key)
-                break
     if isinstance(value, dict):
         raw_issues = value.get("issues") or value.get("problems")
         if isinstance(raw_issues, str):
@@ -326,11 +365,13 @@ def _claude_health(value, server, text):
         for key in ("issue", "error", "problem"):
             if isinstance(value.get(key), str):
                 issues.append(_safe_diagnostic(value[key]))
-    state = _claude_health_text(status) if status is not None else "unknown"
-    detail = (_safe_diagnostic(status)
-              if isinstance(status, (str, int, float)) else None)
-    return {"state": state, "detail": detail, "issues": issues[:4],
-            "reported": status is not None}
+    return issues[:4]
+
+
+def _claude_health(value, server, text):
+    """Connection health is separate from the configured endpoint identity."""
+    return _combine_claude_status(
+        _claude_status_values(value, server), _claude_issues(value, text))
 
 
 def parse_claude_mcp_get(output):
@@ -348,20 +389,36 @@ def parse_claude_mcp_get(output):
     except ValueError:
         value = None
     if isinstance(value, dict):
-        server = value.get("mcpServers", {}).get(MCP_SERVER_NAME) or value.get(MCP_SERVER_NAME) \
-            or value.get("server") or value
-        if isinstance(server, dict):
-            command = server.get("command") or server.get("cmd")
-            args = server.get("args") or []
-            try:
-                health = _claude_health(value, server, text)
-            except (AttributeError, TypeError, ValueError, RecursionError):
-                health = {"state": "unknown", "detail": None, "issues": [],
-                          "reported": False}
-            return {"scope": str(server.get("scope") or value.get("scope") or "").lower(),
-                    "transport": str(server.get("type") or server.get("transport") or "stdio").lower(),
-                    "command": command, "args": [str(item) for item in args] if isinstance(args, list) else [],
-                    "health": health}
+        if "mcpServers" in value:
+            servers = value.get("mcpServers")
+            if not isinstance(servers, dict):
+                return None
+            server = servers.get(MCP_SERVER_NAME)
+        else:
+            server = value.get(MCP_SERVER_NAME)
+            if server is None:
+                server = value.get("server")
+            if server is None and ("command" in value or "cmd" in value):
+                server = value
+        if not isinstance(server, dict):
+            return None
+        command = server.get("command") or server.get("cmd")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        args = server.get("args") or []
+        try:
+            health = _claude_health(value, server, text)
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            health = {"state": "unknown", "detail": None, "issues": [],
+                      "reported": False}
+        scope = server.get("scope") or value.get("scope") or ""
+        transport = server.get("type") or server.get("transport") or "stdio"
+        return {"scope": str(scope).lower(),
+                "transport": str(transport).lower(),
+                "command": command,
+                "args": [str(item) for item in args]
+                if isinstance(args, list) else [],
+                "health": health}
     record = {"scope": "", "transport": "", "command": None, "args": [],
               "health": {"state": "unknown", "detail": None, "issues": [],
                          "reported": False}}
@@ -383,16 +440,10 @@ def parse_claude_mcp_get(output):
             record["args"] = _normalise_command(value)
         else:
             status_values.append(value)
-    if not (record["command"] or record["args"] or record["scope"]):
+    if not record["command"]:
         return None
-    reported = bool(status_values)
-    state = _claude_health_text(status_values[-1]) if reported else "unknown"
-    record["health"] = {
-        "state": state,
-        "detail": _safe_diagnostic(status_values[-1]) if reported else None,
-        "issues": _claude_issue_list(text),
-        "reported": reported,
-    }
+    record["health"] = _combine_claude_status(
+        status_values, _claude_issue_list(text))
     return record
 
 
@@ -405,22 +456,27 @@ def inspect_claude_registration(cli, env=None):
     except (OSError, subprocess.SubprocessError) as exc:
         return {"state": "error", "reason": f"CLI invocation failed: {exc.__class__.__name__}"}
     output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    safe_output = _safe_diagnostic(output, limit=400)
     if proc.returncode != 0:
         lowered = output.lower()
         if any(marker in lowered for marker in (
                 "no mcp server", "not found", "no server", "does not exist",
                 "unknown server")):
-            return {"state": "missing", "output": output[:400]}
+            return {"state": "missing", "output": safe_output}
         return {"state": "error",
                 "reason": "claude mcp get failed; this is not proof the server is absent",
-                "returncode": proc.returncode, "output": output[:400]}
-    record = parse_claude_mcp_get(output)
+                "returncode": proc.returncode, "output": safe_output}
+    record = None
+    try:
+        record = parse_claude_mcp_get(output)
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        record = None
     if record is None:
         return {"state": "error",
                 "reason": "claude mcp get returned an unparsable configuration",
-                "output": output[:400]}
+                "output": safe_output}
     return {"state": "present", "record": record,
-            "health": record.get("health"), "output": output[:400]}
+            "health": record.get("health"), "output": safe_output}
 
 
 def _registration_matches(record, python, skill, env=None):
@@ -438,6 +494,24 @@ def _registration_matches(record, python, skill, env=None):
     args = [str(item) for item in record.get("args") or []]
     actual = command + args
     return actual == expected[9:]
+
+
+def claude_health_summary(health):
+    """Fixed installer-facing text; never echo raw host diagnostics."""
+    state = str((health or {}).get("state") or "unknown")
+    base = {
+        "connected": "connected",
+        "failed": "failed",
+        "pending": "pending",
+        "disabled": "disabled",
+        "auth_required": "authentication required",
+        "unknown": "unknown",
+    }.get(state, "unknown")
+    if state != "connected":
+        base += ("; connection details were omitted. Inspect "
+                 "`claude mcp get abdullah-orchestrator` and `/mcp` in a fresh "
+                 "Claude session.")
+    return base
 
 
 def _read_json_object(path, label):
@@ -1891,17 +1965,12 @@ def install(argv=None):
             print("Claude settings backup:", result["backup_settings"])
         health = result.get("health") or {}
         state = health.get("state") or "unknown"
-        print("Claude connection health:", state,
-              ("(" + str(health.get("detail")) + ")")
-              if health.get("detail") else "")
+        print("Claude connection health:", claude_health_summary(health))
         if state != "connected":
             print("Claude configuration was written and verified, but this is "
-                  "not a confirmed host connection. Open a fresh Claude Code "
-                  "session, run /mcp, and inspect any reported issue; a failed "
-                  "or unknown status with the same endpoint is a connection "
-                  "problem, not a missing registration.")
-        for issue in health.get("issues") or []:
-            print("Claude connection issue:", issue)
+                  "not a confirmed host connection. A failed or unknown status "
+                  "with the same endpoint is a connection problem, not a missing "
+                  "registration.")
         print("Manual command (fallback only):", result["snippets"]["manual_command"])
         print("Interactive host environment:", result["snippets"]["shell"])
         print("Foreground host settings snippet (destination "

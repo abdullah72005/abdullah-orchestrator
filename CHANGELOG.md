@@ -11,14 +11,18 @@ Last verified public release remains `1.3.2`; this candidate is not published.
 ### Fixed
 
 - Claude setup reports endpoint configuration and connection health separately.
-  Only an explicit positive current status proves a connection; negative,
-  stale, contradictory or uncertain text such as `Not healthy`,
-  `Unknown (last known: connected)` or `No longer connected` is never reported
-  as connected. Connected, failed, pending, disabled, auth-required and unknown
-  states are not collapsed; a failed connection with the same endpoint still
-  counts as a correctly configured registration. Older CLI output that omits
-  health is reported as unknown, and printed diagnostics are bounded,
-  de-controlled and credential-redacted.
+  Only an explicit trusted positive current status proves a connection; negative
+  indicators (including status symbols), stale/uncertain text, and conflicting
+  current statuses from text or structured fields are never reported as
+  connected. `Not healthy`, `✘ Connected`,
+  `Unknown (last known: connected)`, `No longer connected`, and a
+  `Failed to connect` plus `Health: Connected` conflict are covered. Older CLI
+  output that omits health is unknown, malformed or missing identity is an
+  inspection error rather than proof of absence, and installer-facing output
+  uses a fixed bounded summary instead of raw host diagnostics. Credential-like
+  diagnostic content, malformed URLs and formatted authorization values are
+  redacted or omitted. A failed connection with the same endpoint still counts
+  as a correctly configured registration.
 - Repair preserves user-owned MCP environment such as `ABDULLAH_STATE_DIR`,
   overlays only installer-owned values, and keeps the pre-repair environment
   when the registration CLI replaces the server entry. Re-registering without

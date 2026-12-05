@@ -10,10 +10,12 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import contextlib
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -40,6 +42,9 @@ def save():
     store.write_text(json.dumps(state, indent=2, sort_keys=True))
 
 if args[:2] == ['mcp', 'get']:
+    if mode == 'json_null':
+        print('{"mcpServers": null}')
+        raise SystemExit(0)
     server = state['mcpServers'].get(args[2])
     if mode == 'hide_existing' and args[2] == name:
         server = None
@@ -58,7 +63,7 @@ if args[:2] == ['mcp', 'get']:
             print('  Issue: authentication required for this host')
         elif mode == 'weird_diagnostics':
             print('  Status: Unknown (last known: connected)')
-            print('  Issue: \x1b[31mhttps://user:pass@example.com?token=secret\x07')
+            print('  Issue: https://bad url Authorization: Bearer SYNTHETIC_BEARER_123')
         else:
             print('  Status: Connected')
     print('  Command: ' + server['command'])
@@ -206,6 +211,10 @@ class ClaudeInstallerTests(unittest.TestCase):
             "not connected": "failed",
             "Connected": "connected",
             "\u2713 Connected": "connected",
+            "\u2714 Connected": "connected",
+            "\u2718 Connected": "failed",
+            "\u2717 Connected": "failed",
+            "Token expired": "auth_required",
             "Healthy": "connected",
             "Ready": "connected",
         }
@@ -215,6 +224,71 @@ class ClaudeInstallerTests(unittest.TestCase):
                     "server:\n  Scope: user\n  Status: " + status
                     + "\n  Command: /bin/claude\n")
                 self.assertEqual(parsed["health"]["state"], state)
+
+    def test_conflicting_current_statuses_never_prove_a_connection(self):
+        text = install_wsl.parse_claude_mcp_get(
+            "server:\n  Scope: user\n  Status: Failed to connect\n"
+            "  Health: Connected\n  Command: /bin/claude\n")
+        self.assertEqual(text["health"]["state"], "failed")
+        cases = (
+            ({"status": "Connected", "health": "Failed to connect"}, "failed"),
+            ({"status": "Connected", "health": "Unknown"}, "unknown"),
+            ({"status": ["Connected", "Failed to connect"]}, "failed"),
+            ({"connected": True, "status": "Pending"}, "unknown"),
+            ({"connected": False, "status": "Connected"}, "failed"),
+        )
+        for statuses, state in cases:
+            with self.subTest(statuses=statuses):
+                raw = {"scope": "user", "command": "/bin/claude"}
+                raw.update(statuses)
+                parsed = install_wsl.parse_claude_mcp_get(json.dumps(raw))
+                self.assertEqual(parsed["health"]["state"], state)
+
+    def test_diagnostics_redact_formatted_authorization_and_malformed_urls(self):
+        cases = (
+            "Authorization: Bearer SYNTHETIC_BEARER_123",
+            "authorization = \"Bearer SYNTHETIC_BEARER_123\"",
+            "Proxy-Authorization: BASIC SYNTHETIC_BASIC_123",
+            "https://bad url Authorization: Bearer SYNTHETIC_BEARER_123",
+            "https://user:pass@example.com?token=SYNTHETIC_QUERY_123",
+        )
+        for text in cases:
+            with self.subTest(text=text.split(":", 1)[0]):
+                safe = install_wsl._safe_diagnostic(text)
+                self.assertNotIn("SYNTHETIC_", safe)
+                self.assertNotIn("user:pass", safe)
+                self.assertLessEqual(len(safe), 300)
+                self.assertNotIn("\x1b", safe)
+
+    def test_malformed_json_identity_is_not_treated_as_missing(self):
+        raws = (
+            '{"mcpServers": null}',
+            '{"mcpServers": []}',
+            '{"mcpServers": "server"}',
+            '{"mcpServers": {"abdullah-orchestrator": null}}',
+            '{"mcpServers": {"abdullah-orchestrator": []}}',
+        )
+        for raw in raws:
+            with self.subTest(raw=raw):
+                self.assertIsNone(install_wsl.parse_claude_mcp_get(raw))
+                completed = subprocess.CompletedProcess(
+                    ["claude"], 0, stdout=raw, stderr="")
+                with patch.object(install_wsl.subprocess, "run",
+                                  return_value=completed):
+                    inspected = install_wsl.inspect_claude_registration(
+                        "/bin/claude", env={})
+                self.assertEqual(inspected["state"], "error")
+                self.assertNotIn("missing", inspected["state"])
+
+    def test_malformed_identity_output_never_becomes_a_registration_attempt(self):
+        self.store.parent.mkdir(parents=True, exist_ok=True)
+        self.store.write_text(json.dumps({"mcpServers": {}, "keep": "yes"}))
+        before = self.store.read_bytes()
+        self.env["FAKE_CLAUDE_MODE"] = "json_null"
+        with self.assertRaisesRegex(RuntimeError, "unparsable|without guessing"):
+            self.register()
+        self.assertEqual(self.store.read_bytes(), before)
+        self.assertEqual(self.calls("mcp add"), 0)
 
     def test_weird_diagnostics_are_bounded_sanitized_and_do_not_fail(self):
         self.store.unlink(missing_ok=True)
@@ -226,9 +300,30 @@ class ClaudeInstallerTests(unittest.TestCase):
         rendered = json.dumps(result["health"])
         self.assertNotIn("\\u001b", rendered)
         self.assertNotIn("\\u0007", rendered)
-        self.assertNotIn("pass@", rendered)
-        self.assertNotIn("token=secret", rendered)
+        self.assertNotIn("SYNTHETIC_BEARER", rendered)
+        self.assertNotIn("user:pass", rendered)
         self.assertLessEqual(len(result["health"]["issues"][0]), 300)
+
+    def test_installer_output_uses_a_safe_health_summary(self):
+        home = self.root / "installer-home"
+        home.mkdir()
+        abdullah = self.root / "installer-abdullah/config.json"
+        self.store.unlink(missing_ok=True)
+        self.settings.unlink(missing_ok=True)
+        env = {**self.env, "HOME": str(home),
+               "ABDULLAH_CONFIG": str(abdullah),
+               "PATH": str(self.fake.parent),
+               "FAKE_CLAUDE_MODE": "weird_diagnostics"}
+        stream = io.StringIO()
+        with patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(stream):
+            install_wsl.install(["--register-claude", "--no-claude"])
+        printed = stream.getvalue()
+        self.assertIn("Claude connection health: unknown", printed)
+        self.assertIn("omitted", printed)
+        self.assertNotIn("SYNTHETIC_BEARER", printed)
+        self.assertNotIn("user:pass", printed)
+        self.assertNotIn("Authorization", printed)
 
     def test_repair_preserves_custom_environment_and_cli_replacement(self):
         self.seed({install_wsl.MCP_SERVER_NAME: {
