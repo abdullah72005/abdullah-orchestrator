@@ -25805,10 +25805,8 @@ def run_parallel_batch(run_dir, state, cfg, project, batch, resolved, deadline):
             announced.add(writer_id)
             _record_stage_milestone(
                 run_dir, state,
-                f"writer {writer_id} {status}"
-                + (f": {report.get('summary') or observed.get('error')}"
-                   if report.get("summary") or observed.get("error") else ""),
-                source="worker_reported", assignment=writer_id,
+                f"writer {writer_id} {status}",
+                source="supervisor", assignment=writer_id,
                 next_action="validate and integrate writer output")
             journal_event(run_dir, state, "parallel_lane_observed",
                           assignment=writer_id, status=status)
@@ -25845,11 +25843,8 @@ def run_parallel_batch(run_dir, state, cfg, project, batch, resolved, deadline):
             lane["milestone"] = (outcome.get("report") or {}).get("summary") or status
             _record_stage_milestone(
                 run_dir, state,
-                f"writer {writer_id} {status}"
-                + (f": {(outcome.get('report') or {}).get('summary') or outcome.get('error')}"
-                   if (outcome.get('report') or {}).get("summary")
-                   or outcome.get("error") else ""),
-                source="worker_reported", assignment=writer_id,
+                f"writer {writer_id} {status}",
+                source="supervisor", assignment=writer_id,
                 next_action="validate and integrate writer output")
     # A lane worker writes its durable result from a separate thread; collect
     # the in-memory holder for the lanes that produced it directly.
@@ -27761,7 +27756,8 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                 (lane or {}).get("status") in {"starting", "running", "uncertain"}
                 for lane in (group.get("lanes") or {}).values()):
             raise RuntimeError("Prior helper custody must be reconciled before replacing its scope")
-        group = {"binding": binding, "lanes": {}, "started_at": now()}
+        group = {"binding": binding, "role": role, "phase": state.get("phase"),
+                 "lanes": {}, "started_at": now()}
         state["parallel_helpers"] = group
     lanes = group["lanes"]
     prepared = []
@@ -27780,8 +27776,12 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
             jobs = slot_state.get("completed_jobs") or []
             job = jobs[-1] if jobs else {}
             saved_report = _safe_read(Path(job.get("path") or slot) / "report.json")
-            if (job.get("access_mode") == "read_only"
-                    and (job.get("read_projection") or {}).get("source_sha256") == source_write_sha(source)
+            valid_dispatch = (job.get("access_mode") == "read_only"
+                              and (job.get("read_projection") or {}).get("source_sha256")
+                              == source_write_sha(source)) if role == "implementer" else (
+                                  job.get("role") == "reviewer" and projection is not None
+                                  and packet_binding_matches(job.get("review_packet_binding"), projection))
+            if (valid_dispatch
                     and not (job.get("source_integrity") or {}).get("mutated")
                     and isinstance(saved_report, dict)):
                 outcome = {"binding": binding, "status": "complete", "report": saved_report,
@@ -27855,11 +27855,30 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
             atomic_json(slot / "helper-result.json", payload)
         journal_event(run_dir, state, "helper_admitted", assignment=assignment,
                       role=role, slice=slice_text, expected="read-only analysis")
+        _record_stage_milestone(run_dir, state, f"{role} helper {assignment} admitted",
+                                assignment=assignment, next_action="collect helper evidence")
         thread = threading.Thread(target=target, name=f"helper-{assignment}", daemon=True)
         threads.append(thread)
+        lanes[assignment]["status"] = "running"
+        save(run_dir, state)
         thread.start()
-    for thread in threads:
-        thread.join()
+    observed = set()
+    while any(thread.is_alive() for thread in threads):
+        for assignment, _, slot, _ in prepared:
+            if assignment in observed:
+                continue
+            result = _safe_read(slot / "helper-result.json")
+            if isinstance(result, dict) and result.get("binding") == binding:
+                status = result.get("status", "failed")
+                observed.add(assignment)
+                lanes[assignment]["status"] = status
+                lanes[assignment]["elapsed_seconds"] = round(time.monotonic() - started, 2)
+                save(run_dir, state)
+                _record_stage_milestone(
+                    run_dir, state, f"{role} helper {assignment} {status}",
+                    assignment=assignment, next_action="synthesize helper evidence")
+        for thread in threads:
+            thread.join(timeout=0.2)
     problems = _reconcile_parallel_lane_processes(run_dir, state)
     if problems:
         save(run_dir, state)
@@ -27873,6 +27892,10 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
         lane["status"] = result.get("status", "failed")
         journal_event(run_dir, state, "helper_finished", assignment=assignment,
                       status=lane["status"], elapsed_seconds=round(time.monotonic() - started, 2))
+        if assignment not in observed:
+            _record_stage_milestone(run_dir, state,
+                                    f"{role} helper {assignment} {lane['status']}",
+                                    assignment=assignment, next_action="synthesize helper evidence")
     for assignment, lane in sorted(lanes.items()):
         result = _safe_read(Path(lane["lane_dir"]) / "helper-result.json") or {}
         report = result.get("report")
@@ -35939,6 +35962,9 @@ def _worker_event_age(value, *, now=None):
 def _progress_assignments(state, limit=3):
     """Bounded per-writer view for a parallel implementation stage."""
     parallel = state.get("parallel_writers") if isinstance(state, dict) else None
+    helpers = state.get("parallel_helpers") if isinstance(state, dict) else None
+    if isinstance(helpers, dict) and helpers.get("phase") == state.get("phase"):
+        parallel = helpers
     lanes = (parallel or {}).get("lanes") if isinstance(parallel, dict) else None
     if not isinstance(lanes, dict):
         return []
@@ -35949,7 +35975,7 @@ def _progress_assignments(state, limit=3):
         view.append({
             "assignment": _safe_progress_text(writer_id, 40),
             "status": _safe_progress_text(lane.get("status"), 24),
-            "goal": _safe_progress_text(lane.get("goal"), 100),
+            "goal": _safe_progress_text(lane.get("goal") or lane.get("slice"), 100),
             "milestone": _safe_progress_text(lane.get("milestone"), 120),
             "next_action": _safe_progress_text(lane.get("next_action"), 80),
             "elapsed_seconds": lane.get("elapsed_seconds"),

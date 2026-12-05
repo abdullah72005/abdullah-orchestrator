@@ -138,6 +138,15 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
                          ['complete', 'complete'])
         self.assertTrue(all((Path(item['lane_dir']) / 'intent.json').is_file()
                             for item in saved['parallel_helpers']['lanes'].values()))
+        from unittest.mock import patch
+        saved['phase'] = 'implement'
+        with patch.object(orc, 'call_model', side_effect=AssertionError('duplicate launch')):
+            reused = orc._helper_evidence(self.rundir, saved, self.cfg, self.project,
+                                          plan['batches'][0],
+                                          orc.source_snapshot(self.project), None)
+        self.assertEqual(len(reused), 2)
+        saved['phase'] = 'verify'
+        orc.save(self.rundir, saved)
         verification = orc.stage_run('test-run00')
         self.assertTrue(verification['ok'], verification)
         self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'review')
