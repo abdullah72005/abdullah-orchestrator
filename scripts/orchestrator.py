@@ -330,7 +330,7 @@ CRITICAL_CONTEXT_KEYS = frozenset({
     "batch_index", "instruction", "full_plan_and_evidence",
     "correction", "prior_attempt", "failure", "accepted_batches", "exploration",
     "previous_explorer_findings", "review_evidence", "delta_index",
-    "skills", "helper_evidence", "helper_assignments",
+    "skills", "helper_evidence", "helper_assignments", "helper_assignment",
 })
 MANDATORY_CONTEXT_KEYS = ESSENTIAL_CONTEXT_KEYS | CRITICAL_CONTEXT_KEYS
 # Optional values at or below this size stay inline instead of becoming an
@@ -10099,6 +10099,8 @@ def validate_report(kind, result):
                     raise ValueError("Batch repeat_checks must be boolean or null")
                 if item.get("writers") is not None:
                     _writer_assignment_records(item["writers"])
+                if item.get("helper_slices") is not None:
+                    _helper_plan_records(item)
                 if not isinstance(item["checks"], list) or not item["checks"] or not all(
                     isinstance(c, list) and c and all(isinstance(token, str) for token in c) for c in item["checks"]
                 ):
@@ -11563,8 +11565,24 @@ def _report_schema(kind):
                     }, "required": ["id", "goal", "paths", "components",
                                     "completion_criteria", "role"],
                         "additionalProperties": False}},
+                "helper_slices": {
+                    "type": ["array", "null"],
+                    "description": ("For substantial separable work, provide two to five "
+                                    "independent read-only analysis assignments with disjoint "
+                                    "checkout-relative scopes and acceptance references. "
+                                    "Use null for small or coupled work."),
+                    "items": {"type": "object", "properties": {
+                        "id": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "focus": {"type": "string"},
+                        "deliverable": {"type": "string"},
+                        "acceptance_refs": {"type": "array", "items": {"type": "integer"}},
+                        "depends_on": {"type": "array", "items": {"type": "string"}},
+                    }, "required": ["id", "paths", "focus", "deliverable",
+                                    "acceptance_refs", "depends_on"],
+                        "additionalProperties": False}},
             }, "required": ["title", "goal", "acceptance", "checks", "risk",
-                            "repeat_checks", "writers", "verification_purpose"],
+                            "repeat_checks", "writers", "helper_slices", "verification_purpose"],
                 "additionalProperties": False}},
             "blocker": {"type": "string"},
             "required_exploration": {"type":"object", "properties":{"job_id":{"type":"string"},"scope_satisfied":{"type":"boolean"}}, "required":["job_id","scope_satisfied"], "additionalProperties":False},
@@ -22406,6 +22424,69 @@ def _writer_name(value, label="writer id"):
     return value
 
 
+def _helper_plan_records(batch, project=None):
+    """Admit only explicit independent, batch-grounded read-only scopes."""
+    raw = batch.get("helper_slices") if isinstance(batch, dict) else None
+    if raw is None or raw == []:
+        return []
+    if not isinstance(raw, list) or not 2 <= len(raw) <= 5:
+        raise ValueError("Helper plan requires two to five assignments or null")
+    acceptance = batch.get("acceptance") or []
+    records, ids, scopes, subjects = [], set(), [], []
+    for item in raw:
+        if not isinstance(item, dict) or set(item) != {
+                "id", "paths", "focus", "deliverable", "acceptance_refs", "depends_on"}:
+            raise ValueError("Invalid helper assignment fields")
+        name = _writer_name(item.get("id"), "helper id")
+        if name.casefold() in ids:
+            raise ValueError("Duplicate helper assignment id")
+        ids.add(name.casefold())
+        if item.get("depends_on") != []:
+            raise ValueError("Helper assignments must not depend on other assignments")
+        for key in ("focus", "deliverable"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip() or len(value) > 1000:
+                raise ValueError(f"Helper {key} must be a bounded nonempty string")
+        refs = item.get("acceptance_refs")
+        if (not isinstance(refs, list) or not refs
+                or any(isinstance(ref, bool) or not isinstance(ref, int)
+                       or ref < 0 or ref >= len(acceptance) for ref in refs)
+                or len(set(refs)) != len(refs)):
+            raise ValueError("Helper acceptance references must name approved criteria")
+        paths = item.get("paths")
+        if not isinstance(paths, list) or not paths or len(paths) > 10:
+            raise ValueError("Helper scope needs bounded checkout-relative paths")
+        normalized = []
+        for path in paths:
+            if (not isinstance(path, str) or len(path) > 512
+                    or any(char in path for char in "*?[]:")
+                    or any(ord(char) < 32 for char in path)):
+                raise ValueError("Helper scope must use literal paths")
+            value = _writer_relative_path(path, "helper scope").rstrip("/")
+            if project is not None and not (Path(project) / value).resolve().is_relative_to(Path(project).resolve()):
+                raise ValueError("Helper scope resolves outside the checkout")
+            folded = value.casefold()
+            if any(folded == old or folded.startswith(old + "/")
+                   or old.startswith(folded + "/") for old in scopes):
+                raise ValueError("Helper scopes overlap")
+            parts = Path(value).parts
+            stem = Path(value).stem.casefold()
+            is_test = (stem.startswith("test_") or stem.endswith(("_test", ".test", ".spec"))
+                       or any(part.casefold() in {"test", "tests", "__tests__"} for part in parts[:-1]))
+            subject = re.sub(r"(?:_test|\.test|\.spec)$", "", re.sub(r"^test_", "", stem))
+            if subject and any(subject == old_subject and is_test != old_test and name != owner
+                               for old_subject, old_test, owner in subjects):
+                raise ValueError("Helper fix and verification scopes are dependent")
+            subjects.append((subject, is_test, name))
+            scopes.append(folded)
+            normalized.append(value)
+        records.append({"id": name, "paths": normalized,
+                        "focus": item["focus"].strip(),
+                        "deliverable": item["deliverable"].strip(),
+                        "acceptance_refs": list(refs), "depends_on": []})
+    return records
+
+
 def _writer_relative_path(value, label="path"):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Writer {label} must be a nonempty literal path")
@@ -27787,27 +27868,37 @@ def _helper_assignment_view(state, role):
     group = (state or {}).get("parallel_helpers") or {}
     if group.get("role") != role:
         return []
-    return [{"assignment": assignment, "slice": lane.get("slice"),
-             "status": lane.get("status")}
-            for assignment, lane in sorted((group.get("lanes") or {}).items())
-            if isinstance(lane, dict)]
+    view = []
+    for assignment, lane in sorted((group.get("lanes") or {}).items()):
+        if not isinstance(lane, dict):
+            continue
+        item = {"assignment": assignment, "slice": lane.get("slice"),
+                "status": lane.get("status")}
+        for key in ("scope", "deliverable", "acceptance_refs", "coverage_reason"):
+            if key in lane:
+                item[key] = lane[key]
+        view.append(item)
+    return view
 
 
 def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                      *, role="implementer", projection=None, lead_context=None):
     """Run bounded read-only analysis in supervisor-owned, recoverable slots."""
-    slices = [str(item).strip() for item in batch.get("acceptance", [])
-              if isinstance(item, str) and item.strip()]
-    slices = list(dict.fromkeys(slices))[:2]
-    if len(slices) < 2 or any(len(json.dumps(item, ensure_ascii=False)) > 2000 for item in slices):
+    try:
+        records = _helper_plan_records(batch, project=project)
+        reason = "no approved independent helper assignments" if not records else None
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        records = []
+        reason = "invalid helper assignments: " + str(exc)
+    if not records:
         previous = state.get("parallel_helpers")
         if isinstance(previous, dict):
             problems = _reconcile_parallel_lane_processes(
                 run_dir, {"parallel_writers": previous})
             if problems:
                 raise RuntimeError("Helper execution custody is unproven: " + json.dumps(problems))
-        reason = ("fewer than two slices" if len(slices) < 2
-                  else "slice scope exceeds the bounded helper handoff")
+        if isinstance(previous, dict) and previous.get("lanes"):
+            state.setdefault("parallel_helper_history", []).append(copy.deepcopy(previous))
         state["parallel_helpers"] = {"role": role, "phase": state.get("phase"),
                                      "lanes": {}, "solo_reason": reason}
         save(run_dir, state)
@@ -27818,7 +27909,7 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                             "revision": state.get("plan_revision", 0),
                             "amendment": state.get("amendment_epoch", 0),
                             "batch": state.get("batch_index", 0),
-                            "source": signature(source), "slices": slices})
+                            "source": signature(source), "slices": records})
     group = state.get("parallel_helpers")
     if isinstance(group, dict):
         problems = _reconcile_parallel_lane_processes(
@@ -27830,13 +27921,17 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                 (lane or {}).get("status") in {"starting", "running", "uncertain"}
                 for lane in (group.get("lanes") or {}).values()):
             raise RuntimeError("Prior helper custody must be reconciled before replacing its scope")
+        if isinstance(group, dict) and group.get("lanes"):
+            state.setdefault("parallel_helper_history", []).append(copy.deepcopy(group))
         group = {"binding": binding, "role": role, "phase": state.get("phase"),
                  "lanes": {}, "started_at": now()}
         state["parallel_helpers"] = group
     lanes = group["lanes"]
     prepared = []
-    for index, slice_text in enumerate(slices):
-        assignment = f"analysis-{index + 1}"
+    records_by_id = {record["id"]: record for record in records}
+    for record in records:
+        assignment = record["id"]
+        slice_text = record["focus"]
         slot = Path(run_dir) / "helpers" / binding / assignment
         lane = lanes.get(assignment) or {}
         outcome_path = slot / "helper-result.json"
@@ -27900,7 +27995,10 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
         slot.mkdir(parents=True, exist_ok=True)
         attempt_id = uuid.uuid4().hex
         lane = {"status": "starting", "lane_dir": str(slot), "assignment": assignment,
-                "slice": slice_text, "attempt_id": attempt_id, "started_at": now()}
+                "slice": slice_text, "scope": record["paths"],
+                "deliverable": record["deliverable"],
+                "acceptance_refs": record["acceptance_refs"],
+                "attempt_id": attempt_id, "started_at": now()}
         lanes[assignment] = lane
         atomic_json(slot / "intent.json", {"binding": binding, **lane})
         prepared.append((assignment, slice_text, slot, attempt_id))
@@ -27937,6 +28035,7 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
             _STAGE_CONTEXT.attempt = parent_attempt
             try:
                 context = {"batch": batch, "slice": slice_text,
+                           "helper_assignment": records_by_id[assignment],
                            "instruction": "Analyze this slice read-only. Return concrete evidence and unknowns; do not edit or delegate."}
                 if role == "reviewer" and isinstance(lead_context, dict):
                     for key in ("requirements", "verification", "review_evidence", "delta_index", "invariants"):
@@ -27960,7 +28059,8 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                 _STAGE_CONTEXT.attempt = None
             atomic_json(slot / "helper-result.json", payload)
         journal_event(run_dir, state, "helper_admitted", assignment=assignment,
-                      role=role, slice=slice_text, expected="read-only analysis")
+                      role=role, slice=slice_text,
+                      expected=records_by_id[assignment]["deliverable"])
         _record_stage_milestone(run_dir, state, f"{role} helper {assignment} admitted",
                                 assignment=assignment, next_action="collect helper evidence")
         thread = threading.Thread(target=target, name=f"helper-{assignment}", daemon=True)
@@ -28053,8 +28153,14 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                 journal_event(run_dir, state, "helper_evidence_omitted",
                               assignment=assignment, reason=lane["coverage_reason"])
                 continue
-            evidence.append({"assignment": assignment, "slice": lane["slice"],
-                             "report": report})
+            entry = {"assignment": assignment, "slice": lane["slice"], "report": report}
+            if len(json.dumps(evidence + [entry], ensure_ascii=False)) > 27000:
+                lane["status"] = "failed"
+                lane["coverage_reason"] = "aggregate helper evidence exceeds bounded handoff"
+                journal_event(run_dir, state, "helper_evidence_omitted",
+                              assignment=assignment, reason=lane["coverage_reason"])
+                continue
+            evidence.append(entry)
     group["elapsed_seconds"] = round(time.monotonic() - started, 2)
     save(run_dir, state)
     return evidence
@@ -36128,7 +36234,7 @@ def _worker_event_age(value, *, now=None):
     return max(0.0, age), "valid"
 
 
-def _progress_assignments(state, limit=3):
+def _progress_assignments(state, limit=5):
     """Bounded per-writer view for a parallel implementation stage."""
     parallel = state.get("parallel_writers") if isinstance(state, dict) else None
     helpers = state.get("parallel_helpers") if isinstance(state, dict) else None
@@ -36141,14 +36247,18 @@ def _progress_assignments(state, limit=3):
     for writer_id, lane in sorted(lanes.items())[:limit]:
         if not isinstance(lane, dict):
             continue
-        view.append({
+        item = {
             "assignment": _safe_progress_text(writer_id, 40),
             "status": _safe_progress_text(lane.get("status"), 24),
             "goal": _safe_progress_text(lane.get("goal") or lane.get("slice"), 100),
             "milestone": _safe_progress_text(lane.get("milestone"), 120),
             "next_action": _safe_progress_text(lane.get("next_action"), 80),
             "elapsed_seconds": lane.get("elapsed_seconds"),
-        })
+        }
+        if isinstance(helpers, dict) and parallel is helpers:
+            item["role"] = _safe_progress_text(helpers.get("role"), 24)
+            item["expected"] = _safe_progress_text(lane.get("deliverable"), 120)
+        view.append(item)
     return view
 
 

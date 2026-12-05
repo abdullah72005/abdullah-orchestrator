@@ -2,9 +2,14 @@
 
 ## Candidate helper dispatch
 
-For a single-writer Implementer stage or independent Reviewer stage with at
-least two distinct acceptance items, the supervisor attempts two read-only
-analysis helpers on that role's pinned route. Smaller batches stay solo. Helper
+For substantial separable work, an approved batch can declare two to five
+independent read-only `helper_slices` with disjoint checkout-relative scopes,
+deliverables and acceptance references. The supervisor validates those scopes
+and dispatches the helpers on that role's pinned route. A null, missing, or
+invalid declaration stays solo; acceptance items alone do not trigger fan-out.
+Legacy saved plans remain readable and solo without an amendment. Fixes and
+their tests belong in one assignment; declared dependencies, overlapping
+scopes and conventional source/test pairs are rejected. Helper
 slots are separate from writer lanes: they cannot edit, invoke shell commands,
 access external directories, or delegate recursively. Parallel writer batches
 continue to use their existing isolated worktrees and authorized writer limit

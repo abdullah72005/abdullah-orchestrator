@@ -6,8 +6,8 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [1.3.3] — candidate
 
-- Substantial Implementer and independent Reviewer stages can dispatch two
-  supervisor-owned read-only analysis helpers. The lead retains the final
+- Substantial, explicitly separable Implementer and independent Reviewer stages
+  can dispatch two to five supervisor-owned read-only analysis helpers. The lead retains the final
   candidate or verdict, and the supervisor verifies the candidate.
 - Helper dispatch uses the role's route and a confined read-only projection;
   writer permissions and the existing authorized writer ceiling remain separate.

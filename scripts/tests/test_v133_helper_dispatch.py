@@ -11,6 +11,80 @@ import test_v31_worker_routes as worker_routes
 orc = baseline.orc
 
 
+def helper_slices(count, focuses=None):
+    return [{'id': f'analysis-{i}', 'paths': [f'component_{i}/'],
+             'focus': focuses[i - 1] if focuses is not None else f'Inspect component {i}',
+             'deliverable': f'Evidence for component {i}',
+             'acceptance_refs': [i - 1 if focuses is not None else 0], 'depends_on': []}
+            for i in range(1, count + 1)]
+
+
+def install_solo_worker(test):
+    worker = test.root / 'fixture-bin' / 'opencode'
+    log = test.root / 'solo-launches'
+    worker.write_text("""#!/usr/bin/env python3
+import json, pathlib, sys
+if '--version' in sys.argv:
+    print('1.18.35'); sys.exit(0)
+agent = sys.argv[sys.argv.index('--agent') + 1]
+with pathlib.Path(%r).open('a') as out: out.write(agent + '\\n')
+report = {'contract_version':2, 'status':'complete', 'summary':'solo complete',
+          'files':[], 'tests':[], 'evidence':['inspected'], 'unknowns':[],
+          'findings':[], 'blocker':''}
+print(json.dumps({'type':'text','sessionID':'ses_solo',
+                  'part':{'type':'text','text':json.dumps(report)}}))
+print(json.dumps({'type':'step_finish','sessionID':'ses_solo',
+                  'part':{'type':'step-finish','reason':'stop'}}))
+""" % str(log))
+    worker.chmod(0o755)
+    return log
+
+
+class HelperPlanTests(unittest.TestCase):
+    def test_generated_plan_schema_and_validated_assignments(self):
+        batch_schema = orc.schema('plan')['properties']['batches']['items']
+        self.assertIn('helper_slices', batch_schema['properties'])
+        self.assertIn('helper_slices', batch_schema['required'])
+        self.assertIn('helper_slices', orc.report_prompt('plan', {'goal': 'test'}))
+        plan = coordinator.make_plan()
+        plan['batches'][0]['helper_slices'] = helper_slices(5)
+        orc.validate_report('plan', plan)
+        self.assertEqual(len(orc._helper_plan_records(plan['batches'][0])), 5)
+
+    def test_duplicate_overlapping_dependent_and_unbound_slices_are_rejected(self):
+        for mutation in ('duplicate', 'case_duplicate', 'overlap', 'dependent', 'fix_test',
+                         'unbound', 'glob', 'nul', 'drive', 'empty', 'six'):
+            plan = coordinator.make_plan()
+            batch = plan['batches'][0]
+            batch['helper_slices'] = helper_slices(6 if mutation == 'six' else 2)
+            if mutation == 'duplicate': batch['helper_slices'][1]['id'] = 'analysis-1'
+            if mutation == 'case_duplicate': batch['helper_slices'][1]['id'] = 'ANALYSIS-1'
+            if mutation == 'overlap': batch['helper_slices'][1]['paths'] = ['component_1/file.py']
+            if mutation == 'dependent': batch['helper_slices'][1]['depends_on'] = ['analysis-1']
+            if mutation == 'fix_test':
+                batch['helper_slices'][0]['paths'] = ['src/app.py']
+                batch['helper_slices'][1]['paths'] = ['tests/test_app.py']
+            if mutation == 'unbound': batch['helper_slices'][1]['acceptance_refs'] = [99]
+            if mutation == 'glob': batch['helper_slices'][1]['paths'] = ['src/*.py']
+            if mutation == 'nul': batch['helper_slices'][1]['paths'] = ['src/\x00.py']
+            if mutation == 'drive': batch['helper_slices'][1]['paths'] = ['C:/outside.py']
+            if mutation == 'empty': batch['helper_slices'][1]['deliverable'] = ' '
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                orc.validate_report('plan', plan)
+
+    def test_helper_scope_symlink_escape_is_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'project'
+            root.mkdir()
+            (root / 'escape').symlink_to(Path(folder), target_is_directory=True)
+            batch = coordinator.make_plan()['batches'][0]
+            batch['helper_slices'] = helper_slices(2)
+            batch['helper_slices'][0]['paths'] = ['escape/file.py']
+            with self.assertRaisesRegex(ValueError, 'outside the checkout'):
+                orc._helper_plan_records(batch, project=root)
+
+
 class PaidHelperTests(unittest.TestCase):
     setUp = worker_routes.WorkerRouteTests.setUp
     tearDown = worker_routes.WorkerRouteTests.tearDown
@@ -24,6 +98,7 @@ class PaidHelperTests(unittest.TestCase):
         plan = coordinator.make_plan()
         batch = plan['batches'][0]
         batch['acceptance'] = ['first', 'second']
+        batch['helper_slices'] = helper_slices(2, batch['acceptance'])
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           model_routes={'implementer': route})
@@ -40,21 +115,28 @@ class PaidHelperTests(unittest.TestCase):
         self.assertEqual(orc._grant_usage(grant), 0)
 
     def test_paid_helpers_use_separately_reserved_slots(self):
+        self._paid_helpers(2)
+
+    def test_five_paid_helpers_use_five_reserved_slots(self):
+        self._paid_helpers(5)
+
+    def _paid_helpers(self, count):
         self.write_config(self.api_workers())
         route = orc.model_route(self.cfg, 'codex', 'implementer', project=self.project)
         plan = coordinator.make_plan()
         batch = plan['batches'][0]
         batch['acceptance'] = ['first', 'second']
+        batch['helper_slices'] = helper_slices(count)
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           model_routes={'implementer': route})
-        self.grant('implementer', route, count=2)
+        self.grant('implementer', route, count=count)
         reports = orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
                                        batch, orc.source_snapshot(self.project), None)
-        self.assertEqual(len(reports), 2)
+        self.assertEqual(len(reports), count)
         ledger = orc.load_grant_ledger(self.rundir)
         reservations = ledger['grants']['grant-implementer']['reservations']
-        self.assertEqual(len(reservations), 2)
+        self.assertEqual(len(reservations), count)
         self.assertEqual({item['reservation_scope'] for item in reservations}, {'helper'})
         self.assertEqual({item['state'] for item in reservations}, {'launched'})
 
@@ -66,10 +148,12 @@ class HelperDispatchTests(unittest.TestCase):
     def test_helper_evidence_is_never_omitted_by_context_compaction(self):
         context = {'task': 'review', 'helper_evidence': 'x' * 5000,
                    'helper_assignments': [{'assignment': 'analysis-1', 'status': 'complete'}],
+                   'helper_assignment': {'id': 'analysis-1', 'paths': ['src/a.py']},
                    'optional_bulk': 'y' * 15000}
         compact = json.loads(orc._bounded_context(context, 7000))
         self.assertEqual(compact['helper_evidence'], context['helper_evidence'])
         self.assertEqual(compact['helper_assignments'], context['helper_assignments'])
+        self.assertEqual(compact['helper_assignment'], context['helper_assignment'])
         with self.assertRaisesRegex(ValueError, 'Essential handoff'):
             orc._bounded_context(context, 1000)
     def test_helper_grant_reuse_does_not_steal_writer_reservation(self):
@@ -168,17 +252,128 @@ class HelperStageTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
-    def test_oversized_helper_report_requires_lead_coverage(self):
+    def test_normal_planning_stage_persists_helper_assignments(self):
+        from unittest.mock import patch
+        baseline.fast_route_resolution(self)
+        plan = coordinator.make_plan()
+        plan['batches'][0]['helper_slices'] = helper_slices(5)
+        orc.validate_report('plan', plan)
+        with patch.object(orc, 'strong_call', return_value=plan):
+            result = orc.stage_run('test-run00')
+        self.assertTrue(result['ok'], result)
+        saved = orc.read_json(self.rundir / 'state.json')
+        self.assertEqual(saved['plan']['batches'][0]['helper_slices'], helper_slices(5))
+
+    def test_legacy_typo_and_test_stay_solo_without_reservations(self):
+        from unittest.mock import patch
+        baseline.fast_route_resolution(self)
+        plan = coordinator.make_plan()
+        plan['batches'][0]['acceptance'] = ['Fix one typo in app.py',
+                                           'Test the same typo in app.py']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0, authority_epoch=0,
+                          plan_authority={'approved': True})
+        orc.save(self.rundir, self.state)
+        log = install_solo_worker(self)
+        with patch.object(orc, '_reserve_parallel_authority', wraps=orc._reserve_parallel_authority) as reserve:
+            result = orc.stage_run('test-run00')
+        self.assertTrue(result['ok'], result)
+        reserve.assert_not_called()
+        self.assertEqual(log.read_text().splitlines(), ['abdullah-implementer'])
+        saved = orc.read_json(self.rundir / 'state.json')
+        self.assertEqual(saved['phase'], 'verify')
+        self.assertEqual(saved['parallel_helpers']['lanes'], {})
+
+    def test_saved_fix_and_test_assignments_stay_solo(self):
+        from unittest.mock import patch
+        baseline.fast_route_resolution(self)
         plan = coordinator.make_plan()
         batch = plan['batches'][0]
-        batch['acceptance'] = ['first', 'second']
+        batch['acceptance'] = ['Fix one typo in app.py', 'Test the same typo in app.py']
+        batch['helper_slices'] = helper_slices(2, batch['acceptance'])
+        batch['helper_slices'][0]['paths'] = ['src/app.py']
+        batch['helper_slices'][1]['paths'] = ['tests/test_app.py']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0, authority_epoch=0,
+                          plan_authority={'approved': True})
+        orc.save(self.rundir, self.state)
+        log = install_solo_worker(self)
+        with patch.object(orc, '_reserve_parallel_authority', wraps=orc._reserve_parallel_authority) as reserve:
+            result = orc.stage_run('test-run00')
+        self.assertTrue(result['ok'], result)
+        reserve.assert_not_called()
+        self.assertEqual(log.read_text().splitlines(), ['abdullah-implementer'])
+        self.assertIn('dependent', orc.read_json(self.rundir / 'state.json')
+                      ['parallel_helpers']['solo_reason'])
+
+    def test_invalid_saved_assignments_fall_back_before_reservation(self):
+        from unittest.mock import patch
+        batch = coordinator.make_plan()['batches'][0]
+        batch['helper_slices'] = helper_slices(2)
+        batch['helper_slices'][1]['depends_on'] = ['analysis-1']
+        with patch.object(orc, '_reserve_parallel_authority') as reserve:
+            result = orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
+                                          batch, orc.source_snapshot(self.project), None)
+        self.assertEqual(result, [])
+        reserve.assert_not_called()
+        self.assertIn('invalid helper assignments', self.state['parallel_helpers']['solo_reason'])
+
+    def test_unreadable_scope_falls_back_and_preserves_previous_helper_evidence(self):
+        from unittest.mock import patch
+        batch = coordinator.make_plan()['batches'][0]
+        batch['helper_slices'] = helper_slices(2)
+        previous = {'binding': 'old', 'lanes': {'old': {'status': 'complete'}}}
+        self.state['parallel_helpers'] = copy.deepcopy(previous)
+        with patch.object(orc, '_helper_plan_records', side_effect=OSError('unreadable')):
+            result = orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
+                                          batch, orc.source_snapshot(self.project), None)
+        self.assertEqual(result, [])
+        self.assertEqual(self.state['parallel_helper_history'][-1], previous)
+        self.assertIn('unreadable', self.state['parallel_helpers']['solo_reason'])
+
+    def test_five_helper_evidence_overflow_marks_omitted_slices(self):
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['helper_slices'] = helper_slices(5)
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           amendment_epoch=0)
         source = orc.source_snapshot(self.project)
         binding = orc.content_hash({'role': 'implementer', 'projection': None,
             'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
-            'batch': 0, 'source': orc.signature(source), 'slices': ['first', 'second']})
+            'batch': 0, 'source': orc.signature(source), 'slices': orc._helper_plan_records(batch)})
+        lanes = {}
+        for record in orc._helper_plan_records(batch):
+            name = record['id']
+            slot = self.rundir / 'helpers' / binding / name
+            slot.mkdir(parents=True)
+            report = {'status': 'complete', 'summary': 'x' * 7000}
+            orc.atomic_json(slot / 'helper-result.json', {'binding': binding,
+                'status': 'complete', 'report': report, 'report_sha256': orc.content_hash(report)})
+            lanes[name] = {'status': 'complete', 'lane_dir': str(slot), 'slice': record['focus']}
+        self.state['parallel_helpers'] = {'binding': binding, 'role': 'implementer',
+                                          'phase': 'implement', 'lanes': lanes}
+        reports = orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
+                                      batch, source, None)
+        self.assertEqual(len(reports), 3)
+        self.assertEqual(sum(item['status'] == 'failed' for item in lanes.values()), 2)
+        self.assertTrue(all(item.get('coverage_reason') for item in lanes.values()
+                            if item['status'] == 'failed'))
+
+    def test_oversized_helper_report_requires_lead_coverage(self):
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['acceptance'] = ['first', 'second']
+        batch['helper_slices'] = helper_slices(2, batch['acceptance'])
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0)
+        source = orc.source_snapshot(self.project)
+        binding = orc.content_hash({'role': 'implementer', 'projection': None,
+            'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
+            'batch': 0, 'source': orc.signature(source), 'slices': orc._helper_plan_records(batch)})
         lanes = {}
         for index, text in enumerate(batch['acceptance'], 1):
             name = f'analysis-{index}'
@@ -203,6 +398,7 @@ class HelperStageTests(unittest.TestCase):
         baseline.fast_route_resolution(self)
         plan = coordinator.make_plan()
         plan['batches'][0]['acceptance'] = ['first area', 'second area']
+        plan['batches'][0]['helper_slices'] = helper_slices(2, plan['batches'][0]['acceptance'])
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           amendment_epoch=0, authority_epoch=0,
@@ -275,13 +471,14 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
         plan = coordinator.make_plan()
         batch = plan['batches'][0]
         batch['acceptance'] = ['first', 'second']
+        batch['helper_slices'] = helper_slices(2, batch['acceptance'])
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           amendment_epoch=0)
         source = orc.source_snapshot(self.project)
         binding = orc.content_hash({'role': 'implementer', 'projection': None,
             'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
-            'batch': 0, 'source': orc.signature(source), 'slices': ['first', 'second']})
+            'batch': 0, 'source': orc.signature(source), 'slices': orc._helper_plan_records(batch)})
         lanes = {}
         for index, text in enumerate(batch['acceptance'], 1):
             name = f'analysis-{index}'
@@ -343,13 +540,14 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
         plan = coordinator.make_plan()
         batch = plan['batches'][0]
         batch['acceptance'] = ['first', 'second']
+        batch['helper_slices'] = helper_slices(2, batch['acceptance'])
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           amendment_epoch=0)
         source = orc.source_snapshot(self.project)
         binding = orc.content_hash({'role': 'implementer', 'projection': None,
             'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
-            'batch': 0, 'source': orc.signature(source), 'slices': ['first', 'second']})
+            'batch': 0, 'source': orc.signature(source), 'slices': orc._helper_plan_records(batch)})
         slot = self.rundir / 'helpers' / binding / 'analysis-1'
         slot.mkdir(parents=True)
         job_dir = slot / 'jobs' / 'old'
@@ -371,13 +569,14 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
         plan = coordinator.make_plan()
         batch = plan['batches'][0]
         batch['acceptance'] = ['first', 'second']
+        batch['helper_slices'] = helper_slices(2, batch['acceptance'])
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           amendment_epoch=0, automatic_continuation={'enabled': True})
         source = orc.source_snapshot(self.project)
         binding = orc.content_hash({'role': 'implementer', 'projection': None,
             'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
-            'batch': 0, 'source': orc.signature(source), 'slices': ['first', 'second']})
+            'batch': 0, 'source': orc.signature(source), 'slices': orc._helper_plan_records(batch)})
         lanes = {}
         for index, text in enumerate(batch['acceptance'], 1):
             name = f'analysis-{index}'
@@ -414,6 +613,7 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
         baseline.fast_route_resolution(self)
         plan = coordinator.make_plan()
         plan['batches'][0]['acceptance'] = ['first area works', 'second area works']
+        plan['batches'][0]['helper_slices'] = helper_slices(2, plan['batches'][0]['acceptance'])
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           amendment_epoch=0, authority_epoch=0,
@@ -499,6 +699,7 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_timing',
                                  ('serial', ['slice one and slice two'])]:
             plan = coordinator.make_plan()
             plan['batches'][0]['acceptance'] = acceptance
+            plan['batches'][0]['helper_slices'] = helper_slices(2, acceptance) if mode == 'parallel' else None
             self.state.update(status='running', phase='implement', plan=plan,
                               plan_version=orc.content_hash(plan), plan_revision=1,
                               amendment_epoch=0, authority_epoch=0,
@@ -523,6 +724,7 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_timing',
         baseline.fast_route_resolution(self)
         plan = coordinator.make_plan()
         plan['batches'][0]['acceptance'] = ['first area works', 'second area works']
+        plan['batches'][0]['helper_slices'] = helper_slices(2, plan['batches'][0]['acceptance'])
         self.state.update(phase='implement', plan=plan,
                           plan_version=orc.content_hash(plan), plan_revision=1,
                           amendment_epoch=0, authority_epoch=0,
@@ -551,6 +753,9 @@ time.sleep(60)
         snapshot = orc.status_run('test-run00')
         attempt = snapshot['stage_progress']['attempt_id']
         self.assertEqual(len(snapshot['stage_progress']['assignments']), 2)
+        self.assertEqual({item['role'] for item in snapshot['stage_progress']['assignments']},
+                         {'implementer'})
+        self.assertTrue(all(item['expected'] for item in snapshot['stage_progress']['assignments']))
         attached = orc.stage_run('test-run00')
         self.assertTrue(attached['attached'])
         self.assertTrue(attached['pending'])
@@ -576,12 +781,19 @@ time.sleep(60)
         self.assertEqual(reused, [])
 
     def test_two_helpers_overlap_and_lead_receives_their_evidence(self):
+        self._implementer_barrier(2)
+
+    def test_five_helpers_overlap_and_lead_receives_their_evidence(self):
+        self._implementer_barrier(5)
+
+    def _implementer_barrier(self, count):
         import sys
         baseline.fast_route_resolution(self)
         plan = {'contract_version': 2, 'status': 'complete', 'summary': 'plan',
                 'invariants': [], 'blocker': '', 'required_exploration': {},
                 'batches': [{'title': 'substantial', 'goal': 'change two areas',
                              'acceptance': ['first area works', 'second area works'],
+                             'helper_slices': helper_slices(count),
                              'checks': [[sys.executable, '-c', 'pass']],
                              'risk': 'ordinary'}]}
         self.state.update(phase='implement', plan=plan,
@@ -605,10 +817,10 @@ with pathlib.Path(%r).open('a') as out:
 if agent == 'abdullah-explorer':
     directory = pathlib.Path(%r)
     (directory / str(os.getpid())).write_text('started')
-    limit = time.monotonic() + 15
-    while len(list(directory.iterdir())) < 2 and time.monotonic() < limit:
+    limit = time.monotonic() + 35
+    while len(list(directory.iterdir())) < %d and time.monotonic() < limit:
         time.sleep(.02)
-    if len(list(directory.iterdir())) < 2:
+    if len(list(directory.iterdir())) < %d:
         sys.exit(2)
     summary = 'slice evidence ' + str(os.getpid())
 else:
@@ -619,21 +831,21 @@ print(json.dumps({'type':'text','sessionID':'ses_fixture',
                   'part':{'type':'text','text':json.dumps(report)}}))
 print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
                   'part':{'type':'step-finish','reason':'stop'}}))
-""" % (str(log), str(barrier)))
+""" % (str(log), str(barrier), count, count))
         worker.chmod(0o755)
         result = orc.stage_run('test-run00')
         launches = [json.loads(line) for line in log.read_text().splitlines()]
         helpers = [item for item in launches if item['agent'] == 'abdullah-explorer']
         lead = [item for item in launches if item['agent'] == 'abdullah-implementer']
-        self.assertEqual(len(helpers), 2, result)
+        self.assertEqual(len(helpers), count, result)
         self.assertEqual(len(lead), 1, result)
-        self.assertEqual(len(list(barrier.iterdir())), 2)
-        self.assertGreaterEqual(lead[0]['prompt'].count('slice evidence'), 2)
+        self.assertEqual(len(list(barrier.iterdir())), count)
+        self.assertGreaterEqual(lead[0]['prompt'].count('slice evidence'), count)
         saved = orc.read_json(self.rundir / 'state.json')
         self.assertEqual(saved['phase'], 'verify')
         self.assertEqual([item['status'] for item in
                           saved['parallel_helpers']['lanes'].values()],
-                         ['complete', 'complete'])
+                         ['complete'] * count)
         self.assertTrue(all((Path(item['lane_dir']) / 'intent.json').is_file()
                             for item in saved['parallel_helpers']['lanes'].values()))
         from unittest.mock import patch
@@ -647,8 +859,8 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
             recovered = orc._helper_evidence(self.rundir, saved, self.cfg, self.project,
                                              plan['batches'][0],
                                              orc.source_snapshot(self.project), None)
-        self.assertEqual(len(reused), 2)
-        self.assertEqual(len(recovered), 2)
+        self.assertEqual(len(reused), count)
+        self.assertEqual(len(recovered), count)
         saved['phase'] = 'verify'
         orc.save(self.rundir, saved)
         verification = orc.stage_run('test-run00')
@@ -662,6 +874,22 @@ class ReviewerHelperStageTests(unittest.TestCase):
     prepare = coordinator.CoordinatorV132Tests.prepare
     reviewer_report = staticmethod(coordinator.CoordinatorV132Tests.reviewer_report)
     review_stubs = coordinator.CoordinatorV132Tests.review_stubs
+
+    def test_reviewer_typo_batch_with_solo_plan_stays_solo(self):
+        from unittest.mock import patch
+        plan = coordinator.make_plan()
+        plan['batches'][0]['acceptance'] = ['Fix one typo in app.py',
+                                           'Test the same typo in app.py']
+        plan['batches'][0]['helper_slices'] = None
+        with patch.object(coordinator, 'make_plan', return_value=plan):
+            self.prepare(phase='review')
+        log = install_solo_worker(self)
+        with patch.object(orc, '_reserve_parallel_authority', wraps=orc._reserve_parallel_authority) as reserve:
+            result = orc.stage_run('test-run00')
+        self.assertTrue(result['ok'], result)
+        reserve.assert_not_called()
+        self.assertEqual(log.read_text().splitlines(), ['abdullah-reviewer'])
+        self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'accept')
     def test_missing_review_slice_accepts_explicit_lead_coverage(self):
         from unittest.mock import patch
         self.prepare(phase='review')
@@ -699,9 +927,16 @@ class ReviewerHelperStageTests(unittest.TestCase):
         self.assertIn('coverage', saved['pause_reason'].lower())
 
     def test_reviewer_helpers_overlap_and_lead_synthesizes(self):
+        self._reviewer_barrier(2)
+
+    def test_five_reviewer_helpers_overlap_and_lead_synthesizes(self):
+        self._reviewer_barrier(5)
+
+    def _reviewer_barrier(self, count):
         from unittest.mock import patch
         plan = coordinator.make_plan()
         plan['batches'][0]['acceptance'] = ['first area works', 'second area works']
+        plan['batches'][0]['helper_slices'] = helper_slices(count)
         with patch.object(coordinator, 'make_plan', return_value=plan):
             self.prepare(phase='review')
         worker = self.root / 'fixture-bin' / 'opencode'
@@ -719,10 +954,10 @@ with pathlib.Path(%r).open('a') as out:
 if helper:
     directory = pathlib.Path(%r)
     (directory / str(os.getpid())).write_text('started')
-    limit = time.monotonic() + 15
-    while len(list(directory.iterdir())) < 2 and time.monotonic() < limit:
+    limit = time.monotonic() + 35
+    while len(list(directory.iterdir())) < %d and time.monotonic() < limit:
         time.sleep(.02)
-    if len(list(directory.iterdir())) < 2: sys.exit(2)
+    if len(list(directory.iterdir())) < %d: sys.exit(2)
 summary = ('review slice evidence ' + str(os.getpid())) if helper else 'whole review'
 report = {'contract_version':2, 'status':'complete', 'summary':summary, 'findings':[],
           'files':[], 'tests':[], 'evidence':[summary], 'unknowns':[], 'blocker':''}
@@ -730,15 +965,15 @@ print(json.dumps({'type':'text','sessionID':'ses_review',
                   'part':{'type':'text','text':json.dumps(report)}}))
 print(json.dumps({'type':'step_finish','sessionID':'ses_review',
                   'part':{'type':'step-finish','reason':'stop'}}))
-""" % (str(log), str(barrier)))
+""" % (str(log), str(barrier), count, count))
         worker.chmod(0o755)
         result = orc.stage_run('test-run00')
         launches = [json.loads(line) for line in log.read_text().splitlines()]
         helpers = [item for item in launches if item['helper']]
         leads = [item for item in launches if not item['helper']]
-        self.assertEqual(len(helpers), 2, result)
+        self.assertEqual(len(helpers), count, result)
         self.assertEqual(len(leads), 1, result)
-        self.assertGreaterEqual(leads[0]['prompt'].count('review slice evidence'), 2)
+        self.assertGreaterEqual(leads[0]['prompt'].count('review slice evidence'), count)
         saved = orc.read_json(self.rundir / 'state.json')
         self.assertEqual(saved['phase'], 'accept')
         for lane in saved['parallel_helpers']['lanes'].values():
