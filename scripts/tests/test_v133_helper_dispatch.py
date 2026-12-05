@@ -11,7 +11,12 @@ import test_v31_worker_routes as worker_routes
 orc = baseline.orc
 
 
-class PaidHelperTests(worker_routes.WorkerRouteTests):
+class PaidHelperTests(unittest.TestCase):
+    setUp = worker_routes.WorkerRouteTests.setUp
+    tearDown = worker_routes.WorkerRouteTests.tearDown
+    write_config = worker_routes.WorkerRouteTests.write_config
+    api_workers = worker_routes.WorkerRouteTests.api_workers
+    grant = worker_routes.WorkerRouteTests.grant
     def test_insufficient_helper_grant_starts_no_worker(self):
         import os
         self.write_config(self.api_workers())
@@ -54,7 +59,9 @@ class PaidHelperTests(worker_routes.WorkerRouteTests):
         self.assertEqual({item['state'] for item in reservations}, {'launched'})
 
 
-class HelperDispatchTests(baseline.ControlTests):
+class HelperDispatchTests(unittest.TestCase):
+    setUp = baseline.ControlTests.setUp
+    tearDown = baseline.ControlTests.tearDown
     def test_helper_grant_reuse_does_not_steal_writer_reservation(self):
         from unittest.mock import patch
         route = {'provider': 'opencode', 'model': 'provider/model',
@@ -612,7 +619,12 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
         self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'review')
 
 
-class ReviewerHelperStageTests(coordinator.CoordinatorV132Tests):
+class ReviewerHelperStageTests(unittest.TestCase):
+    setUp = coordinator.CoordinatorV132Tests.setUp
+    tearDown = coordinator.CoordinatorV132Tests.tearDown
+    prepare = coordinator.CoordinatorV132Tests.prepare
+    reviewer_report = staticmethod(coordinator.CoordinatorV132Tests.reviewer_report)
+    review_stubs = coordinator.CoordinatorV132Tests.review_stubs
     def test_missing_review_slice_accepts_explicit_lead_coverage(self):
         from unittest.mock import patch
         self.prepare(phase='review')
