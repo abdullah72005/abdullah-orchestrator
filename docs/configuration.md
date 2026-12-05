@@ -1,5 +1,22 @@
 # Model and workflow configuration
 
+## Candidate helper dispatch
+
+For a single-writer Implementer stage or independent Reviewer stage with at
+least two distinct acceptance items, the supervisor attempts two read-only
+analysis helpers on that role's pinned route. Smaller batches stay solo. Helper
+slots are separate from writer lanes: they cannot edit, invoke shell commands,
+access external directories, or delegate recursively. Parallel writer batches
+continue to use their existing isolated worktrees and authorized writer limit
+(one by default, at most three when explicitly approved). The lead owns the
+final candidate or review, and supervisor checks run on the integrated candidate.
+The Reviewer must provide coverage evidence for any missing helper slice before
+its review can advance.
+
+The `1.3.3` candidate's interactive host trials were skipped at the operator's
+request. Existing host-compatibility evidence below remains historical; it is
+not evidence of a new Desktop or Claude Code acceptance run.
+
 All model choices, limits, permissions, and verification policy live in one
 JSON file. This page documents every field, what is actually configurable, and
 which values the supervisor refuses.

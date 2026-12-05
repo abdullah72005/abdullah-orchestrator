@@ -104,9 +104,11 @@ import json, os, pathlib, sys, time
 if '--version' in sys.argv:
     print('1.18.35'); sys.exit(0)
 agent = sys.argv[sys.argv.index('--agent') + 1]
-(pathlib.Path(%r) / (agent + str(os.getpid()))).write_text('started')
-if agent == 'abdullah-explorer': time.sleep(60)
-report = {'contract_version':2, 'status':'complete', 'summary':'lead covered slices',
+prompt = sys.argv[-1]
+(pathlib.Path(%r) / (agent + str(os.getpid()))).write_text(prompt)
+if agent == 'abdullah-explorer' and '"slice": "second area"' in prompt: time.sleep(60)
+summary = 'first helper evidence' if agent == 'abdullah-explorer' else 'lead covered slices'
+report = {'contract_version':2, 'status':'complete', 'summary':summary,
           'files':[], 'tests':[], 'evidence':['covered'], 'unknowns':[], 'blocker':''}
 print(json.dumps({'type':'text','sessionID':'ses_loss',
                   'part':{'type':'text','text':json.dumps(report)}}))
@@ -135,6 +137,9 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
                 self.fail(f'controller exited early: {controller.stderr.read()}')
             time.sleep(.1)
         self.assertEqual(len(list(markers.iterdir())), 2)
+        while not list((self.rundir / 'helpers').rglob('helper-result.json')) and time.monotonic() < limit:
+            time.sleep(.1)
+        self.assertEqual(len(list((self.rundir / 'helpers').rglob('helper-result.json'))), 1)
         controller.kill()
         controller.wait(timeout=10)
         limit = time.monotonic() + 25
@@ -149,8 +154,9 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
         self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'verify')
         self.assertEqual(len([p for p in markers.iterdir()
                               if p.name.startswith('abdullah-explorer')]), 2)
-        self.assertEqual(len([p for p in markers.iterdir()
-                              if p.name.startswith('abdullah-implementer')]), 1)
+        lead = [p for p in markers.iterdir() if p.name.startswith('abdullah-implementer')]
+        self.assertEqual(len(lead), 1)
+        self.assertIn('first helper evidence', lead[0].read_text())
 
     def test_stopped_orphan_helper_recovers_without_redispatch(self):
         from unittest.mock import patch
