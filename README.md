@@ -405,6 +405,11 @@ Full threat model: [docs/security-model.md](docs/security-model.md). Reporting:
 
 ## Project status
 
+The `1.3.3` development candidate adds supervisor-owned read-only analysis
+helpers for separable Implementer and Reviewer work. The lead owns the final
+candidate or verdict; existing writer limits still apply. Interactive Desktop
+and Claude Code host trials were skipped at the operator's request.
+
 > [!IMPORTANT]
 > **Public release v1.3.2.**
 > Codex + OpenCode V2 is the primary route; end-to-end

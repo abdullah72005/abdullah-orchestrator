@@ -4,6 +4,18 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.3] — candidate
+
+- Substantial Implementer and independent Reviewer stages can dispatch two
+  supervisor-owned read-only analysis helpers. The lead retains the final
+  candidate or verdict, and the supervisor verifies the candidate.
+- Helper dispatch uses the role's route and a confined read-only projection;
+  writer permissions and the existing authorized writer ceiling remain separate.
+- Desktop announcement checking accepts a model-only actor when the same
+  announcement supplies a sourced matching model and effort.
+- Interactive host trials were skipped at the operator's request; this candidate
+  is not a published release.
+
 ## [1.3.2] — 2026-12-04
 
 **Release tag `v1.3.2`.** The public product version is `1.3.2`. Internal
