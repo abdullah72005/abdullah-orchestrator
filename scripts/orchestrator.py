@@ -27751,6 +27751,11 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                             "batch": state.get("batch_index", 0),
                             "source": signature(source), "slices": slices})
     group = state.get("parallel_helpers")
+    if isinstance(group, dict):
+        problems = _reconcile_parallel_lane_processes(
+            run_dir, {"parallel_writers": group})
+        if problems:
+            raise RuntimeError("Helper execution custody is unproven: " + json.dumps(problems))
     if not isinstance(group, dict) or group.get("binding") != binding:
         if isinstance(group, dict) and any(
                 (lane or {}).get("status") in {"starting", "running", "uncertain"}
@@ -27791,6 +27796,11 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                 and outcome.get("status") == "complete"
                 and content_hash(outcome.get("report")) == outcome.get("report_sha256")):
             lane.update(status="complete", result=str(outcome_path))
+            lanes[assignment] = lane
+            continue
+        if (isinstance(outcome, dict) and outcome.get("binding") == binding
+                and outcome.get("status") == "failed"):
+            lane.update(status="failed", result=str(outcome_path))
             lanes[assignment] = lane
             continue
         if lane.get("status") in {"starting", "running", "uncertain"}:

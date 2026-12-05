@@ -77,6 +77,60 @@ class HelperStageTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
+    def test_stop_during_helper_fanout_never_launches_lead(self):
+        import sys
+        import threading
+        import time
+        baseline.fast_route_resolution(self)
+        plan = coordinator.make_plan()
+        plan['batches'][0]['acceptance'] = ['first area works', 'second area works']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0, authority_epoch=0,
+                          plan_authority={'approved': True})
+        orc.save(self.rundir, self.state)
+        worker = self.root / 'fixture-bin' / 'opencode'
+        markers = self.root / 'stop-markers'
+        markers.mkdir()
+        worker.write_text("""#!/usr/bin/env python3
+import os, pathlib, sys, time
+if '--version' in sys.argv:
+    print('1.18.35'); sys.exit(0)
+agent = sys.argv[sys.argv.index('--agent') + 1]
+(pathlib.Path(%r) / (agent + str(os.getpid()))).write_text('running')
+time.sleep(60)
+""" % str(markers))
+        worker.chmod(0o755)
+        result = []
+        thread = threading.Thread(target=lambda: result.append(orc.stage_run('test-run00')))
+        thread.start()
+        self.addCleanup(lambda: thread.join(timeout=15))
+        limit = time.monotonic() + 35
+        while len(list(markers.iterdir())) < 2 and time.monotonic() < limit:
+            time.sleep(.1)
+        self.assertEqual(len(list(markers.iterdir())), 2)
+        snapshot = orc.status_run('test-run00')
+        attempt = snapshot['stage_progress']['attempt_id']
+        orc.interrupt_run('test-run00', expected_attempt=attempt)
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(any(path.name.startswith('abdullah-implementer')
+                             for path in markers.iterdir()))
+        stopped = orc.read_json(self.rundir / 'state.json')
+        self.assertNotEqual(stopped['phase'], 'verify')
+        limit = time.monotonic() + 15
+        problems = orc._reconcile_parallel_lane_processes(self.rundir, stopped)
+        while problems and time.monotonic() < limit:
+            time.sleep(.2)
+            problems = orc._reconcile_parallel_lane_processes(self.rundir, stopped)
+        self.assertFalse(problems)
+        from unittest.mock import patch
+        with patch.object(orc, 'call_model', side_effect=AssertionError('duplicate launch')):
+            reused = orc._helper_evidence(self.rundir, stopped, self.cfg, self.project,
+                                          plan['batches'][0],
+                                          orc.source_snapshot(self.project), None)
+        self.assertEqual(reused, [])
+
     def test_two_helpers_overlap_and_lead_receives_their_evidence(self):
         import sys
         baseline.fast_route_resolution(self)
@@ -194,4 +248,11 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_review',
         self.assertEqual(len(helpers), 2, result)
         self.assertEqual(len(leads), 1, result)
         self.assertGreaterEqual(leads[0]['prompt'].count('review slice evidence'), 2)
-        self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'accept')
+        saved = orc.read_json(self.rundir / 'state.json')
+        self.assertEqual(saved['phase'], 'accept')
+        for lane in saved['parallel_helpers']['lanes'].values():
+            slot = orc.read_json(Path(lane['lane_dir']) / 'state.json')
+            job = slot['completed_jobs'][-1]
+            self.assertEqual(job['role'], 'reviewer')
+            self.assertTrue(orc.packet_binding_matches(job['review_packet_binding'],
+                                                       saved['review_projection']))
