@@ -62,6 +62,16 @@ class PaidHelperTests(unittest.TestCase):
 class HelperDispatchTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
+
+    def test_helper_evidence_is_never_omitted_by_context_compaction(self):
+        context = {'task': 'review', 'helper_evidence': 'x' * 5000,
+                   'helper_assignments': [{'assignment': 'analysis-1', 'status': 'complete'}],
+                   'optional_bulk': 'y' * 15000}
+        compact = json.loads(orc._bounded_context(context, 7000))
+        self.assertEqual(compact['helper_evidence'], context['helper_evidence'])
+        self.assertEqual(compact['helper_assignments'], context['helper_assignments'])
+        with self.assertRaisesRegex(ValueError, 'Essential handoff'):
+            orc._bounded_context(context, 1000)
     def test_helper_grant_reuse_does_not_steal_writer_reservation(self):
         from unittest.mock import patch
         route = {'provider': 'opencode', 'model': 'provider/model',
@@ -157,6 +167,33 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_helper',
 class HelperStageTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
+
+    def test_oversized_helper_report_requires_lead_coverage(self):
+        plan = coordinator.make_plan()
+        batch = plan['batches'][0]
+        batch['acceptance'] = ['first', 'second']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0)
+        source = orc.source_snapshot(self.project)
+        binding = orc.content_hash({'role': 'implementer', 'projection': None,
+            'plan': self.state['plan_version'], 'revision': 1, 'amendment': 0,
+            'batch': 0, 'source': orc.signature(source), 'slices': ['first', 'second']})
+        lanes = {}
+        for index, text in enumerate(batch['acceptance'], 1):
+            name = f'analysis-{index}'
+            slot = self.rundir / 'helpers' / binding / name
+            slot.mkdir(parents=True)
+            report = {'status': 'complete', 'summary': 'x' * (31000 if index == 1 else 3)}
+            orc.atomic_json(slot / 'helper-result.json', {'binding': binding,
+                'status': 'complete', 'report': report, 'report_sha256': orc.content_hash(report)})
+            lanes[name] = {'status': 'complete', 'lane_dir': str(slot), 'slice': text}
+        self.state['parallel_helpers'] = {'binding': binding, 'role': 'implementer',
+                                          'phase': 'implement', 'lanes': lanes}
+        reports = orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
+                                      batch, source, None)
+        self.assertEqual([item['assignment'] for item in reports], ['analysis-2'])
+        self.assertEqual(lanes['analysis-1']['status'], 'failed')
 
     def test_controller_loss_reconciles_helpers_before_lead(self):
         import os
