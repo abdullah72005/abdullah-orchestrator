@@ -4,9 +4,12 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [1.3.4] — candidate
+## [1.3.4] — 2026-12-05
 
-Last verified public release remains `1.3.2`; this candidate is not published.
+**Release tag `v1.3.4`.** The public product version is `1.3.4`. Internal
+identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. This release includes
+the v1.3.3 worker-concurrency changes and the v1.3.4 Claude compatibility fixes.
 
 ### Fixed
 
@@ -1273,7 +1276,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.2...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.4...main
+[1.3.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.4
 [1.3.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.2
 [1.3.1]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.1
 [1.3.0]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3

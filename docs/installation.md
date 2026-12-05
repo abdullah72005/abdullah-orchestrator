@@ -1,8 +1,8 @@
 # Installation
 
-This guide installs the last verified public release `v1.3.2`, or checks out the
-unreleased `1.3.4` candidate from a fresh clone. It verifies the installation
-without spending a model call, and shows how to upgrade, roll back and uninstall.
+This guide installs the public `v1.3.4` release from a fresh clone. It verifies
+the installation without spending a model call, and shows how to upgrade, roll
+back and uninstall.
 
 If anything here fails on your platform, treat it as a release blocker rather
 than improvising around it — see [Troubleshooting](troubleshooting.md) for the
@@ -65,15 +65,15 @@ would move work to unexpected API billing.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.3.2          # the latest tagged release
+git checkout v1.3.4          # the latest tagged release
 python3 scripts/install_wsl.py --register-codex
 ```
 
-> **`v1.3.2` is the latest tagged release.**
-> Check out `v1.3.2` for a reproducible tagged install, or `main` for the latest
+> **`v1.3.4` is the latest tagged release.**
+> Check out `v1.3.4` for a reproducible tagged install, or `main` for the latest
 > state. Windows Codex Desktop acceptance is pending. Install the older
-> `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0` tag only when you specifically
-> need that tagged release.
+> `v1.3.2`, `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0` tag only when you
+> specifically need that tagged release.
 
 What the installer does, and does not do:
 
@@ -472,15 +472,15 @@ followed by a preflight. Your config and run state are separate and untouched.
 cd /path/to/abdullah-orchestrator
 git fetch --tags origin
 git status --short                 # stop if you have local changes you care about
-git checkout v1.3.2                # latest tagged release
+git checkout v1.3.4                # latest tagged release
 python3 -m unittest discover -s scripts/tests
 python3 scripts/orchestrator.py doctor --project /absolute/path/to/dev/repo
 ```
 
-Release tags are `v1.0.0`, `v1.2.2`, `v1.2.3`, `v1.2.4`, `v1.3`, `v1.3.1` and `v1.3.2`.
-The [changelog](../CHANGELOG.md#131--2026-12-03) records the current patch,
-its verification limits and earlier releases. `main` may be ahead of the latest
-tag as later documentation or fixes land.
+Release tags are `v1.0.0`, `v1.2.2`, `v1.2.3`, `v1.2.4`, `v1.3`, `v1.3.1`,
+`v1.3.2` and `v1.3.4`. The [changelog](../CHANGELOG.md#134--2026-12-05) records
+the current release, its verification limits and earlier releases. `main` may be
+ahead of the latest tag as later documentation or fixes land.
 
 Finish or migrate active runs before changing versions. `python3
 scripts/orchestrator.py compatibility <RUN>` reports `current`, `legacy`,

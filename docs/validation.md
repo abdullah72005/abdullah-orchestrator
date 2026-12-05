@@ -228,7 +228,19 @@ foreground call, so **Windows desktop, in-app Stop and desktop fresh-thread
 recovery were not exercised and remain an open acceptance gate.** Supervisor
 verification success is reported separately from Desktop acceptance.
 
-## 1c. v1.3.2 coordinator candidate
+## 1c. v1.3.4 release
+
+The v1.3.4 release includes the v1.3.3 worker-concurrency changes and the
+Claude setup, health, executable-discovery, strict-MCP isolation and
+worker-boundary fixes. Internal supervisor, schema, report and evidence
+identifiers are unchanged. Claude Code CLI in WSL has repository fixture
+coverage for registration/setup health, repair, strict launch configuration and
+marked-worker boundaries; the fixtures use disposable files and fake CLIs.
+Interactive Claude CLI and Desktop Code trials were skipped at the operator's
+request, so no live host compatibility, desktop progress/observer, cancellation
+or reattach claim is made from this release.
+
+## 1d. v1.3.2 coordinator candidate
 
 The v1.3.2 candidate continues the interactive foreground workflow and keeps the
 supervisor protocol, state/config schema, report contract and evidence schema

@@ -18,9 +18,11 @@ final candidate or review, and supervisor checks run on the integrated candidate
 The Reviewer must provide coverage evidence for any missing helper slice before
 its review can advance.
 
-The `1.3.4` candidate's interactive host trials were skipped at the operator's
-request. The `1.3.3` helper-dispatch evidence remains historical host-compatibility
-evidence; it is not evidence of a new Desktop or Claude Code acceptance run.
+The `1.3.4` release's interactive host trials were skipped at the operator's
+request. Claude Code CLI in WSL has repository fixture coverage; interactive
+Claude CLI and Desktop Code trials were skipped. The `1.3.3` helper-dispatch
+evidence remains historical host-compatibility evidence; it is not evidence of a
+new Desktop or Claude Code acceptance run.
 
 All model choices, limits, permissions, and verification policy live in one
 JSON file. This page documents every field, what is actually configurable, and
