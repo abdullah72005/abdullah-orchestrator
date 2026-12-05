@@ -405,10 +405,14 @@ Full threat model: [docs/security-model.md](docs/security-model.md). Reporting:
 
 ## Project status
 
-The `1.3.3` development candidate adds supervisor-owned read-only analysis
-helpers for separable Implementer and Reviewer work. The lead owns the final
-candidate or verdict; existing writer limits still apply. Interactive Desktop
-and Claude Code host trials were skipped at the operator's request.
+The `1.3.4` development candidate fixes the confirmed Claude setup and
+isolation defects: connection health is reported separately from endpoint
+configuration, user-owned MCP environment survives repair, one explicit
+`ABDULLAH_CLAUDE_BIN` executable is shared by setup/preflight/dispatch, Claude
+Architect launches use a strict supervisor-generated MCP configuration, and
+marked dispatched workers cannot mutate runs over MCP. The `1.3.3` candidate's
+supervisor-owned read-only analysis helpers remain. Interactive Desktop and
+Claude Code host trials were skipped at the operator's request.
 
 > [!IMPORTANT]
 > **Public release v1.3.2.**

@@ -48,6 +48,7 @@ def redact_diagnostic(value):
 
 SKILL = Path(__file__).resolve().parent.parent
 MCP_SERVER_NAME = "abdullah-orchestrator"
+CLAUDE_BIN_ENV = "ABDULLAH_CLAUDE_BIN"
 FOREGROUND_ENV = {"CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0"}
 RECOMMENDED_SERVER_TIMEOUT_MS = 18_000_000  # 5 hours; >=1000 also raises the idle floor
 # A host communication bound must finish strictly after the supervisor's whole
@@ -65,12 +66,54 @@ ANTIGRAVITY_CANDIDATE_SETTINGS = (
 )
 
 
-def manual_claude_command(python=None, skill=None):
+def native_windows():
+    """True only for a native Windows interpreter, never for WSL/Linux."""
+    return os.name == "nt" or sys.platform.startswith("win")
+
+
+def claude_executable(env=None):
+    """Resolve the one Claude executable the installer, manual command and
+    supervisor share.
+
+    ``ABDULLAH_CLAUDE_BIN`` is the explicit override.  It must be an absolute,
+    executable file; an invalid value is an actionable failure instead of a
+    silent fallback to a different binary.  When unset, ordinary PATH lookup is
+    preserved.
+    """
+    env = os.environ if env is None else env
+    override = (env.get(CLAUDE_BIN_ENV) or "").strip()
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_absolute():
+            raise RuntimeError(
+                f"{CLAUDE_BIN_ENV}={override!r} must be an absolute path to the "
+                "Claude Code executable; relative paths are refused because a "
+                "WSL login shell can resolve them differently.")
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise RuntimeError(
+                f"{CLAUDE_BIN_ENV}={override!r} is not an executable file. "
+                "Point it at the absolute Claude Code binary (for example "
+                "/home/you/.local/bin/claude) or unset it to use PATH.")
+        return str(path)
+    return shutil.which("claude", path=env.get("PATH"))
+
+
+def manual_claude_command(python=None, skill=None, claude=None, env=None):
     python = str(Path(python or sys.executable).resolve())
     skill = Path(skill or SKILL)
-    return ["claude", "mcp", "add", "--scope", "user", "--transport", "stdio",
+    executable = claude or claude_executable(env) or "claude"
+    return [executable, "mcp", "add", "--scope", "user", "--transport", "stdio",
             MCP_SERVER_NAME, "--", python,
             str((skill / "scripts/orchestrator.py").resolve()), "mcp"]
+
+
+def claude_registration_env(config_path=None, env=None):
+    """Installer-owned environment overlaid on the managed Claude entry."""
+    env = os.environ if env is None else env
+    required = {"ABDULLAH_CONFIG": str(effective_config_path(config_path))}
+    if (env.get(CLAUDE_BIN_ENV) or "").strip():
+        required[CLAUDE_BIN_ENV] = claude_executable(env)
+    return required
 
 
 def claude_config_paths():
@@ -88,18 +131,19 @@ def claude_config_paths():
 
 
 def manual_claude_snippets(python=None, skill=None, timeout_ms=None,
-                           config_path=None):
+                           config_path=None, env=None, claude=None):
     """Separate host-settings and user MCP-store snippets; never write them."""
-    command = manual_claude_command(python, skill)
+    command = manual_claude_command(python, skill, claude=claude, env=env)
     entry = supervisor_mcp_entry(python, skill, timeout_ms, config_path)
+    required_env = claude_registration_env(config_path, env)
     server = {
         "type": "stdio",
         "command": entry["command"],
         "args": entry["args"],
         "timeout": entry["timeout"],
-        "env": {"ABDULLAH_CONFIG": str(effective_config_path(config_path))},
+        "env": dict(required_env),
     }
-    add_json = ["claude", "mcp", "add-json", "--scope", "user",
+    add_json = [command[0], "mcp", "add-json", "--scope", "user",
                 MCP_SERVER_NAME, json.dumps(server, separators=(",", ":"))]
     paths = claude_config_paths()
     return {
@@ -126,10 +170,19 @@ def manual_claude_snippets(python=None, skill=None, timeout_ms=None,
             "Preserve unrelated settings and MCP servers; re-running the installer "
             "must be a no-op for an identical registration.",
         ],
-        "verify": ["Run /mcp inside Claude Code and confirm the server is connected.",
-                   "Run `claude mcp get abdullah-orchestrator` to inspect scope/command.",
+        "verify": ["Run /mcp inside a fresh Claude Code session and confirm the "
+                   "server is connected; do not infer a connection from the "
+                   "configuration alone.",
+                   "Run `claude mcp get abdullah-orchestrator` to inspect "
+                   "scope/command and the separately reported connection status; "
+                   "a failed/pending/auth-required status with the same endpoint "
+                   "means the configuration is present but the host did not "
+                   "connect.",
                    f"Confirm the user MCP entry in {paths['mcp_store']} has "
                    f"timeout {entry['timeout']}.",
+                   "If ABDULLAH_CLAUDE_BIN is used, set it in the MCP server "
+                   "entry environment (or the controlling CLI environment) so "
+                   "the stdio supervisor receives the same absolute executable.",
                    "A foreground tool call should not auto-background; Ctrl-C/Esc should "
                    "cancel it and the supervisor should preserve recoverable state."],
         "timeout_bound": entry["timeout_bound"],
@@ -146,8 +199,81 @@ def _normalise_command(text):
         return text.strip().split()
 
 
+def _claude_health_text(value):
+    """Classify one reported connection status; never infer connected from identity."""
+    if isinstance(value, bool):
+        return "connected" if value else "failed"
+    if not isinstance(value, str) or not value.strip():
+        return "unknown"
+    text = value.strip().casefold()
+    if any(marker in text for marker in (
+            "failed", "failure", "error", "unreachable", "not connected",
+            "disconnected", "refused", "denied", "cannot connect",
+            "unable to connect", "timed out", "timeout", "not ready",
+            "not running", "not available")):
+        return "failed"
+    if any(marker in text for marker in (
+            "auth", "login", "credential", "unauthorized", "unauthorised",
+            "forbidden", "token expired", "needs sign")):
+        return "auth_required"
+    if any(marker in text for marker in ("disabled", "inactive", "turned off")):
+        return "disabled"
+    if any(marker in text for marker in (
+            "pending", "connecting", "starting", "initializing", "initialising")):
+        return "pending"
+    if re.search(r"\b(?:connected|healthy|ready|operational|reachable|ok)\b", text):
+        return "connected"
+    return "unknown"
+
+
+def _claude_issue_list(text, limit=4):
+    issues = []
+    for line in (text or "").splitlines():
+        match = re.match(
+            r"\s*(Issue|Issues|Error|Errors|Problem|Warning|Info)\s*:\s*(.+?)\s*$",
+            line, re.IGNORECASE)
+        if match:
+            issues.append(redact_diagnostic(match.group(2))[:300])
+    return issues[:limit]
+
+
+def _claude_health(value, server, text):
+    """Connection health is separate from the configured endpoint identity."""
+    issues = _claude_issue_list(text)
+    status = None
+    if isinstance(server, dict):
+        for key in ("status", "health", "connection", "connected"):
+            if key in server:
+                status = server.get(key)
+                break
+    if status is None and isinstance(value, dict):
+        for key in ("status", "health", "connection", "connected"):
+            if key in value:
+                status = value.get(key)
+                break
+    if isinstance(value, dict):
+        raw_issues = value.get("issues") or value.get("problems")
+        if isinstance(raw_issues, str):
+            issues.append(redact_diagnostic(raw_issues)[:300])
+        elif isinstance(raw_issues, list):
+            issues.extend(redact_diagnostic(str(item))[:300] for item in raw_issues[:4])
+        for key in ("issue", "error", "problem"):
+            if isinstance(value.get(key), str):
+                issues.append(redact_diagnostic(value[key])[:300])
+    state = _claude_health_text(status) if status is not None else "unknown"
+    detail = (redact_diagnostic(str(status).strip())[:300]
+              if isinstance(status, str) else None)
+    return {"state": state, "detail": detail, "issues": issues[:4],
+            "reported": status is not None}
+
+
 def parse_claude_mcp_get(output):
-    """Parse JSON or the human `claude mcp get` text into a normalized record."""
+    """Parse JSON or the human `claude mcp get` text into a normalized record.
+
+    Endpoint identity (scope/transport/command/args) and connection health are
+    returned separately: a failed connection can still be a correctly
+    configured endpoint, and an omitted health field is unknown, not success.
+    """
     text = (output or "").strip()
     if not text:
         return None
@@ -161,12 +287,19 @@ def parse_claude_mcp_get(output):
         if isinstance(server, dict):
             command = server.get("command") or server.get("cmd")
             args = server.get("args") or []
+            health = _claude_health(value, server, text)
             return {"scope": str(server.get("scope") or value.get("scope") or "").lower(),
                     "transport": str(server.get("type") or server.get("transport") or "stdio").lower(),
-                    "command": command, "args": [str(item) for item in args] if isinstance(args, list) else []}
-    record = {"scope": "", "transport": "", "command": None, "args": []}
+                    "command": command, "args": [str(item) for item in args] if isinstance(args, list) else [],
+                    "health": health}
+    record = {"scope": "", "transport": "", "command": None, "args": [],
+              "health": {"state": "unknown", "detail": None, "issues": [],
+                         "reported": False}}
+    status_values = []
     for line in text.splitlines():
-        match = re.match(r"\s*(Scope|Type|Transport|Command|Args)\s*:\s*(.+?)\s*$", line)
+        match = re.match(
+            r"\s*(Scope|Type|Transport|Command|Args|Status|Health|Connection|Connected)"
+            r"\s*:\s*(.+?)\s*$", line)
         if not match:
             continue
         key, value = match.group(1), match.group(2)
@@ -178,8 +311,18 @@ def parse_claude_mcp_get(output):
             record["command"] = value.strip('"')
         elif key == "Args":
             record["args"] = _normalise_command(value)
+        else:
+            status_values.append(value)
     if not (record["command"] or record["args"] or record["scope"]):
         return None
+    reported = bool(status_values)
+    state = _claude_health_text(status_values[-1]) if reported else "unknown"
+    record["health"] = {
+        "state": state,
+        "detail": redact_diagnostic(status_values[-1])[:300] if reported else None,
+        "issues": _claude_issue_list(text),
+        "reported": reported,
+    }
     return record
 
 
@@ -206,11 +349,12 @@ def inspect_claude_registration(cli, env=None):
         return {"state": "error",
                 "reason": "claude mcp get returned an unparsable configuration",
                 "output": output[:400]}
-    return {"state": "present", "record": record, "output": output[:400]}
+    return {"state": "present", "record": record,
+            "health": record.get("health"), "output": output[:400]}
 
 
-def _registration_matches(record, python, skill):
-    expected = manual_claude_command(python, skill)
+def _registration_matches(record, python, skill, env=None):
+    expected = manual_claude_command(python, skill, env=env)
     if not isinstance(record, dict) or not record.get("command"):
         return False
     scope = record.get("scope", "")
@@ -284,17 +428,28 @@ def _claude_settings_problems(value):
             if env.get(key) != expected]
 
 
-def _claude_store_with_entry(value, entry, required_env):
+def _claude_store_with_entry(value, entry, required_env, preserved_env=None):
     value = copy.deepcopy(value) if value else {}
     servers = value.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
         raise RuntimeError("The Claude user MCP store has a non-object mcpServers")
+    existing = servers.get(MCP_SERVER_NAME)
+    existing_env = (existing.get("env")
+                    if isinstance(existing, dict)
+                    and isinstance(existing.get("env"), dict) else {})
+    # Preserve user-owned environment (for example ABDULLAH_STATE_DIR), then
+    # overlay the values this installer owns.  The pre-repair copy survives a
+    # registration CLI that replaces the whole server entry.
+    merged_env = {str(key): value for key, value in existing_env.items()}
+    merged_env.update({str(key): value
+                       for key, value in (preserved_env or {}).items()})
+    merged_env.update({str(key): value for key, value in required_env.items()})
     servers[MCP_SERVER_NAME] = {
         "type": "stdio",
         "command": entry["command"],
         "args": list(entry["args"]),
         "timeout": entry["timeout"],
-        "env": dict(required_env),
+        "env": merged_env,
     }
     return value
 
@@ -334,12 +489,21 @@ def register_claude(cli=None, python=None, skill=None, env=None, timeout_ms=None
     """
     python = str(Path(python or sys.executable).resolve())
     skill = Path(skill or SKILL)
+    env = os.environ if env is None else env
+    if native_windows():
+        raise RuntimeError(
+            "Native Windows Claude registration is unsupported. Run this "
+            "installer inside WSL/Ubuntu and register the WSL supervisor from a "
+            "Claude Code session that runs in the same WSL distribution. Do not "
+            "create Claude links, settings or MCP entries from a native Windows "
+            "interpreter; no files were changed.")
     if cli is None:
-        cli = shutil.which("claude", path=(env or os.environ).get("PATH"))
+        cli = claude_executable(env)
     entry = supervisor_mcp_entry(python, skill, timeout_ms, config_path)
-    manual = manual_claude_command(python, skill)
-    snippets = manual_claude_snippets(python, skill, timeout_ms, config_path)
-    required_env = {"ABDULLAH_CONFIG": str(effective_config_path(config_path))}
+    manual = manual_claude_command(python, skill, claude=cli, env=env)
+    snippets = manual_claude_snippets(python, skill, timeout_ms, config_path,
+                                      env=env, claude=cli)
+    required_env = claude_registration_env(config_path, env)
     paths = claude_config_paths()
     settings_file = Path(settings_path or paths["settings"])
     store_file = Path(store_path or paths["mcp_store"])
@@ -355,6 +519,23 @@ def register_claude(cli=None, python=None, skill=None, env=None, timeout_ms=None
             + " and merge: "
             + json.dumps(snippets["mcp_server"]["content"], sort_keys=True)
             + ". Or register with: " + snippets["timeout_command"])
+    # Validate existing host data before the first CLI write, backup or edit.
+    store_existed = store_file.exists()
+    store_before = store_file.read_text(encoding="utf-8") if store_existed else None
+    settings_existed = settings_file.exists()
+    settings_before = (settings_file.read_text(encoding="utf-8")
+                       if settings_existed else None)
+    store_value_before = _read_json_object(store_file, "Claude user MCP store")
+    settings_value_before = _read_json_object(
+        settings_file, "Claude user settings")
+    preserved_env = {}
+    if isinstance(store_value_before, dict):
+        servers_before = store_value_before.get("mcpServers")
+        prior = (servers_before.get(MCP_SERVER_NAME)
+                 if isinstance(servers_before, dict) else None)
+        if isinstance(prior, dict) and isinstance(prior.get("env"), dict):
+            preserved_env = {str(key): value
+                             for key, value in prior["env"].items()}
     before = inspect_claude_registration(cli, env=env)
     if before["state"] == "error":
         raise RuntimeError(
@@ -369,11 +550,6 @@ def register_claude(cli=None, python=None, skill=None, env=None, timeout_ms=None
             f"{scope!r}; refusing to overwrite another scope. Inspect with "
             "`claude mcp get abdullah-orchestrator` and remove only the entry "
             "you own.")
-    store_existed = store_file.exists()
-    store_before = store_file.read_text(encoding="utf-8") if store_existed else None
-    settings_existed = settings_file.exists()
-    settings_before = (settings_file.read_text(encoding="utf-8")
-                       if settings_existed else None)
     created = False
     rolled_back = False
     changed = False
@@ -411,12 +587,13 @@ def register_claude(cli=None, python=None, skill=None, env=None, timeout_ms=None
             changed = True
             state = "registered"
         elif before_record and not _registration_matches(
-                before_record, python, skill):
+                before_record, python, skill, env=env):
             state = "repaired"
 
         store_value = _read_json_object(store_file, "Claude user MCP store") or {}
         settings_value = _read_json_object(settings_file, "Claude user settings") or {}
-        desired_store = _claude_store_with_entry(store_value, entry, required_env)
+        desired_store = _claude_store_with_entry(
+            store_value, entry, required_env, preserved_env=preserved_env)
         desired_settings = _claude_settings_with_foreground(settings_value)
         if desired_store != store_value:
             base["backup_store"] = _atomic_write_json(
@@ -430,6 +607,8 @@ def register_claude(cli=None, python=None, skill=None, env=None, timeout_ms=None
             state = "repaired"
 
         problems = []
+        health = {"state": "unknown", "detail": None, "issues": [],
+                  "reported": False}
         for _attempt in range(2):
             problems = _claude_store_problems(
                 _read_json_object(store_file, "Claude user MCP store") or {},
@@ -439,10 +618,14 @@ def register_claude(cli=None, python=None, skill=None, env=None, timeout_ms=None
             inspected = inspect_claude_registration(cli, env=env)
             if (inspected["state"] != "present"
                     or not _registration_matches(
-                        inspected["record"], python, skill)):
+                        inspected["record"], python, skill, env=env)):
                 problems.append(
                     "claude mcp get does not report the expected user-scoped "
                     "endpoint")
+            else:
+                health = inspected.get("health") or {
+                    "state": "unknown", "detail": None, "issues": [],
+                    "reported": False}
             if problems:
                 break
         if problems:
@@ -469,7 +652,7 @@ def register_claude(cli=None, python=None, skill=None, env=None, timeout_ms=None
     record = _read_json_object(store_file, "Claude user MCP store")[
         "mcpServers"][MCP_SERVER_NAME]
     return {**base, "ok": True, "changed": changed, "state": state,
-            "record": record,
+            "record": record, "health": health,
             "backup_store": (str(base["backup_store"])
                              if base["backup_store"] else None),
             "backup_settings": (str(base["backup_settings"])
@@ -1557,6 +1740,12 @@ def install(argv=None):
     parser.add_argument("--timeout-ms", type=int, default=None,
                         help="Server-scoped timeout in milliseconds (must exceed the whole-stage budget)")
     opts = parser.parse_args(argv)
+    if opts.register_claude and native_windows():
+        raise RuntimeError(
+            "Native Windows Claude registration is unsupported. Run this "
+            "installer inside WSL/Ubuntu and register the WSL supervisor from a "
+            "Claude Code session in the same WSL distribution. No links, "
+            "settings, backups or MCP entries were created.")
     # Reject a host bound that cannot outlast the configured stage budget before
     # any registration snippet is printed.
     server_timeout_bound(requested_ms=opts.timeout_ms)
@@ -1623,6 +1812,19 @@ def install(argv=None):
             print("Claude MCP store backup:", result["backup_store"])
         if result.get("backup_settings"):
             print("Claude settings backup:", result["backup_settings"])
+        health = result.get("health") or {}
+        state = health.get("state") or "unknown"
+        print("Claude connection health:", state,
+              ("(" + str(health.get("detail")) + ")")
+              if health.get("detail") else "")
+        if state != "connected":
+            print("Claude configuration was written and verified, but this is "
+                  "not a confirmed host connection. Open a fresh Claude Code "
+                  "session, run /mcp, and inspect any reported issue; a failed "
+                  "or unknown status with the same endpoint is a connection "
+                  "problem, not a missing registration.")
+        for issue in health.get("issues") or []:
+            print("Claude connection issue:", issue)
         print("Manual command (fallback only):", result["snippets"]["manual_command"])
         print("Interactive host environment:", result["snippets"]["shell"])
         print("Foreground host settings snippet (destination "

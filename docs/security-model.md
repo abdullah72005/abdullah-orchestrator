@@ -81,6 +81,14 @@ described as a limitation.
   automatic rollback. A pre-existing dirty tree is allowed if unchanged. This
   is boundary observation, not OS write prevention: a same-user write restored
   to identical bytes before observation is not detected.
+- **Dispatched workers cannot drive the supervisor over MCP.** The supervisor
+  marks every worker environment; run-mutating and continuation-owner-acquiring
+  MCP calls (`start`, `stage`, `attach`, `interrupt`, `amend`, `resume`,
+  `reconcile`, consultation answers) are refused before admission through
+  synchronous, asynchronous and batched dispatch. Read-only status/wait/recap
+  calls remain available. Claude strong launches additionally use
+  `--strict-mcp-config` so an inherited controlling Orchestrator registration
+  is not loaded at all. This is an application boundary, not an OS sandbox.
 - **Explicit host and shared billing preflight.** New runs require an explicit
   `codex`, `claude` or opt-in `antigravity` host; resume refuses a contradictory
   host. Antigravity is capability-gated against installed `agy --help`, never
@@ -169,9 +177,17 @@ read/search boundary. It refuses to generate a profile for an unrecognized
 version rather than guessing.
 
 **Claude host.** Architect and Implementer runs use
-`--permission-mode bypassPermissions`; read-only roles use `plan`. This is a
-Claude CLI capability boundary, not an OS sandbox; use a dedicated account for
-valuable repositories.
+`--permission-mode bypassPermissions`; read-only roles use `plan`. Dispatched
+Claude launches also pass `--strict-mcp-config` with a supervisor-generated
+minimal MCP configuration, so inherited user, project and plugin servers
+(including the controlling Orchestrator) are not loaded. The Architect keeps
+only the registered LeanCTX evidence server, with read-only roots confined to
+the run directory. Preflight refuses a bypass route when an inspectable local
+settings file explicitly disables bypass mode; managed/account policy that
+cannot be read statically is reported as unverified, and a runtime refusal is
+surfaced instead of retried in another mode. This is a Claude CLI capability and
+application boundary, not an OS sandbox; use a dedicated account for valuable
+repositories. [Claude permissions](https://code.claude.com/docs/en/permissions)
 
 ## Environment scrubbing
 

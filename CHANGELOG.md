@@ -4,6 +4,50 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.4] — candidate
+
+Last verified public release remains `1.3.2`; this candidate is not published.
+
+### Fixed
+
+- Claude setup reports endpoint configuration and connection health separately.
+  Connected, failed, pending, disabled, auth-required and unknown states are no
+  longer collapsed into "connected"; a failed connection with the same endpoint
+  still counts as a correctly configured registration. Older CLI output that
+  omits health is reported as unknown.
+- Repair preserves user-owned MCP environment such as `ABDULLAH_STATE_DIR`,
+  overlays only installer-owned values, and keeps the pre-repair environment
+  when the registration CLI replaces the server entry. Malformed existing host
+  JSON fails before writes or backups.
+- One explicit `ABDULLAH_CLAUDE_BIN` absolute executable is shared by the
+  installer, the manual command it emits, doctor/preflight and Architect
+  launch. Invalid overrides fail clearly; PATH discovery is unchanged when
+  unset.
+- Native Windows Claude registration is refused before links, settings,
+  backups or MCP entries are created, with WSL guidance.
+- Claude Architect/Implementer launches use `--strict-mcp-config` with a
+  supervisor-generated minimal MCP configuration, excluding the controlling
+  Orchestrator and unrelated inherited servers. The Architect's registered
+  read-only LeanCTX evidence server is preserved with run-confined read roots.
+  This is application-level isolation, not an OS sandbox.
+- Preflight refuses a Claude route that requests `bypassPermissions` when a
+  local setting explicitly sets
+  `permissions.disableBypassPermissionsMode: "disable"`, with a typed reason
+  before spending the stage. Unobservable managed/account policy is reported as
+  unverified, and a runtime policy refusal is surfaced rather than retried in
+  another mode.
+- MCP refuses run-mutating and continuation-owner-acquiring calls from marked
+  dispatched workers before admission or mutation, including regular,
+  asynchronous and batched dispatch.
+
+### Verified / unverified
+
+- Disposable fixtures cover installer health states, repair environment
+  preservation, native-Windows zero-write refusal, executable override and
+  preflight, strict Claude command shape and marked-worker refusal. Interactive
+  Claude/Code trials, Desktop WSL Code progress/observer behavior,
+  cancellation and reattach remain unverified.
+
 ## [1.3.3] — candidate
 
 - Substantial, explicitly separable Implementer and independent Reviewer stages

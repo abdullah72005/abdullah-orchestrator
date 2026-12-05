@@ -7,7 +7,8 @@ description: Run or resume Abdullah's durable, quota-aware software engineering 
 
 One interactive conversation is the coordinator. The visible model (Luna Medium in Codex) talks to the user and invokes a bundled Python MCP supervisor. The supervisor owns execution state, process lifecycle, checkpoints, verification and recovery; a separate strong Architect (Sol High in Codex) makes consequential decisions. The **original** `abdullah-architect` and `abdullah-implementer` remain untouched.
 
-Public product version **1.3.3** (candidate, not yet released). The internal supervisor protocol remains
+Public product version **1.3.4** (candidate, not yet released; the last verified
+public release is `1.3.2`). The internal supervisor protocol remains
 `3.1.0`, state/config schema `3`, and report contract `2`; a public tag never
 renumbers them. `python3 scripts/orchestrator.py version` prints all identifiers.
 See `docs/versioning.md` for upgrade and compatibility policy.
@@ -147,18 +148,40 @@ Legacy detached `start --background` mode is optional, is **not** the default, a
 
    Do not apply this timeout globally. Codex's 300-second default is too short for a legitimate Architect, Implementer or Reviewer stage. Five hours deliberately exceeds the default whole-stage (`max_stage_seconds`, 17,000 s) and per-child caps so the host cannot race the supervisor at the boundary; it is a communication upper bound, not a stuck-worker detector.
 
-   For Claude Code, register the same server in the project/user MCP
-   configuration with a server-scoped timeout in milliseconds, for example:
+   For Claude Code **in WSL/Linux**, register the same server in the
+   user-scoped MCP configuration with a server-scoped timeout in milliseconds,
+   and set the foreground variable in the user settings or the controlling CLI
+   environment, for example:
 
    ```json
-   {"mcpServers": {"abdullah-orchestrator": {
+   {"env": {"CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0"},
+    "mcpServers": {"abdullah-orchestrator": {
      "command": "python3",
      "args": ["<SKILL_DIR>/scripts/orchestrator.py", "mcp"],
      "timeout": 18000000}}}
    ```
 
-   `18000000` ms is five hours. Registration only configures the host's
-   communication bound; it does not apply a timeout by itself.
+   Keep `mcpServers` in the user MCP store, not `settings.json`. `18000000` ms
+   is five hours and must stay above the configured whole-stage bound with
+   margin. Registration only configures the host's communication bound; it does
+   not apply a timeout by itself. Start a **fresh** Claude session after changes
+   and use `/mcp` to check the loaded entry; installer verification of the files
+   is not proof that a running host loaded or connected the server.
+
+   The WSL user store/settings are separate from the Windows Claude Desktop
+   config sources. A Claude Desktop **WSL Code session** can still launch a
+   registration sourced from the Desktop chat config; Desktop in-chat
+   progress/observer behavior is unverified. Native Windows Claude Code
+   sessions are unsupported by this repository's setup and registration is
+   refused before any write. [Claude env vars](https://code.claude.com/docs/en/env-vars) ·
+   [Desktop MCP sources](https://code.claude.com/docs/en/desktop#mcp-servers-from-the-claude-desktop-chat-app)
+
+   If a WSL login shell does not resolve `claude`, set one absolute
+   `ABDULLAH_CLAUDE_BIN` executable for the installer, doctor/preflight, manual
+   command and Architect launch; it must also be present in the managed MCP
+   entry environment (or the controlling CLI environment) so the stdio
+   supervisor receives it. An invalid override fails clearly; `PATH` discovery
+   is preserved when it is unset.
 5. Restart Codex, open **one** chat with Luna Medium, and invoke `$abdullah-orchestrator`.
 
 ### Antigravity CLI in WSL2

@@ -1,9 +1,8 @@
 # Installation
 
-This guide installs the published `v1.0.0` release or the current `v1.2.3`
-release from a fresh clone. It
-verifies the installation without spending a model call, and shows how to
-upgrade, roll back and uninstall.
+This guide installs the last verified public release `v1.3.2`, or checks out the
+unreleased `1.3.4` candidate from a fresh clone. It verifies the installation
+without spending a model call, and shows how to upgrade, roll back and uninstall.
 
 If anything here fails on your platform, treat it as a release blocker rather
 than improvising around it — see [Troubleshooting](troubleshooting.md) for the
@@ -17,7 +16,7 @@ exact recovery commands.
 | Windows Codex desktop with its agent in WSL | Stage execution smoke-tested | Planning and implementation completed on a disposable WSL supervisor. Desktop Stop and fresh-thread recovery remain unverified. |
 | Native Windows Codex desktop + WSL2 supervisor | GUI smoke pending | The native Codex backend discovered the skill and connected to WSL MCP. Desktop stage controls still require live validation. |
 | Linux (x86_64) + Codex CLI | Supported | Same code paths; specific distributions are not individually certified. |
-| Linux/WSL + Claude Code CLI | **Experimental** | Installed CLI registration and a headless stage passed with local fixtures. Authenticated interactive stages, Esc/cancel and reconnect remain unverified. |
+| Linux/WSL + Claude Code CLI | **Experimental** | Installed CLI registration and a headless stage passed with local fixtures. Authenticated interactive stages, Esc/cancel and reconnect remain unverified. Native Windows Claude sessions are unsupported; Claude Desktop WSL Code progress/observer behavior is unverified. |
 | Linux/WSL + Antigravity CLI (`agy`) | **Not live-certified** | Opt-in guarded dispatch, capability-gated argv, stdin UTF-8 transport, terminal-report validation and conflict-safe registration are fixture-tested. `agy` was absent from the validation shell; no authenticated stage has run. |
 | Windows Antigravity desktop + WSL2 supervisor | **Not live-certified** | Setup emits the verified distro/Python/checkout/state paths and a `wsl.exe` bridge; desktop registration, >180 s stage, rendering, interruption, reconnect and resume remain unverified. |
 | OpenCode V1 (`>=1.18 <2.0`) | **Experimental** | Source-backed and fixture-tested; no live V1 binary was available for this release. |
@@ -83,7 +82,7 @@ What the installer does, and does not do:
 | Skill links | `~/.agents/skills/abdullah-orchestrator` and `~/.claude/skills/abdullah-orchestrator` symlink to this checkout. |
 | Config | Copies `scripts/config.example.json` to `$ABDULLAH_CONFIG` when set, otherwise `~/.config/abdullah-orchestrator/config.json`, **only if absent**, mode `0600`. |
 | Codex registration | With `--register-codex`, writes or repairs the `[mcp_servers.abdullah-orchestrator]` table in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) with the executable, args, `tool_timeout_sec` and `ABDULLAH_CONFIG`, then verifies it twice. Restart Codex afterwards. |
-| Claude registration | `--register-claude` uses the official CLI, then writes the documented millisecond `timeout` and foreground env into the user-scoped store/settings with a private backup. It is idempotent, repairs a stale user-scoped entry, refuses another scope, and rolls back only its own partial artifact. |
+| Claude registration | `--register-claude` uses the official CLI, then writes the documented millisecond `timeout` and foreground env into the user-scoped store/settings with a private backup. It preserves user-owned environment such as `ABDULLAH_STATE_DIR`, distinguishes endpoint configuration from reported connection health, is idempotent, repairs a stale user-scoped entry, refuses another scope or a malformed store, and rolls back only its own partial artifact. Native Windows registration is refused before any write. |
 | Antigravity registration | `--register-antigravity` requires an explicit settings path or exactly one existing candidate; several candidates are refused with selection guidance. |
 | Overwrites | Never overwrites an existing skill or unrelated symlink/settings. It repairs only the orchestrator's own stale registration, after a private backup, and never removes unrelated servers. |
 | Network / models | Makes no model call and performs no inference. |
@@ -213,27 +212,74 @@ Backend/stdio cancellation evidence does not attest those UI controls.
 
 ### Claude Code host
 
+Target environment: Claude Code CLI running **inside WSL/Linux**. Native
+Windows Claude registration is refused by the installer and the supervisor
+expects a Linux/WSL absolute executable. A Claude Desktop *WSL Code session* is
+an unverified path; native Windows Claude Code sessions are unsupported by this
+repository's setup.
+
 ```bash
 python3 scripts/install_wsl.py --register-claude
 ```
 
-Then the installer applies the two documented host settings itself:
+The installer writes configuration; a running Claude host may still need a
+fresh session before it loads that configuration. In a fresh Claude Code session
+run `/mcp` and confirm the entry, and use `claude mcp get
+abdullah-orchestrator` for a second view of scope, endpoint and connection
+status. Installation-time verification by the installer is not proof that a
+live host loaded or connected the server.
+
+The installer applies the two documented host settings itself:
 
 - `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` in user settings
-  (`~/.claude/settings.json` or `$CLAUDE_CONFIG_DIR/settings.json`), so a
-  foreground stage cannot be auto-backgrounded.
+  (`~/.claude/settings.json` or `$CLAUDE_CONFIG_DIR/settings.json`) or, for a
+  manually managed setup, in the environment of the controlling CLI before it
+  starts, so a foreground stage cannot be auto-backgrounded.
+  [Claude environment variables](https://code.claude.com/docs/en/env-vars)
 - A `"timeout": 18000000` entry (milliseconds) and the required
   `ABDULLAH_CONFIG` environment for `abdullah-orchestrator` in the user MCP
   store (`~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json`).
-  `claude mcp add` alone does not install a per-server timeout.
+  `claude mcp add` alone does not install a per-server timeout. The value must
+  remain above the configured whole-stage bound with margin; `--timeout-ms`
+  validates it.
 
 Both files are backed up privately (mode `0600`) before a change, unrelated
-settings are preserved, and the effective record is reloaded twice. A stale
-user-scoped orchestrator entry is repaired; a server registered in another scope
-is refused. If the CLI is missing or the record cannot be verified, the
-installer rolls back its own artifact, exits non-zero and prints the exact
-manual `claude mcp add-json` command. Verify with
-`claude mcp get abdullah-orchestrator` and `/mcp` inside Claude Code.
+settings and user-owned environment such as `ABDULLAH_STATE_DIR` are preserved,
+and the effective record is reloaded twice. A stale user-scoped orchestrator
+entry is repaired; a server registered in another scope is refused. Claude
+settings precedence still applies: managed settings delivered by the OS or an
+account policy can override the user values this installer writes, and the
+installer does not claim to control those sources. If the CLI
+is missing or the record cannot be verified, the installer rolls back its own
+artifact, exits non-zero and prints the exact manual `claude mcp add-json`
+command.
+
+**Where the configuration is read.** The WSL user store and settings
+(`~/.claude.json`, `~/.claude/settings.json`, or their `CLAUDE_CONFIG_DIR`
+equivalents) belong to the Linux Claude CLI. The Windows Claude Desktop app has
+its own configuration sources. A WSL Code session can still launch a
+registration sourced from the Desktop chat config, so the file that was edited
+is not always the file the running session used. When in doubt, inspect `/mcp`
+in the exact session, not just the store on disk. Desktop in-chat
+progress/observer behavior remains unverified. See [Claude Desktop MCP
+sources](https://code.claude.com/docs/en/desktop#mcp-servers-from-the-claude-desktop-chat-app).
+
+**Explicit Claude executable.** By default the installer, doctor/preflight and
+Architect launch discover `claude` on `PATH`. If a WSL login shell omits the
+directory, set one absolute executable and keep it consistent:
+
+```bash
+export ABDULLAH_CLAUDE_BIN="/absolute/path/with spaces/bin/claude"
+python3 scripts/install_wsl.py --register-claude
+```
+
+The installer validates that the override is an absolute executable, uses it
+for the manual registration command and records it in the managed MCP entry's
+`env` so the stdio supervisor receives the same value. If the server is already
+registered, set `ABDULLAH_CLAUDE_BIN` in that entry environment (or the
+controlling CLI environment) and restart the session. An invalid override is a
+clear failure; it is never silently replaced by a different `PATH` binary.
+
 [Claude Code CLI validation evidence](release-evidence/v1.2.0/README.md#claude-code-cli-compatibility)
 
 ### Antigravity CLI in WSL2 (opt-in)

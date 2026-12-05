@@ -64,12 +64,33 @@ keeps its old client configuration. `--timeout-ms` is rejected unless it is
 finite and exceeds the configured `limits.max_stage_seconds` plus the 60 s
 cleanup margin.
 
-### Claude stage gets auto-backgrounded
+### Claude stage gets auto-backgrounded or shows a failed/unknown connection
 
 Re-run `python3 scripts/install_wsl.py --register-claude`. It writes
-`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` to the user settings and adds the
-per-server `"timeout"` plus `ABDULLAH_CONFIG` environment to the user MCP store
-(not `settings.json`), with a private backup, then verifies by reloading twice.
+`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` to the user settings (or set that
+variable in the environment of the controlling CLI) and adds the per-server
+`"timeout"` plus `ABDULLAH_CONFIG` environment to the user MCP store (not
+`settings.json`), with a private backup, then verifies by reloading twice. Open
+a **fresh** Claude Code session and run `/mcp`; an already-running session keeps
+its old configuration.
+
+Installer verification and a live host connection are different facts. A
+`claude mcp get` status of failed, pending, disabled or auth-required with the
+same endpoint means the configuration is present but the host did not connect;
+it is not proof that registration is missing. Inspect the reported issue and
+authentication, and do not rewrite unrelated entries. The WSL user store is
+separate from the Windows Claude Desktop config sources; a WSL Code session can
+still launch a Desktop-sourced registration, so inspect `/mcp` in the exact
+session. Desktop progress/observer behavior remains unverified.
+[Claude environment variables](https://code.claude.com/docs/en/env-vars) ·
+[Desktop MCP sources](https://code.claude.com/docs/en/desktop#mcp-servers-from-the-claude-desktop-chat-app)
+
+Native Windows Claude registration is refused before creating links, settings,
+backups or MCP entries. Run the installer and the Claude Code CLI inside WSL,
+then register the WSL supervisor there. If a WSL login shell does not have the
+Claude directory on `PATH`, set one absolute `ABDULLAH_CLAUDE_BIN` executable
+and re-register so the stdio supervisor receives the same value.
+
 See [Installation](installation.md#claude-code-host).
 
 ### Antigravity: `agy` missing, unsupported help or wrong schema

@@ -141,7 +141,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.3.3"
+PRODUCT_VERSION = "1.3.4"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -2200,6 +2200,8 @@ CLAUDE_SETTINGS_HAZARD_KEYS = (
     "modelOverrides", "modelPicker", "availableModels", "advisorModel",
     "modelSettings",
 )
+CLAUDE_BIN_ENV = "ABDULLAH_CLAUDE_BIN"
+CLAUDE_BYPASS_DISABLE_KEY = "disableBypassPermissionsMode"
 
 
 def _claude_config_dir():
@@ -2255,6 +2257,90 @@ def _managed_settings_entries():
         entries.extend((f"managed drop-in {name}", dropins / name, True)
                        for name in names)
     return entries, errors
+
+
+def _claude_mcp_store_path():
+    """The user-scoped Claude MCP store, matching the installer's contract."""
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    if configured and configured.strip():
+        return Path(configured).expanduser() / ".claude.json"
+    return Path.home() / ".claude.json"
+
+
+def claude_executable_path(env=None):
+    """Resolve the exact Claude executable (override first, then PATH).
+
+    Returns ``(path, problem)``.  ``ABDULLAH_CLAUDE_BIN`` must be an absolute
+    executable; an invalid value is never ignored in favour of PATH.
+    """
+    env = os.environ if env is None else env
+    override = (env.get(CLAUDE_BIN_ENV) or "").strip()
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_absolute():
+            return None, (f"{CLAUDE_BIN_ENV}={override!r} must be an absolute "
+                          "path to the Claude Code executable; a WSL login "
+                          "shell can resolve relative paths differently")
+        if not path.is_file() or not os.access(path, os.X_OK):
+            return None, (f"{CLAUDE_BIN_ENV}={override!r} is not an executable "
+                          "file; point it at the absolute Claude Code binary "
+                          "or unset it to use PATH")
+        return str(path), None
+    found = shutil.which("claude", path=env.get("PATH"))
+    if not found:
+        return None, None
+    return found, None
+
+
+def claude_permission_policy(project=None):
+    """Detect a documented local setting that explicitly disables bypass mode.
+
+    Server/MDM-delivered and account policies are not observable statically;
+    they are reported as unverified instead of being treated as allowed or
+    denied.  No environment variable or CLI flag silently changes the route.
+    """
+    observed = {
+        "version": 1,
+        "state": "enabled",
+        "source": None,
+        "reason": None,
+        "checked": [],
+        "errors": [],
+        "unverified": ("Server/MDM-delivered and account-level Claude permission "
+                       "policies are not observable statically."),
+    }
+    entries, managed_errors = _managed_settings_entries()
+    observed["errors"].extend(managed_errors)
+    for scope, path, _listed in _claude_settings_paths(project) + entries:
+        if not path.is_file():
+            continue
+        record = {"scope": scope, "path": str(path)}
+        observed["checked"].append(record)
+        try:
+            data = read_json(path)
+        except (OSError, ValueError) as exc:
+            record["error"] = exc.__class__.__name__
+            observed["errors"].append(
+                f"cannot read {scope} Claude settings at {path} "
+                f"({exc.__class__.__name__})")
+            continue
+        permissions = data.get("permissions") if isinstance(data, dict) else None
+        if not isinstance(permissions, dict):
+            continue
+        value = permissions.get(CLAUDE_BYPASS_DISABLE_KEY)
+        if isinstance(value, str) and value.strip().casefold() == "disable":
+            observed["state"] = "disabled"
+            observed["source"] = str(path)
+            observed["scope"] = scope
+            observed["reason"] = (
+                f"Claude settings at {path} set "
+                f"permissions.{CLAUDE_BYPASS_DISABLE_KEY}=disable, so the "
+                "requested bypassPermissions mode is refused by the installed "
+                "host. Remove that local policy or choose a reviewed route "
+                "explicitly; the supervisor will not silently change the "
+                "permission mode or route.")
+            return observed
+    return observed
 
 
 def _present(name):
@@ -5730,6 +5816,22 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
     if billing not in EXPLICIT_BILLINGS:
         result["reasons"].append(f"billing {billing!r} is not an explicit supported value")
         return result
+    if provider == "claude" and role in {"architect", "implementer"}:
+        # These roles request bypassPermissions.  Only a documented local setting
+        # that explicitly disables that mode blocks here; unknown account/MDM
+        # policy is reported as unverified rather than treated as denial.
+        permission_policy = claude_permission_policy(project)
+        result["permission_policy"] = permission_policy
+        if permission_policy["state"] == "disabled":
+            result["classification"] = "permission_policy"
+            result["reasons"].append(permission_policy["reason"])
+            return result
+        if permission_policy.get("errors"):
+            result["warnings"].append(
+                "Some Claude permission settings could not be read; bypass "
+                "availability is unverified: "
+                + "; ".join(permission_policy["errors"]))
+        result["warnings"].append(permission_policy["unverified"])
     if provider in {"codex", "claude", "antigravity"}:
         subscription = billing in {"subscription"}
         result["classification"] = "subscription" if subscription else billing
@@ -12310,7 +12412,12 @@ def exact_dispatch_executable(route, preflight=None):
             path = shutil.which("opencode", path=scrubbed_env().get("PATH"))
     else:
         name = host_executable(provider)
-        path = shutil.which(name, path=scrubbed_env().get("PATH"))
+        if name == "claude":
+            path, problem = claude_executable_path()
+            if problem:
+                return None, problem
+        else:
+            path = shutil.which(name, path=scrubbed_env().get("PATH"))
     if not path:
         return None, ("the validated executable for provider "
                       f"{provider!r} is unavailable; install/offer it on PATH "
@@ -12333,6 +12440,43 @@ def bind_exact_executable(cmd, route, preflight=None):
     if problem:
         return cmd, problem
     return [exact, *cmd[1:]], None
+
+
+def claude_minimal_mcp_config(path, evidence_root=None):
+    """Write a supervisor-owned minimal Claude MCP configuration.
+
+    ``--strict-mcp-config`` makes this file authoritative, so inherited user,
+    project and plugin servers (including the controlling Orchestrator
+    registration) are excluded.  The Architect's read-only LeanCTX evidence
+    server is copied only when it is already registered, with its read-only
+    roots confined to this run's evidence directory.
+    """
+    servers = {}
+    store_path = _claude_mcp_store_path()
+    try:
+        store = read_json(store_path)
+    except (OSError, ValueError):
+        store = None
+    registered = (store.get("mcpServers", {}).get("lean-ctx")
+                  if isinstance(store, dict) else None)
+    if (evidence_root is not None and isinstance(registered, dict)
+            and isinstance(registered.get("command"), str)
+            and registered["command"].strip()):
+        entry = {"type": str(registered.get("type") or "stdio").lower(),
+                 "command": registered["command"]}
+        args = registered.get("args")
+        if isinstance(args, list):
+            entry["args"] = [str(item) for item in args]
+        # Never inherit arbitrary LeanCTX environment (for example a disabled
+        # shell security setting); only this run's read-only confinement is set.
+        entry["env"] = {
+            "LEAN_CTX_READ_ONLY_ROOTS": str(Path(evidence_root).resolve()),
+            "__LEAN_CTX_NO_DAEMON": "1",
+        }
+        servers["lean-ctx"] = entry
+    config_path = Path(path) / "claude-mcp.json"
+    atomic_json(config_path, {"mcpServers": servers})
+    return config_path
 
 
 def cli_command(host, role, route, prompt, path: Path, resume_session=None,
@@ -12396,16 +12540,25 @@ def cli_command(host, role, route, prompt, path: Path, resume_session=None,
     if host == "claude":
         env = scrubbed_env()
         env["CLAUDE_CODE_EFFORT_LEVEL"] = route["effort"]
+        evidence_root_value = None
         if role == "architect" and evidence_root:
             root = str(Path(evidence_root).resolve())
+            evidence_root_value = root
             env["LEAN_CTX_READ_ONLY_ROOTS"] = root
             env["__LEAN_CTX_NO_DAEMON"] = "1"
         permission = "bypassPermissions" if role in {"architect", "implementer"} else "plan"
+        # Strict MCP isolation: only the supervisor-generated configuration is
+        # loaded, so an inherited controlling Orchestrator (or unrelated plugin)
+        # cannot be called by a dispatched Claude worker.
+        mcp_config = claude_minimal_mcp_config(path, evidence_root_value)
         # Print mode reads the full UTF-8 request from stdin; the text is never
-        # a positional argv element.
+        # a positional argv element.  This is application-level isolation, not
+        # an OS sandbox.
         return (["claude", "-p", "--model", route["model"], "--effort", route["effort"],
                  "--permission-mode", permission, "--output-format", "json",
-                 "--json-schema", json.dumps(schema(schema_kind))], env, "claude")
+                 "--json-schema", json.dumps(schema(schema_kind)),
+                 "--mcp-config", str(mcp_config), "--strict-mcp-config"],
+                env, "claude")
     if host == "antigravity":
         env = scrubbed_env()
         # Large prompts, including Arabic, travel as UTF-8 bytes on stdin.
@@ -12524,6 +12677,16 @@ def _structured_provider_failure(event):
                             for token in ("permission denied", "forbidden",
                                           "insufficient permissions",
                                           "insufficient_scope")):
+                        found.append("permission_denied")
+                    elif any(token in text for token in (
+                            "bypasspermissions mode is disabled",
+                            "bypass permissions mode is disabled",
+                            "bypasspermissions is disabled",
+                            "bypass permissions is disabled",
+                            "disablebypasspermissionsmode")):
+                        # A managed/account policy the supervisor could not
+                        # observe statically surfaced at runtime: refuse clearly
+                        # instead of retrying another permission mode.
                         found.append("permission_denied")
                 if isinstance(item, (dict, list)):
                     stack.append(item)
@@ -30453,11 +30616,24 @@ def doctor(project: Path, host="codex", routes=None):
         except subprocess.CalledProcessError:
             pass
     required = ["git", "python3", "opencode", host_executable(host)]
+    checks["resolved_commands"] = {}
+    checks["command_errors"] = {}
     for command in required:
-        checks["commands"][command] = shutil.which(command) is not None
+        resolved = command
+        if command == "claude":
+            resolved, problem = claude_executable_path()
+            if problem:
+                checks["command_errors"][command] = problem
+                checks["commands"][command] = False
+                continue
+            if resolved:
+                checks["resolved_commands"][command] = resolved
+        checks["commands"][command] = bool(resolved) and (
+            shutil.which(command) is not None if resolved == command
+            else Path(resolved).is_file() and os.access(resolved, os.X_OK))
         if checks["commands"][command]:
             try:
-                version = subprocess.run([command, "--version"], capture_output=True,
+                version = subprocess.run([resolved, "--version"], capture_output=True,
                                          text=True, timeout=10, check=False)
                 checks["versions"][command] = (version.stdout or version.stderr).strip()[:180]
             except (OSError, subprocess.TimeoutExpired):
@@ -30508,11 +30684,13 @@ def doctor(project: Path, host="codex", routes=None):
                     exec_response.returncode == 0 and
                     all(item in exec_text for item in exec_keys))
             elif host == "claude":
-                response = subprocess.run(["claude", "--help"], capture_output=True,
+                claude_bin = checks["resolved_commands"].get("claude", "claude")
+                response = subprocess.run([claude_bin, "--help"], capture_output=True,
                                           text=True, timeout=15, check=False)
                 help_text = (response.stdout or "") + (response.stderr or "")
                 help_by_provider["claude"] = help_text
-                keys = ("--json-schema", "--output-format", "--model", "--effort")
+                keys = ("--json-schema", "--output-format", "--model", "--effort",
+                        "--permission-mode", "--mcp-config", "--strict-mcp-config")
                 checks["cli_compatible"][host] = (
                     response.returncode == 0 and all(item in help_text for item in keys))
             elif host == "antigravity":
@@ -41786,6 +41964,40 @@ MCP_TOOLS = [
 
 MCP_TOOL_NAMES = {tool["name"] for tool in MCP_TOOLS}
 
+# Run-mutating or continuation-owner-acquiring tools.  A supervisor-dispatched
+# worker (Architect, Explorer, Implementer or Reviewer) is marked in its
+# environment and may not call these; read-only status/wait/recap/runs/models
+# remain available to it.
+WORKER_MUTATING_MCP_TOOLS = frozenset({
+    "orchestrator_start", "orchestrator_stage", "orchestrator_attach",
+    "orchestrator_interrupt", "orchestrator_amend", "orchestrator_resume",
+    "orchestrator_reconcile", "orchestrator_consult",
+})
+
+
+def dispatched_worker_mcp_refusal(name):
+    """Typed refusal for a marked dispatched worker, or None for the controller.
+
+    This is an application boundary, not an OS sandbox: the marker comes from
+    the supervisor's own dispatch environment and applies to both synchronous
+    and asynchronous/batched MCP calls.
+    """
+    if name not in WORKER_MUTATING_MCP_TOOLS:
+        return None
+    role = (os.environ.get("ABDULLAH_AGENT_CONTEXT")
+            or os.environ.get("ABDULLAH_PARENT_JOB"))
+    if not role:
+        return None
+    return {
+        "ok": False,
+        "code": "dispatched_worker_mutation_refused",
+        "error": (
+            f"{name} is refused: this process is a supervisor-dispatched worker "
+            f"({role}) and may not mutate a run, acquire continuation ownership "
+            "or answer a consultation. Return control to the controlling chat."),
+        "run_mutated": False,
+    }
+
 
 def _mcp_pending_stage_result(name, arguments, exc):
     """Turn a stage lock contention into a typed, non-fatal pending observation.
@@ -41822,6 +42034,9 @@ def _mcp_pending_stage_result(name, arguments, exc):
 
 
 def _mcp_tool_call(name, arguments, *, on_admit=None):
+    refusal = dispatched_worker_mcp_refusal(name)
+    if refusal is not None:
+        raise RuntimeError(refusal["error"])
     arguments = arguments or {}
     if name == "orchestrator_start":
         return start_run(project=arguments["project"], goal=arguments.get("goal"),
@@ -41964,6 +42179,10 @@ def mcp_handle(request):
         if name not in MCP_TOOL_NAMES:
             return {"jsonrpc": "2.0", "id": request_id,
                     "error": {"code": -32602, "message": f"Unknown tool {name}"}}
+        refusal = dispatched_worker_mcp_refusal(name)
+        if refusal is not None:
+            return {"jsonrpc": "2.0", "id": request_id,
+                    "result": mcp_result(refusal, is_error=True)}
         arguments = params.get("arguments")
         if arguments is not None and not isinstance(arguments, dict):
             return _mcp_error(request_id, -32602, "Invalid tool arguments")
@@ -42460,6 +42679,12 @@ def mcp_serve(instream=None, outstream=None):
                         slots.append(("sync", mcp_handle(item)))
                         continue
                     call_id, arguments = stage_call
+                    refusal = dispatched_worker_mcp_refusal("orchestrator_stage")
+                    if refusal is not None:
+                        slots.append(("sync", {
+                            "jsonrpc": "2.0", "id": call_id,
+                            "result": mcp_result(refusal, is_error=True)}))
+                        continue
                     meta = item.get("params", {}).get("_meta")
                     token = (meta.get("progressToken")
                              if isinstance(meta, dict) else None)
@@ -42539,6 +42764,12 @@ def mcp_serve(instream=None, outstream=None):
                 if name not in MCP_TOOL_NAMES:
                     _mcp_send(outstream, _mcp_error(
                         request_id, -32602, f"Unknown tool {name}"), write_lock)
+                    continue
+                refusal = dispatched_worker_mcp_refusal(name)
+                if refusal is not None:
+                    _mcp_send(outstream, {
+                        "jsonrpc": "2.0", "id": request_id,
+                        "result": mcp_result(refusal, is_error=True)}, write_lock)
                     continue
                 meta = params.get("_meta")
                 token = meta.get("progressToken") if isinstance(meta, dict) else None
