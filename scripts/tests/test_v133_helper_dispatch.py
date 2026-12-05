@@ -294,6 +294,9 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
         view = orc._automatic_recovery_view(self.state)
         self.assertEqual(view['state'], 'cooling')
         self.assertEqual(view['last_failure_class'], 'rate_limit')
+        self.assertEqual(orc._automatic_recovery_conditions(self.state)['reason'], 'cooldown')
+        self.state['automatic_recovery']['next_attempt_at'] = '2000-01-01T00:00:00+00:00'
+        self.assertTrue(orc._automatic_recovery_conditions(self.state)['allowed'])
 
     def test_rate_limited_helper_does_not_launch_lead_on_same_route(self):
         baseline.fast_route_resolution(self)
@@ -349,6 +352,9 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
         self.assertEqual(len(lead), 1, final)
         self.assertIn('second slice evidence', lead[0]['prompt'])
         self.assertIn('cover any missing slices', lead[0]['prompt'])
+        self.assertIn('analysis-1', lead[0]['prompt'])
+        self.assertIn('first area works', lead[0]['prompt'])
+        self.assertIn('"status": "failed"', lead[0]['prompt'])
         self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'verify')
 
     def test_serial_and_parallel_equivalent_work_timing(self):
@@ -563,11 +569,14 @@ class ReviewerHelperStageTests(coordinator.CoordinatorV132Tests):
         stubs = self.review_stubs()
         def missing(*args, **kwargs):
             self.state['parallel_helpers'] = {
-                'role': 'reviewer', 'lanes': {'analysis-1': {'status': 'failed'}}}
+                'role': 'reviewer', 'lanes': {'analysis-1': {'status': 'failed', 'slice': 'first area'}}}
             return []
-        with stubs[0], stubs[1], stubs[2], stubs[3], patch.object(
+        with stubs[0], stubs[1], stubs[2], stubs[3] as model, patch.object(
                 orc, '_helper_evidence', side_effect=missing):
             orc.advance(self.rundir, self.state, self.cfg)
+        context = model.call_args.args[5][orc.PROMPT_REQUEST_KEY]['context']
+        self.assertEqual(context['helper_assignments'],
+                         [{'assignment': 'analysis-1', 'slice': 'first area', 'status': 'failed'}])
         saved = orc.read_json(self.rundir / 'state.json')
         self.assertNotEqual(saved['phase'], 'accept')
         self.assertIn('coverage', saved['pause_reason'].lower())
