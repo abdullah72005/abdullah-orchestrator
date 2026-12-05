@@ -130,7 +130,9 @@ class DesktopV132Tests(unittest.TestCase):
                 "announcement": {"actor": "Worker", "task": item["task"],
                                  "expected": item["expected"],
                                  "model": item["model"],
-                                 "effort": item["effort"]},
+                                 "effort": item["effort"],
+                                 "observed_route": ("m · high" if item["model"] else None),
+                                 "observed_route_source": "fixture observation"},
                 "outcome": {"elapsed_seconds": item["elapsed"],
                             "result": item["stage"] + " complete",
                             "normalized_outcome": item["outcome"],
@@ -244,6 +246,41 @@ class DesktopV132Tests(unittest.TestCase):
         for actor in ("", "Reviewer", "Architect / Reviewer", "Codex / m · High"):
             call["announcement"]["actor"] = actor
             self.assert_fail(trace, summary, durable)
+
+    def test_actor_and_visible_route_cannot_contradict_dispatch(self):
+        trace, summary, durable = self.build("A")
+        call = trace["desktop_calls"][0]
+        start = durable["attempts"][call["attempt_id"]]["start"]
+        start.update(role="architect", agent_label="Architect — Sol m · High")
+        for actor in ("Codex / m — waiting for Architect",
+                      "Architect — Codex / wrong-model · Low",
+                      "Architect — Codex / wrong-model · High",
+                      "Architect — Codex / m · Low"):
+            with self.subTest(actor=actor):
+                call["announcement"]["actor"] = actor
+                self.assert_fail(trace, summary, durable)
+
+    def test_observed_route_is_required_and_display_aliases_match(self):
+        trace, summary, durable = self.build("A")
+        call = trace["desktop_calls"][0]
+        start = durable["attempts"][call["attempt_id"]]["start"]
+        start.update(role="architect", model="gpt-6.2-sol", effort="high")
+        announcement = call["announcement"]
+        announcement.update(actor="Architect", model="gpt-6.2-sol", effort="high",
+                            observed_route="Codex / GPT 6.2 Sol · High",
+                            observed_route_source="announcement body")
+        self.assert_pass(trace, summary, durable)
+        announcement.update(actor="Architect — Codex / GPT 6.2 Sol · High",
+                            observed_route=None)
+        self.assert_pass(trace, summary, durable)
+        announcement.update(actor="Architect", observed_route=None)
+        self.assert_fail(trace, summary, durable)
+        announcement.update(observed_route="Codex / GPT 6.2 Sol · High",
+                            observed_route_source="")
+        self.assert_fail(trace, summary, durable)
+        announcement.update(observed_route_source="announcement body",
+                            actor="Architect — Codex / GPT 6.2 Sol · Low")
+        self.assert_fail(trace, summary, durable)
 
     def test_architect_probe_a_is_rejected(self):
         trace, summary, durable = self.build("A")
@@ -410,7 +447,10 @@ class LauncherPathTests(unittest.TestCase):
                     "task": start.get("progress_task"),
                     "expected": start.get("expected"),
                     "model": start.get("model"),
-                    "effort": start.get("effort")},
+                    "effort": start.get("effort"),
+                    "observed_route": (f"{start['model']} · {start['effort']}"
+                                       if start.get("model") else None),
+                    "observed_route_source": "fixture observation"},
                 "outcome": {"elapsed_seconds": end.get("elapsed_seconds"),
                             "result": end.get("outcome"),
                             "normalized_outcome": end.get("outcome"),

@@ -49,12 +49,41 @@ def _tree():
 
 
 def _visible_role(actor):
-    """Extract a single explicit role from the observed display label."""
+    """Extract an unambiguous role in the actor position."""
     if not isinstance(actor, str):
         return None
     roles = set(re.findall(r"\b(architect|explorer|implementer|reviewer|supervisor|worker)\b",
                            actor.casefold()))
-    return next(iter(roles)) if len(roles) == 1 else None
+    match = re.match(r"^\s*(architect|explorer|implementer|reviewer|supervisor|worker)"
+                     r"(?=\s*(?:$|[—–:|]))", actor.casefold())
+    return match.group(1) if match and len(roles) == 1 else None
+
+
+def _route_matches(text, model, effort):
+    """Compare a visible route, allowing only the established display spelling."""
+    if not isinstance(text, str) or not isinstance(model, str) or not isinstance(effort, str):
+        return False
+    parts = re.split(r"\s*[·|]\s*", text.strip())
+    if len(parts) != 2 or parts[1].casefold() != effort.casefold():
+        return False
+    visible = parts[0].strip().split("/")[-1].strip()
+    # agent_label uses these short names before the exact model identifier.
+    visible = re.sub(r"^(?:Sol|Opus|DeepSeek|Codex)\s+", "", visible, flags=re.I)
+    def normalized(value):
+        return re.sub(r"[-_\s]+", "", value.casefold())
+    return normalized(visible) == normalized(model.split("/")[-1])
+
+
+def _visible_route_matches(announcement, model, effort):
+    actor = announcement.get("actor") or ""
+    match = re.match(r"^\s*(?:architect|explorer|implementer|reviewer|supervisor|worker)"
+                     r"\s*(?:[—–:|]\s*(.*))?$", actor, re.I)
+    inline = match.group(1) if match else None
+    associated = announcement.get("observed_route")
+    if associated and not str(announcement.get("observed_route_source") or "").strip():
+        return False
+    claims = [claim for claim in (inline, associated) if claim]
+    return bool(claims) and all(_route_matches(claim, model, effort) for claim in claims)
 
 
 def _durable(root, summary):
@@ -494,7 +523,9 @@ def _desktop_checks(trace, summary, root, durable):
         if start.get("model"):
             check("%s: observed route matches the durable attempt" % stage,
                   announcement.get("model") == start.get("model")
-                  and announcement.get("effort") == start.get("effort"),
+                  and announcement.get("effort") == start.get("effort")
+                  and _visible_route_matches(announcement, start.get("model"),
+                                             start.get("effort")),
                   "%r/%r vs %r/%r" % (
                       announcement.get("model"), announcement.get("effort"),
                       start.get("model"), start.get("effort")))
