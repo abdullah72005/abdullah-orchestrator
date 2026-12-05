@@ -37,6 +37,7 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_helper',
         helper.update(id="test-run00--slice-a", parent_run_id="test-run00",
                       phase="implement", active_job=None)
         route = orc.model_route(self.cfg, "codex", "implementer", project=self.project)
+        helper['model_routes'] = {'implementer': copy.deepcopy(route)}
         report, job = orc.call_model(slot, helper, self.cfg, "implementer", "implementer",
                                      "Inspect source", self.project, route=route,
                                      control_dir=self.rundir, assignment="slice-a",
@@ -66,16 +67,113 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_helper',
                            'implementer', 'Inspect', self.project,
                            access_mode='read_only')
         refused = {**route, 'provider': 'codex'}
-        with self.assertRaisesRegex(RuntimeError, 'confinement'):
+        with self.assertRaisesRegex(ValueError, 'approved Implementer route'):
             orc.call_model(slot, helper, self.cfg, 'implementer', 'implementer',
                            'Inspect', self.project, route=refused,
                            control_dir=self.rundir, assignment='slice-a',
                            access_mode='read_only')
+        helper['model_routes']['implementer'] = copy.deepcopy(refused)
+        with self.assertRaisesRegex(RuntimeError, 'confinement'):
+            orc.call_model(slot, helper, self.cfg, 'implementer', 'implementer',
+                           'Inspect', self.project, control_dir=self.rundir,
+                           assignment='slice-a', access_mode='read_only')
 
 
 class HelperStageTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
+
+    def test_failed_helper_is_covered_by_lead_without_retry(self):
+        baseline.fast_route_resolution(self)
+        plan = coordinator.make_plan()
+        plan['batches'][0]['acceptance'] = ['first area works', 'second area works']
+        self.state.update(phase='implement', plan=plan,
+                          plan_version=orc.content_hash(plan), plan_revision=1,
+                          amendment_epoch=0, authority_epoch=0,
+                          plan_authority={'approved': True})
+        orc.save(self.rundir, self.state)
+        worker = self.root / 'fixture-bin' / 'opencode'
+        log = self.root / 'failure-launches'
+        worker.write_text("""#!/usr/bin/env python3
+import json, pathlib, sys
+if '--version' in sys.argv:
+    print('1.18.35'); sys.exit(0)
+agent = sys.argv[sys.argv.index('--agent') + 1]
+prompt = sys.argv[-1]
+with pathlib.Path(%r).open('a') as out:
+    out.write(json.dumps({'agent':agent, 'prompt':prompt}) + '\\n')
+if agent == 'abdullah-explorer' and '"slice": "first area works"' in prompt:
+    print(json.dumps({'type':'error','sessionID':'ses_rate',
+                      'error':{'status':429,'message':'rate limit exceeded'}}))
+    sys.exit(2)
+summary = 'second slice evidence' if agent == 'abdullah-explorer' else 'lead covered missing slice'
+report = {'contract_version':2, 'status':'complete', 'summary':summary,
+          'files':[], 'tests':[], 'evidence':[summary], 'unknowns':[], 'blocker':''}
+print(json.dumps({'type':'text','sessionID':'ses_fixture',
+                  'part':{'type':'text','text':json.dumps(report)}}))
+print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
+                  'part':{'type':'step-finish','reason':'stop'}}))
+""" % str(log))
+        worker.chmod(0o755)
+        result = orc.stage_run('test-run00')
+        launches = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len([item for item in launches if item['agent'] == 'abdullah-explorer']), 2)
+        lead = [item for item in launches if item['agent'] == 'abdullah-implementer']
+        self.assertEqual(len(lead), 1, result)
+        self.assertIn('second slice evidence', lead[0]['prompt'])
+        self.assertIn('cover any missing slices', lead[0]['prompt'])
+        saved = orc.read_json(self.rundir / 'state.json')
+        self.assertEqual(saved['phase'], 'verify')
+        self.assertEqual(sorted(lane['status'] for lane in
+                                saved['parallel_helpers']['lanes'].values()),
+                         ['complete', 'failed'])
+
+    def test_serial_and_parallel_equivalent_work_timing(self):
+        import time
+        baseline.fast_route_resolution(self)
+        worker = self.root / 'fixture-bin' / 'opencode'
+        worker.write_text("""#!/usr/bin/env python3
+import json, sys, time
+if '--version' in sys.argv:
+    print('1.18.35'); sys.exit(0)
+agent = sys.argv[sys.argv.index('--agent') + 1]
+prompt = sys.argv[-1]
+if agent == 'abdullah-explorer':
+    time.sleep(16)
+    summary = 'completed one timed slice'
+else:
+    if 'completed one timed slice' not in prompt:
+        time.sleep(32)
+    summary = 'completed both timed slices'
+report = {'contract_version':2, 'status':'complete', 'summary':summary,
+          'files':[], 'tests':[], 'evidence':[summary], 'unknowns':[], 'blocker':''}
+print(json.dumps({'type':'text','sessionID':'ses_timing',
+                  'part':{'type':'text','text':json.dumps(report)}}))
+print(json.dumps({'type':'step_finish','sessionID':'ses_timing',
+                  'part':{'type':'step-finish','reason':'stop'}}))
+""")
+        worker.chmod(0o755)
+        timings = {}
+        for mode, acceptance in [('parallel', ['slice one', 'slice two']),
+                                 ('serial', ['slice one and slice two'])]:
+            plan = coordinator.make_plan()
+            plan['batches'][0]['acceptance'] = acceptance
+            self.state.update(status='running', phase='implement', plan=plan,
+                              plan_version=orc.content_hash(plan), plan_revision=1,
+                              amendment_epoch=0, authority_epoch=0,
+                              plan_authority={'approved': True},
+                              completed_jobs=[], failed_jobs=[], active_job=None,
+                              implementation=None, implementation_job=None)
+            self.state.pop('retry_ledger', None)
+            orc.save(self.rundir, self.state)
+            started = time.monotonic()
+            result = orc.stage_run('test-run00')
+            timings[mode] = time.monotonic() - started
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'verify')
+        print('equivalent 32-second fixture work: parallel=%.2fs serial=%.2fs' %
+              (timings['parallel'], timings['serial']))
+        self.assertLess(timings['parallel'], timings['serial'])
 
     def test_stop_during_helper_fanout_never_launches_lead(self):
         import sys
@@ -111,6 +209,11 @@ time.sleep(60)
         self.assertEqual(len(list(markers.iterdir())), 2)
         snapshot = orc.status_run('test-run00')
         attempt = snapshot['stage_progress']['attempt_id']
+        self.assertEqual(len(snapshot['stage_progress']['assignments']), 2)
+        attached = orc.stage_run('test-run00')
+        self.assertTrue(attached['attached'])
+        self.assertTrue(attached['pending'])
+        self.assertEqual(len(list(markers.iterdir())), 2)
         orc.interrupt_run('test-run00', expected_attempt=attempt)
         thread.join(timeout=30)
         self.assertFalse(thread.is_alive())
@@ -207,6 +310,39 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_fixture',
 
 
 class ReviewerHelperStageTests(coordinator.CoordinatorV132Tests):
+    def test_missing_review_slice_accepts_explicit_lead_coverage(self):
+        from unittest.mock import patch
+        self.prepare(phase='review')
+        stubs = self.review_stubs()
+        report = self.reviewer_report()
+        report['evidence'].append('helper-coverage:analysis-1: inspected app.py')
+        def missing(*args, **kwargs):
+            self.state['parallel_helpers'] = {
+                'role': 'reviewer', 'lanes': {'analysis-1': {'status': 'failed'}}}
+            return []
+        job = {'id': 'reviewer-new', 'kind': 'reviewer', 'role': 'reviewer',
+               'status': 'complete', 'path': str(self.rundir / 'jobs/reviewer-new')}
+        with stubs[0], stubs[1], stubs[2], patch.object(
+                orc, 'call_model', return_value=(report, job)), patch.object(
+                orc, '_helper_evidence', side_effect=missing):
+            orc.advance(self.rundir, self.state, self.cfg)
+        self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'accept')
+
+    def test_missing_review_slice_requires_lead_coverage_evidence(self):
+        from unittest.mock import patch
+        self.prepare(phase='review')
+        stubs = self.review_stubs()
+        def missing(*args, **kwargs):
+            self.state['parallel_helpers'] = {
+                'role': 'reviewer', 'lanes': {'analysis-1': {'status': 'failed'}}}
+            return []
+        with stubs[0], stubs[1], stubs[2], stubs[3], patch.object(
+                orc, '_helper_evidence', side_effect=missing):
+            orc.advance(self.rundir, self.state, self.cfg)
+        saved = orc.read_json(self.rundir / 'state.json')
+        self.assertNotEqual(saved['phase'], 'accept')
+        self.assertIn('coverage', saved['pause_reason'].lower())
+
     def test_reviewer_helpers_overlap_and_lead_synthesizes(self):
         from unittest.mock import patch
         plan = coordinator.make_plan()

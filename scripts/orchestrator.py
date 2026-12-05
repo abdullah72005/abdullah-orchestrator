@@ -14831,6 +14831,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     route = copy.deepcopy(route or pinned or model_route(cfg, host, role, project=project))
     if helper_read_only and pinned and route_authorization_sha(route) != route_authorization_sha(pinned):
         raise ValueError("Read-only helper route must match the approved Implementer route")
+    parent_pin = ((parent.get("model_routes") or {}).get(role)
+                  if helper_read_only else None)
+    if parent_pin and route_authorization_sha(route) != route_authorization_sha(parent_pin):
+        raise ValueError("Read-only helper route must match the approved Implementer route")
     fallback_slot = _fallback_authorization_slot(authorization_state, role)
     fallback = authorization_state.get("fallback_authorization") if authorization_state else None
     host_fallback_selected = fallback_slot == "host" and isinstance(fallback, dict)
@@ -27736,12 +27740,21 @@ def _record_permission_blocked(run_dir, state, *, role, assignment, action,
 
 
 def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
-                     *, role="implementer", projection=None):
+                     *, role="implementer", projection=None, lead_context=None):
     """Run bounded read-only analysis in supervisor-owned, recoverable slots."""
     slices = [str(item).strip() for item in batch.get("acceptance", [])
               if isinstance(item, str) and item.strip()]
     slices = list(dict.fromkeys(slices))[:2]
     if len(slices) < 2:
+        previous = state.get("parallel_helpers")
+        if isinstance(previous, dict):
+            problems = _reconcile_parallel_lane_processes(
+                run_dir, {"parallel_writers": previous})
+            if problems:
+                raise RuntimeError("Helper execution custody is unproven: " + json.dumps(problems))
+        state["parallel_helpers"] = {"role": role, "phase": state.get("phase"),
+                                     "lanes": {}, "solo_reason": "fewer than two slices"}
+        save(run_dir, state)
         journal_event(run_dir, state, "helper_solo", reason="fewer than two independent acceptance slices")
         return []
     binding = content_hash({"role": role, "projection": (projection or {}).get("projection_sha256"),
@@ -27848,6 +27861,9 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
             try:
                 context = {"batch": batch, "slice": slice_text,
                            "instruction": "Analyze this slice read-only. Return concrete evidence and unknowns; do not edit or delegate."}
+                if role == "reviewer" and isinstance(lead_context, dict):
+                    for key in ("requirements", "verification", "review_evidence", "delta_index", "invariants"):
+                        context[key] = lead_context.get(key)
                 report, job = call_model(
                     slot, slot_state, cfg, role, role,
                     prompt_request(role, context), project, deadline=deadline,
@@ -27856,8 +27872,10 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                     grant_reservation_id=reservation, grant_attempt_id=attempt_id,
                     access_mode="read_only" if role == "implementer" else None,
                     dispatch_evidence=projection)
-                payload = {"binding": binding, "status": "complete", "report": report,
-                           "report_sha256": content_hash(report), "job_id": job["id"]}
+                payload = {"binding": binding,
+                           "status": "complete" if report.get("status") == "complete" else "failed",
+                           "report": report, "report_sha256": content_hash(report),
+                           "job_id": job["id"]}
             except BaseException as exc:
                 payload = {"binding": binding, "status": "failed", "error": str(exc)}
             finally:
@@ -27879,7 +27897,7 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                 continue
             result = _safe_read(slot / "helper-result.json")
             if isinstance(result, dict) and result.get("binding") == binding:
-                status = result.get("status", "failed")
+                status = result.get("status") if result.get("status") in {"complete", "failed"} else "failed"
                 observed.add(assignment)
                 lanes[assignment]["status"] = status
                 lanes[assignment]["elapsed_seconds"] = round(time.monotonic() - started, 2)
@@ -28654,13 +28672,15 @@ def advance(run_dir, state, cfg, deadline=None):
         elif report is None:
             helper_evidence = _helper_evidence(
                 run_dir, state, cfg, project, batch, current, deadline,
-                role="reviewer", projection=projection)
+                role="reviewer", projection=projection, lead_context=context)
             context["helper_evidence"] = _untrusted_block(
                 "independent review helper evidence",
                 json.dumps(helper_evidence, ensure_ascii=False)[:30000])
             context["instruction"] += (
                 " Synthesize the helper evidence, personally cover any missing slices, "
-                "review the whole candidate and issue the sole final verdict.")
+                "review the whole candidate and issue the sole final verdict. For each "
+                "missing helper, add evidence 'helper-coverage:<assignment>: <what you "
+                "personally inspected>' with concrete coverage.")
             report, job = call_model(run_dir, state, cfg, "reviewer", "reviewer",
                                      prompt_request("reviewer", context), project,
                                      deadline=deadline, expected_source=current,
@@ -28674,7 +28694,19 @@ def advance(run_dir, state, cfg, deadline=None):
         _record_stage_milestone(run_dir, state,
                                 f"independent review received ({report.get('status')})",
                                 next_action="strong acceptance decision")
-        if report["status"] != "complete":
+        helper_group = state.get("parallel_helpers") or {}
+        missing = ([assignment for assignment, lane in
+                    (helper_group.get("lanes") or {}).items()
+                    if lane.get("status") != "complete"]
+                   if helper_group.get("role") == "reviewer" else [])
+        evidence = report.get("evidence") or []
+        uncovered = [assignment for assignment in missing if not any(
+            isinstance(item, str) and item.startswith(f"helper-coverage:{assignment}:")
+            and item.split(":", 2)[-1].strip() for item in evidence)]
+        if uncovered and report["status"] == "complete":
+            pause_with(run_dir, state, "Independent review lacks lead coverage evidence for: "
+                       + ", ".join(sorted(uncovered)))
+        elif report["status"] != "complete":
             pause_with(run_dir, state, report.get("blocker", "Independent review was incomplete"))
         else:
             state["phase"] = "accept"
