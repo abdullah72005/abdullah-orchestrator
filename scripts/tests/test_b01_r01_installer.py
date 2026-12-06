@@ -605,6 +605,30 @@ class InstallerBoundaryTests(_InstallerCase):
         self.assertIn("Watchdog install command", result.stdout)
         self.assertIn("install-watchdog.ps1", result.stdout)
 
+    def test_boundary_writes_a_minimal_watchdog_launcher(self):
+        for name in ("opencode", "agy", "docker", "git", "node"):
+            _write_executable(self.bin / name,
+                              "#!{python}\nraise SystemExit(0)\n")
+        result = self.run_install(
+            "--no-claude", env={"WSL_DISTRO_NAME": "Ubuntu-Test"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        launcher = self.abdullah_config.parent / "watchdog-launch.sh"
+        self.assertTrue(launcher.is_file())
+        self.assertEqual(_mode(launcher), 0o700)
+        text = launcher.read_text()
+        path_line = next(line for line in text.splitlines()
+                         if line.startswith("export PATH="))
+        self.assertIn(str(self.bin), path_line)
+        self.assertNotIn("/mnt/c", path_line)
+        self.assertIn("export ABDULLAH_CONFIG=", text)
+        self.assertIn(str(self.abdullah_config), text)
+        self.assertIn("export ABDULLAH_STATE_DIR=", text)
+        self.assertIn("exec " + str(Path(sys.executable).resolve()), text)
+        self.assertIn("watchdog --interval 600", text)
+        self.assertIn("watchdog.log", text)
+        self.assertIn('-Distro "Ubuntu-Test"', result.stdout)
+        self.assertIn('-LauncherPath "' + str(launcher) + '"', result.stdout)
+
     def test_boundary_rejects_short_timeout_before_any_registration(self):
         result = self.run_install("--register-codex", "--no-claude",
                                   "--timeout-ms", "1000")

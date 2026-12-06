@@ -436,48 +436,72 @@ execution-environment line such as
 
 A per-run continuation owner is not a system service. Windows sleep, a reboot,
 Windows Update, `wsl --shutdown` or WSL idle termination can kill it. The
-watchdog is a separate long-running WSL process that restarts a dead owner of an
-automatic, non-final run. It never resumes a paused or blocked run, never
-resets a retry boundary, never approves anything and never changes a run beyond
-what `attach` already does.
+watchdog is a separate long-running WSL process that restarts a **dead** owner of
+an automatic, non-final run. It never resumes a paused, blocked or
+approval-gated run, never restarts an owner that stopped, failed or completed on
+purpose, never resets a retry boundary, never approves anything and never
+changes a run beyond what `attach` already does. A run whose owner stopped on a
+checkout conflict, or failed on a deterministic error, needs the operator:
+inspect it, then use `orchestrator_resume` or `orchestrator_attach`.
 
-`install_wsl.py` prints the exact install command at the end of installation but
-does not run it. Run it yourself in Windows PowerShell:
+`install_wsl.py` writes and prints a private launcher,
+`<config dir>/watchdog-launch.sh`, and prints the exact install command at the
+end of installation but does not run it. The launcher pins only the resolved
+directories of `opencode`, `claude`, `codex`, `agy`, `docker`, `git` and `node`,
+plus `/usr/local/bin:/usr/bin:/bin`; it does not copy the interactive shell PATH
+with its `/mnt/c` Windows directories. It also pins `ABDULLAH_CONFIG`,
+`ABDULLAH_STATE_DIR` and the watchdog log. Re-run `install_wsl.py` after a CLI
+moves (for example after an nvm or Node change) or after switching the checkout,
+so the launcher PATH is regenerated.
+
+Run the printed command yourself in Windows PowerShell; it includes the exact
+distribution and launcher, for example:
 
 ```powershell
-powershell.exe -ExecutionPolicy Bypass -File "\\wsl.localhost\<DISTRO>\<SKILL_DIR>\scripts\windows\install-watchdog.ps1"
+powershell.exe -ExecutionPolicy Bypass -File "\\wsl.localhost\<DISTRO>\<SKILL_DIR>\scripts\windows\install-watchdog.ps1" -Distro "<DISTRO>" -LauncherPath "/home/<user>/.config/abdullah-orchestrator/watchdog-launch.sh"
 ```
 
 The script registers the per-user task `AbdullahOrchestratorWatchdog` with:
 
-- triggers at logon and every 10 minutes indefinitely;
-- action `wsl.exe -d <distro> -- python3 <installed orchestrator.py> watchdog
-  --interval 600`, hidden;
+- triggers at logon and every 10 minutes indefinitely (no repetition duration);
+- action `conhost.exe --headless wsl.exe -d <distro> --exec /bin/sh <launcher>`,
+  so no console window stays open;
 - settings that ignore a new instance while one runs, impose no execution time
-  limit, run on battery, and keep only one instance.
+  limit, run on battery, and keep only one instance. The `Hidden` flag only hides
+  the task from the Task Scheduler list.
 
-It accepts `-Distro` (default: the first registered WSL distribution) and
-`-OrchestratorPath` (default: the installer's
-`$HOME/.agents/skills/abdullah-orchestrator/scripts/orchestrator.py`). Use
-`-WhatIf` to print the definition without registering it. Remove the task with
-`uninstall-watchdog.ps1`.
+It accepts `-Distro` (default: the default WSL distribution reported by
+`wsl.exe --exec printenv WSL_DISTRO_NAME`) and `-LauncherPath` (default:
+`$HOME/.config/abdullah-orchestrator/watchdog-launch.sh` in that distribution).
+Use `-WhatIf` to print the definition without registering it. If the headless
+console cannot start on an older Windows build, use the `-NoHeadless` fallback;
+it runs `wsl.exe` directly and accepts a visible console window. Remove the task
+with `uninstall-watchdog.ps1`.
 
-The long-running `wsl.exe` is deliberate: it keeps the WSL VM alive so detached
+The long-running launcher is deliberate: it keeps the WSL VM alive so detached
 owners are not killed by WSL idle shutdown. The 10-minute repeat restarts the
 watchdog if it exits, and the watchdog's state-directory lock makes duplicate
 starts harmless. A second watchdog instance prints a short message and exits 0.
+If `opencode` or `claude`/`codex` is absent from the launcher PATH, the watchdog
+logs a warning that restarted owners cannot dispatch; fix the launcher by
+re-running the installer.
 
-Two live checks are the operator's responsibility:
+Operator live checks:
 
-1. After `wsl --shutdown`, wait up to 10 minutes. The scheduled task must bring
-   the watchdog back, and an active run's owner must restart by itself.
-2. During unattended runs, disable Windows sleep on AC, for example
+1. Registration succeeds and Task Scheduler shows "repeat every 10 minutes,
+   indefinitely".
+2. No visible window appears after logon.
+3. `watchdog.log` shows a tick line with no PATH warning.
+4. After `wsl --shutdown`, an active run's owner restarts within 10 minutes and
+   its next dispatch succeeds.
+5. During unattended runs, disable Windows sleep on AC, for example
    `powercfg /change standby-timeout-ac 0`, or use PowerToys Awake. A sleeping
    host cannot execute jobs even with a watchdog.
 
 The repository's fixtures validate the watchdog's selection, journaling and
-single-instance lock, and read the generated task definition. They do not run
-PowerShell or touch the real Task Scheduler; those two live checks remain open.
+single-instance lock, the generated launcher and the task definition. They do
+not run PowerShell or touch the real Task Scheduler; the live checks above
+remain open.
 
 ## 6. Verify the installation without spending a model call
 

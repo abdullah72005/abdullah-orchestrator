@@ -31812,6 +31812,9 @@ def _ensure_continuation_owner(run_id, *, reason="attach"):
 
 WATCHDOG_LOCK_FILE = "watchdog.lock"
 WATCHDOG_DEFAULT_INTERVAL_SECONDS = 600.0
+WATCHDOG_HUMAN_GATED_STATES = frozenset({
+    "paused", "blocked", "awaiting_plan_approval", "needs_fallback_approval"})
+WATCHDOG_DELIBERATE_OWNER_STATES = frozenset({"stopped", "failed", "complete"})
 
 
 def watchdog_tick():
@@ -31835,22 +31838,36 @@ def watchdog_tick():
             if state.get("status") in FINAL_STATES:
                 summary["skipped"] += 1
                 continue
-            if state.get("status") in {"paused", "blocked"}:
+            if state.get("status") in WATCHDOG_HUMAN_GATED_STATES:
                 summary["skipped"] += 1
                 continue
             if _run_cancel_requested(folder):
                 summary["skipped"] += 1
                 continue
-            before = continuation_owner_status(
-                run_id, folder=folder, state=state)
-            if before.get("live"):
+            record = _read_continuation_owner(folder)
+            declared = (record or {}).get("status")
+            owner = continuation_owner_status(run_id, folder=folder, state=state)
+            if owner.get("live"):
                 summary["skipped"] += 1
+                continue
+            # Restart only an owner that died: an absent record, or a record
+            # that still claims live while its exact process/boot identity is
+            # gone. A declared stopped/failed/complete owner chose to exit and
+            # needs the operator, not a crash loop.
+            if record is not None and declared != "live":
+                summary["skipped"] += 1
+                reason = ("owner_" + declared
+                          if declared in WATCHDOG_DELIBERATE_OWNER_STATES
+                          else "owner_" + str(declared or "unknown"))
+                summary["details"].append({
+                    "run_id": run_id, "action": "skipped",
+                    "reason": reason})
                 continue
             after = _ensure_continuation_owner(run_id, reason="watchdog")
             if after.get("live"):
                 journal_event(folder, state, "owner_restarted_by_watchdog",
                               reason="watchdog", pid=after.get("pid"),
-                              previous_state=before.get("state"))
+                              previous_state=owner.get("state"))
                 summary["restarted"] += 1
                 summary["details"].append({
                     "run_id": run_id, "action": "restarted",
@@ -31875,6 +31892,15 @@ def watchdog(*, once=False, interval=WATCHDOG_DEFAULT_INTERVAL_SECONDS):
     loop only calls the existing ``_ensure_continuation_owner``; it never resets
     retry boundaries, approves anything or changes a run beyond ``attach``.
     """
+    missing = []
+    if shutil.which("opencode") is None:
+        missing.append("opencode")
+    if shutil.which("claude") is None and shutil.which("codex") is None:
+        missing.append("claude/codex")
+    if missing:
+        print("watchdog: warning: " + ", ".join(missing) + " not on PATH; "
+              "restarted owners will not be able to dispatch; re-run "
+              "install_wsl.py", flush=True)
     DEFAULT_STATE.mkdir(parents=True, exist_ok=True)
     lock_path = DEFAULT_STATE / WATCHDOG_LOCK_FILE
     with lock_path.open("a+") as stream:

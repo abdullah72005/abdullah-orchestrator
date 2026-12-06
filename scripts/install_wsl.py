@@ -815,6 +815,77 @@ def effective_config_path(config_path=None):
                 or Path.home() / ".config/abdullah-orchestrator/config.json")
 
 
+WATCHDOG_LAUNCHER_NAME = "watchdog-launch.sh"
+WATCHDOG_PATH_EXECUTABLES = ("opencode", "claude", "codex", "agy", "docker",
+                             "git", "node")
+WATCHDOG_BASE_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
+
+
+def watchdog_launcher_path(config_path=None):
+    """The generated launcher beside the effective user configuration."""
+    return (effective_config_path(config_path).expanduser().resolve().parent
+            / WATCHDOG_LAUNCHER_NAME)
+
+
+def _watchdog_executable(name, env):
+    if name == "claude":
+        try:
+            return claude_executable(env)
+        except RuntimeError:
+            return None
+    return shutil.which(name, path=env.get("PATH"))
+
+
+def watchdog_launcher_content(python=None, skill=None, config_path=None,
+                              state_dir=None, env=None):
+    """Build the minimal-environment launcher used by the Windows task.
+
+    Only resolved executable directories are pinned. Copying the full login
+    PATH would reintroduce /mnt/c Windows directories into a non-interactive
+    WSL shell, which is exactly what this bridge avoids.
+    """
+    env = os.environ if env is None else env
+    python = str(Path(python or sys.executable).resolve())
+    skill = Path(skill or SKILL).resolve()
+    supervisor = str((skill / "scripts/orchestrator.py").resolve())
+    config_file = str(effective_config_path(config_path).expanduser().resolve())
+    state_root = str(Path(state_dir or os.environ.get(
+        "ABDULLAH_STATE_DIR",
+        Path.home() / ".local/state/abdullah-orchestrator/runs")).expanduser().resolve())
+    directories = []
+    for name in WATCHDOG_PATH_EXECUTABLES:
+        resolved = _watchdog_executable(name, env)
+        if resolved:
+            directories.append(str(Path(resolved).resolve().parent))
+    directories.extend(WATCHDOG_BASE_PATH)
+    path_value = ":".join(dict.fromkeys(directories))
+    log_file = str(Path(state_root).parent / "watchdog.log")
+    return "\n".join([
+        "#!/bin/sh",
+        f"export PATH={shlex.quote(path_value)}",
+        f"export ABDULLAH_CONFIG={shlex.quote(config_file)}",
+        f"export ABDULLAH_STATE_DIR={shlex.quote(state_root)}",
+        f"exec {shlex.quote(python)} {shlex.quote(supervisor)} "
+        f"watchdog --interval 600 >> {shlex.quote(log_file)} 2>&1",
+        "",
+    ])
+
+
+def write_watchdog_launcher(python=None, skill=None, config_path=None,
+                            state_dir=None, env=None):
+    """Regenerate the launcher with private permissions and return its path."""
+    env = os.environ if env is None else env
+    launcher = watchdog_launcher_path(config_path)
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(
+        watchdog_launcher_content(python=python, skill=skill,
+                                  config_path=config_path,
+                                  state_dir=state_dir, env=env),
+        encoding="utf-8")
+    os.chmod(launcher, 0o700)
+    return launcher
+
+
 def configured_max_stage_seconds(config_path=None):
     """Largest whole-stage budget, from the user's config when it is readable.
 
@@ -2017,6 +2088,8 @@ def install(argv=None):
     print("  " + " ".join(shlex.quote(item) for item in manual_claude_command()))
     print("Next: check Go model and CLI with python3", SKILL / "scripts/orchestrator.py",
           "doctor --project /absolute/path/to/development/repo")
+    launcher = write_watchdog_launcher(config_path=cfg)
+    print("Watchdog launcher (regenerated on every install):", launcher)
     distro = os.environ.get("WSL_DISTRO_NAME")
     if distro:
         windows_script = ("\\\\wsl.localhost\\" + distro
@@ -2024,9 +2097,15 @@ def install(argv=None):
                           + "\\scripts\\windows\\install-watchdog.ps1")
     else:
         windows_script = str(SKILL / "scripts/windows/install-watchdog.ps1")
+    command = ('powershell.exe -ExecutionPolicy Bypass -File "'
+               + windows_script + '"')
+    if distro:
+        command += ' -Distro "' + distro + '"'
+    command += ' -LauncherPath "' + str(launcher) + '"'
     print("Watchdog install command (run in Windows PowerShell; not run by this installer):")
-    print('  powershell.exe -ExecutionPolicy Bypass -File "'
-          + windows_script + '"')
+    print("  " + command)
+    print("Re-run this installer after a CLI moves (for example an nvm or Node "
+          "change) or after switching the checkout, so the launcher PATH is regenerated.")
     print("Open Codex with Luna medium, invoke $abdullah-orchestrator, and give it a goal.")
 
 

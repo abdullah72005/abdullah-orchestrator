@@ -9,6 +9,7 @@ import fcntl
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -70,6 +71,8 @@ class WatchdogTests(unittest.TestCase):
         cases = {
             "pausedrun": dict(status="paused"),
             "blockedrun": dict(status="blocked"),
+            "planapprovalrun": dict(status="awaiting_plan_approval"),
+            "fallbackapprovalrun": dict(status="needs_fallback_approval"),
             "completerun": dict(status="complete"),
             "cancelledrun": dict(status="cancelled"),
             "manualrun": dict(status="running", automatic=False),
@@ -83,6 +86,39 @@ class WatchdogTests(unittest.TestCase):
         spawn.assert_not_called()
         self.assertEqual(summary["restarted"], 0)
         self.assertEqual(summary["failed"], 0)
+
+    def test_declared_live_owner_with_a_dead_process_is_restarted(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait(timeout=5)
+        folder = self._run("deadliveowner")
+        orc.atomic_json(orc._continuation_owner_path(folder), {
+            "version": orc.CONTINUATION_VERSION,
+            "mode": "per_run_local_supervisor", "run_id": "deadliveowner",
+            "status": "live", "pid": dead.pid})
+        spawn = mock.Mock(return_value={
+            "live": True, "state": "live", "pid": 99,
+            "identity": {"reason": "identity_match"}})
+        with patch.object(orc, "_ensure_continuation_owner", spawn):
+            summary = orc.watchdog_tick()
+        spawn.assert_called_once_with("deadliveowner", reason="watchdog")
+        self.assertEqual(summary["restarted"], 1)
+        self.assertTrue(any(row.get("event") == "owner_restarted_by_watchdog"
+                            for row in self._journal(folder)))
+
+    def test_declared_stopped_failed_or_complete_owner_is_never_restarted(self):
+        spawn = mock.Mock(return_value={"live": True, "state": "live"})
+        for status in ("stopped", "failed", "complete"):
+            run_id = "declared" + status
+            folder = self._run(run_id)
+            state = orc.read_json(folder / "state.json")
+            orc._write_continuation_owner(folder, state, status=status)
+        with patch.object(orc, "_ensure_continuation_owner", spawn):
+            summary = orc.watchdog_tick()
+        spawn.assert_not_called()
+        self.assertEqual(summary["restarted"], 0)
+        reasons = {item.get("reason") for item in summary["details"]}
+        self.assertTrue({"owner_stopped", "owner_failed", "owner_complete"}
+                        <= reasons, reasons)
 
     def test_live_owner_is_not_double_spawned(self):
         folder = self._run("liveowner", owner_live=True)
@@ -121,6 +157,15 @@ class WatchdogTests(unittest.TestCase):
             result = orc.watchdog(once=True)
         self.assertEqual(result, 0)
         self.assertIn("another instance", output.getvalue())
+
+    def test_warns_when_clis_are_absent_from_path(self):
+        output = io.StringIO()
+        with patch.object(orc.shutil, "which", return_value=None), \
+                patch.object(orc.sys, "stdout", output):
+            result = orc.watchdog(once=True)
+        self.assertEqual(result, 0)
+        self.assertIn("restarted owners will not be able to dispatch; "
+                      "re-run install_wsl.py", output.getvalue())
 
 
 if __name__ == "__main__":

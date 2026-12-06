@@ -6,23 +6,29 @@
 .DESCRIPTION
   Creates (or replaces) the task "AbdullahOrchestratorWatchdog" for the current
   user. The task starts at logon and repeats every 10 minutes indefinitely. Its
-  action keeps a long-running WSL watchdog alive, which in turn keeps the WSL VM
-  up so detached per-run owners are not killed by WSL idle shutdown. The
-  watchdog's state-directory lock makes duplicate starts harmless.
+  action runs the installer-generated launcher through a headless console, which
+  keeps a long-running WSL watchdog alive without a visible window. The watchdog
+  keeps the WSL VM up so detached per-run owners are not killed by WSL idle
+  shutdown, and its state-directory lock makes duplicate starts harmless.
 
   This script does not modify the WSL installation, the orchestrator config or
   any saved run. It only registers a Windows Task Scheduler entry.
 
 .PARAMETER Distro
-  WSL distribution name. Defaults to the first registered WSL distribution.
+  WSL distribution name. Defaults to the default WSL distribution reported by
+  `wsl.exe --exec printenv WSL_DISTRO_NAME`.
 
-.PARAMETER OrchestratorPath
-  Absolute Linux path to the installed orchestrator.py inside WSL. Defaults to
-  the installer's discovery link:
-  $HOME/.agents/skills/abdullah-orchestrator/scripts/orchestrator.py
+.PARAMETER LauncherPath
+  Absolute Linux path to the installer-generated watchdog-launch.sh. Defaults to
+  $HOME/.config/abdullah-orchestrator/watchdog-launch.sh in the default distro.
+  Re-run scripts/install_wsl.py after a CLI moves or the checkout changes.
 
 .PARAMETER TaskName
   Scheduled task name. Defaults to AbdullahOrchestratorWatchdog.
+
+.PARAMETER NoHeadless
+  Fallback: run wsl.exe directly and accept a visible console window. The
+  default uses conhost.exe --headless so no window stays open.
 
 .PARAMETER WhatIf
   Print the exact action, triggers and settings without registering the task.
@@ -31,51 +37,69 @@
   powershell -ExecutionPolicy Bypass -File .\install-watchdog.ps1 -WhatIf
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File .\install-watchdog.ps1
+  powershell -ExecutionPolicy Bypass -File .\install-watchdog.ps1 `
+    -Distro Ubuntu -LauncherPath /home/you/.config/abdullah-orchestrator/watchdog-launch.sh
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$Distro,
-    [string]$OrchestratorPath,
-    [string]$TaskName = "AbdullahOrchestratorWatchdog"
+    [string]$LauncherPath,
+    [string]$TaskName = "AbdullahOrchestratorWatchdog",
+    [switch]$NoHeadless
 )
 
 $ErrorActionPreference = "Stop"
 
+function Clear-Nul([string]$Value) {
+    if ($null -eq $Value) { return "" }
+    return ($Value -replace "`0", "").Trim()
+}
+
 if (-not $Distro) {
-    $Distro = (& wsl.exe -l -q 2>$null |
-        Where-Object { $_.Trim() } |
-        Select-Object -First 1)
-    if ($Distro) { $Distro = $Distro.Trim() }
-}
-if (-not $Distro) {
-    throw "No WSL distribution was found. Pass -Distro explicitly."
+    $Distro = Clear-Nul (& wsl.exe --exec printenv WSL_DISTRO_NAME 2>$null)
+    if (-not $Distro) {
+        throw ("Could not determine the default WSL distribution. " +
+               "Pass -Distro with the exact distribution name.")
+    }
 }
 
-if (-not $OrchestratorPath) {
-    $OrchestratorPath = (& wsl.exe -d $Distro -- sh -lc `
-        'printf %s "$HOME/.agents/skills/abdullah-orchestrator/scripts/orchestrator.py"' 2>$null)
-    if ($OrchestratorPath) { $OrchestratorPath = $OrchestratorPath.Trim() }
-    if (-not $OrchestratorPath) { $OrchestratorPath = "" }
+if (-not $LauncherPath) {
+    $LinuxHome = Clear-Nul (& wsl.exe -d $Distro --exec printenv HOME 2>$null)
+    if (-not $LinuxHome) {
+        throw ("Could not determine the WSL home directory for distro '$Distro'. " +
+               "Pass -LauncherPath with the absolute path to watchdog-launch.sh.")
+    }
+    $LauncherPath = ($LinuxHome.TrimEnd("/") +
+        "/.config/abdullah-orchestrator/watchdog-launch.sh")
 }
-if (-not $OrchestratorPath.StartsWith("/")) {
-    throw ("OrchestratorPath must be an absolute Linux path. " +
-           "Run scripts/install_wsl.py first or pass -OrchestratorPath " +
-           "'/home/<user>/.agents/skills/abdullah-orchestrator/scripts/orchestrator.py'.")
+if (-not $LauncherPath.StartsWith("/")) {
+    throw ("LauncherPath must be an absolute Linux path. Run " +
+           "scripts/install_wsl.py first or pass -LauncherPath explicitly.")
 }
 
-$argument = "-d `"$Distro`" -- python3 `"$OrchestratorPath`" watchdog --interval 600"
+$Wsl = "$env:SystemRoot\System32\wsl.exe"
+$WslArgument = "-d `"$Distro`" --exec /bin/sh `"$LauncherPath`""
+if ($NoHeadless) {
+    $Execute = $Wsl
+    $Argument = $WslArgument
+    $WindowMode = "visible console (fallback)"
+} else {
+    $Execute = "$env:SystemRoot\System32\conhost.exe"
+    $Argument = "--headless `"$Wsl`" $WslArgument"
+    $WindowMode = "headless conhost"
+}
 
-$action = New-ScheduledTaskAction -Execute "wsl.exe" -Argument $argument
+$action = New-ScheduledTaskAction -Execute $Execute -Argument $Argument
 $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
-    -RepetitionInterval (New-TimeSpan -Minutes 10) `
-    -RepetitionDuration ([TimeSpan]::MaxValue)
+    -RepetitionInterval (New-TimeSpan -Minutes 10)
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew
+# Hides the task from the Task Scheduler list only; the headless action above is
+# what prevents a visible console window.
 $settings.Hidden = $true
 
 $description = ("Abdullah Orchestrator watchdog: keeps a WSL supervisor alive " +
@@ -84,11 +108,12 @@ $description = ("Abdullah Orchestrator watchdog: keeps a WSL supervisor alive " 
 
 Write-Output "Scheduled task definition:"
 Write-Output ("  TaskName : " + $TaskName)
-Write-Output ("  Action   : wsl.exe " + $argument)
+Write-Output ("  Action   : " + $Execute + " " + $Argument)
+Write-Output ("  Window   : " + $WindowMode)
 Write-Output ("  Triggers : AtLogOn(" + $env:USERNAME + "); repeat every 10 minutes indefinitely")
-Write-Output ("  Settings : IgnoreNew; no execution time limit; run on battery; hidden")
+Write-Output ("  Settings : IgnoreNew; no execution time limit; run on battery; hidden from the task list")
 Write-Output ("  Distro   : " + $Distro)
-Write-Output ("  Script   : " + $OrchestratorPath)
+Write-Output ("  Launcher : " + $LauncherPath)
 
 if ($PSCmdlet.ShouldProcess($TaskName, "Register scheduled task")) {
     Register-ScheduledTask `
