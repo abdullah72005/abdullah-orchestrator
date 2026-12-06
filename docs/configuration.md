@@ -18,16 +18,17 @@ final candidate or review, and supervisor checks run on the integrated candidate
 The Reviewer must provide coverage evidence for any missing helper slice before
 its review can advance.
 
-The `1.3.5` release keeps ordinary project commands and local development tools
-admitted by default. `verification.command_policy` still documents the legacy
-rejection flags and operator exceptions, but they are diagnostics rather than
-the permission gate: only malformed argv and unconditional
-push/deploy/publish/network/destructive/production categories refuse.
-Operating-system package managers and `sudo` remain outside ordinary project
-work. Interactive host trials for this batch were not run; the `1.3.4` and
-`1.3.3` host evidence
-remains historical and is not evidence of a new Desktop or Claude Code
-acceptance run.
+The `1.4.0` release makes ordinary project commands and local development tools
+admitted by default. `verification.command_policy` still accepts the legacy
+rejection flags for diagnostics and operator exceptions, but they are not the
+permission gate: only malformed argv and unconditional
+push/deploy/publish/network/destructive/production categories refuse. The dead
+`reject_shell_wrappers` option is removed from the shipped defaults; an older
+config that still contains it loads and ignores it. Operating-system package
+managers and `sudo` remain outside ordinary project
+work. Long unattended runs use the watchdog described in
+[installation](installation.md#keep-unattended-runs-alive-watchdog); it is a
+separate Windows scheduled task, not another approval or workflow layer.
 
 All model choices, limits, permissions, and verification policy live in one
 JSON file. This page documents every field, what is actually configurable, and

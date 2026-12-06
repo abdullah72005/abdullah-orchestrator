@@ -1,6 +1,6 @@
 # Installation
 
-This guide installs the public `v1.3.5` release from a fresh clone. It verifies
+This guide installs the public `v1.4.0` release from a fresh clone. It verifies
 the installation without spending a model call, and shows how to upgrade, roll
 back and uninstall.
 
@@ -65,12 +65,12 @@ would move work to unexpected API billing.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.3.5          # the latest tagged release
+git checkout v1.4.0          # the latest tagged release
 python3 scripts/install_wsl.py --register-codex
 ```
 
-> **`v1.3.5` is the latest tagged release.**
-> Check out `v1.3.5` for a reproducible tagged install, or `main` for the latest
+> **`v1.4.0` is the latest tagged release.**
+> Check out `v1.4.0` for a reproducible tagged install, or `main` for the latest
 > state. Windows Codex Desktop acceptance is pending. Install the older
 > `v1.3.4`, `v1.3.2`, `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0` tag only
 > when you specifically need that tagged release.
@@ -432,6 +432,53 @@ execution-environment line such as
 > immediately unless `--background` is given. See
 > [troubleshooting](troubleshooting.md#cli-start-dispatched-models-immediately).
 
+### Keep unattended runs alive (watchdog)
+
+A per-run continuation owner is not a system service. Windows sleep, a reboot,
+Windows Update, `wsl --shutdown` or WSL idle termination can kill it. The
+watchdog is a separate long-running WSL process that restarts a dead owner of an
+automatic, non-final run. It never resumes a paused or blocked run, never
+resets a retry boundary, never approves anything and never changes a run beyond
+what `attach` already does.
+
+`install_wsl.py` prints the exact install command at the end of installation but
+does not run it. Run it yourself in Windows PowerShell:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File "\\wsl.localhost\<DISTRO>\<SKILL_DIR>\scripts\windows\install-watchdog.ps1"
+```
+
+The script registers the per-user task `AbdullahOrchestratorWatchdog` with:
+
+- triggers at logon and every 10 minutes indefinitely;
+- action `wsl.exe -d <distro> -- python3 <installed orchestrator.py> watchdog
+  --interval 600`, hidden;
+- settings that ignore a new instance while one runs, impose no execution time
+  limit, run on battery, and keep only one instance.
+
+It accepts `-Distro` (default: the first registered WSL distribution) and
+`-OrchestratorPath` (default: the installer's
+`$HOME/.agents/skills/abdullah-orchestrator/scripts/orchestrator.py`). Use
+`-WhatIf` to print the definition without registering it. Remove the task with
+`uninstall-watchdog.ps1`.
+
+The long-running `wsl.exe` is deliberate: it keeps the WSL VM alive so detached
+owners are not killed by WSL idle shutdown. The 10-minute repeat restarts the
+watchdog if it exits, and the watchdog's state-directory lock makes duplicate
+starts harmless. A second watchdog instance prints a short message and exits 0.
+
+Two live checks are the operator's responsibility:
+
+1. After `wsl --shutdown`, wait up to 10 minutes. The scheduled task must bring
+   the watchdog back, and an active run's owner must restart by itself.
+2. During unattended runs, disable Windows sleep on AC, for example
+   `powercfg /change standby-timeout-ac 0`, or use PowerToys Awake. A sleeping
+   host cannot execute jobs even with a watchdog.
+
+The repository's fixtures validate the watchdog's selection, journaling and
+single-instance lock, and read the generated task definition. They do not run
+PowerShell or touch the real Task Scheduler; those two live checks remain open.
+
 ## 6. Verify the installation without spending a model call
 
 ```bash
@@ -472,13 +519,13 @@ followed by a preflight. Your config and run state are separate and untouched.
 cd /path/to/abdullah-orchestrator
 git fetch --tags origin
 git status --short                 # stop if you have local changes you care about
-git checkout v1.3.5                # latest tagged release
+git checkout v1.4.0                # latest tagged release
 python3 -m unittest discover -s scripts/tests
 python3 scripts/orchestrator.py doctor --project /absolute/path/to/dev/repo
 ```
 
 Release tags are `v1.0.0`, `v1.2.2`, `v1.2.3`, `v1.2.4`, `v1.3`, `v1.3.1`,
-`v1.3.2`, `v1.3.4` and `v1.3.5`. The [changelog](../CHANGELOG.md#135--2026-12-06) records
+`v1.3.2`, `v1.3.4`, `v1.3.5` and `v1.4.0`. The [changelog](../CHANGELOG.md#140--2026-12-06) records
 the current release, its verification limits and earlier releases. `main` may be
 ahead of the latest tag as later documentation or fixes land.
 

@@ -6,7 +6,7 @@ what each one controls.
 
 | Identifier | Current value | Where it lives | What breaks if you change it |
 |---|---|---|---|
-| **Public product version** | `1.3.5` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
+| **Public product version** | `1.4.0` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
 | **Supervisor protocol version** | `3.1.0` | `SUPERVISOR_VERSION`; pinned in `runtime.supervisor_version` | A pin mismatch refuses to run; saved runs record it and report `supervisor_changed`. |
 | **State schema version** | `3` | `state.json` → `schema_version` | Older state needs an explicit, backup-first `migrate-run`; newer state is refused. |
 | **Config schema version** | `3` | `config.json` → `schema_version` | A newer config schema is refused rather than silently reinterpreted. |
@@ -24,7 +24,7 @@ python3 scripts/orchestrator.py version
 ```json
 {
   "product": "abdullah-orchestrator",
-  "product_version": "1.3.5",
+  "product_version": "1.4.0",
   "supervisor_version": "3.1.0",
   "state_schema_version": 3,
   "config_schema_version": 3,
@@ -69,6 +69,7 @@ schema ordering.
 | `v1.3.1` | Migration route proof, controlling-turn continuity and long-running activity evidence | Public patch release |
 | `v1.3.2` | Reviewer-reset recovery, pre-dispatch evidence admission and identity-bound progress | Public patch release; Desktop acceptance pending |
 | `v1.3.4` | v1.3.3 worker concurrency plus Claude setup health, isolation and recovery fixes | Public release; Claude CLI fixtures cover setup/isolation, interactive Claude and Desktop Code trials skipped |
+| `v1.4.0` | AFK readiness: typed recovery classes, quota/network waits, durable waits, report re-ask, correction budget 7 with one replan, brief copying, OpenCode V2 stdin, owner watchdog and bounded helper evidence | Public release; fixtures plus one Architect transport probe only, live soak/watchdog/limit gates separate |
 | `v1.3.5` | Ordinary-development command admission, Implementer `.env`/Docker workflows, grouped preflight, verification-only batches and compatible OpenCode upgrades | Public release; focused fixtures and fake Docker only, live host gates separate |
 | `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
 | `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
@@ -80,6 +81,28 @@ schema ordering.
 The `v1.3` tag and GitHub Release identify that release; at that tag
 `PRODUCT_VERSION` was `1.3.0`. Tags are never force-moved or deleted. If a release
 must be corrected, publish a new patch tag rather than rewriting an existing one.
+
+## Migrating to 1.4.0
+
+Version `1.4.0` keeps supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. Existing `1.3.5`
+runs stay readable. Recovery now distinguishes quota, network, `worker_lost`,
+report-ingestion and deterministic failures; quota waits honour parsed reset
+times up to `limits.max_quota_wait_hours`, network failures back off, and the
+streak-scoped budget resets on success. Durable waits survive suspend and
+reboot. The correction budget is 7 with one automatic diagnose → replan before
+a second exhaustion. Referenced brief files are copied into the run. OpenCode
+V2 prompts travel on stdin, so only `max_context_chars` bounds them. Helper
+reports over the handoff bound are kept as labelled truncated evidence, and
+`reject_shell_wrappers` is removed from the shipped config; a config that still
+contains it loads and ignores it. A Windows watchdog task can restart dead
+owners after sleep, reboot or `wsl --shutdown`.
+
+Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
+probe were used for this release. The live gates still open are the soak run on
+`host: claude`, the watchdog after `wsl --shutdown`, and real provider limit
+strings (quota reset text and exit codes). No live multi-hour run, real Docker
+daemon or installed-copy Task Scheduler registration was exercised.
 
 ## Migrating to 1.3.5
 

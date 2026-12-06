@@ -228,7 +228,36 @@ foreground call, so **Windows desktop, in-app Stop and desktop fresh-thread
 recovery were not exercised and remain an open acceptance gate.** Supervisor
 verification success is reported separately from Desktop acceptance.
 
-## 1c. v1.3.5 release
+## 1c. v1.4.0 release
+
+The v1.4.0 release is the AFK-readiness batch. It adds typed recovery classes
+for quota, network, `worker_lost`, report ingestion and deterministic failures;
+quota waits honour parsed reset times up to `limits.max_quota_wait_hours` and
+network failures back off; the recovery budget is streak-scoped and durable
+waits survive suspend/reboot; a malformed report is repaired and re-asked once;
+the correction budget is 7 with one automatic diagnose → replan; referenced
+briefs are copied into the run; OpenCode V2 prompts travel on stdin; a Windows
+watchdog restarts dead owners; paid helper reports are truncated into labelled
+untrusted evidence; and the dead `reject_shell_wrappers` option is removed.
+
+Deterministic fixtures in `test_v14_b02_transport.py`,
+`test_v14_b02_watchdog.py`, `test_v14_b02_watchdog_scripts.py` and
+`test_v14_b02_config.py`, plus the updated v1.2.2 reviewer-packet, v1.3.3 helper
+and v3.1 Antigravity fixtures, cover the batch. The required full suite was run
+once at final HEAD in a fresh clone on the Linux filesystem; see the completion
+report for the exact command and counts.
+
+Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
+probe (234,320-byte prompt, sentinel returned) were used. The live gates still
+open are:
+
+- the soak run on `host: claude`;
+- the watchdog after `wsl --shutdown`, including that an active run's owner
+  restarts within 10 minutes;
+- real provider limit strings (quota reset text and exit codes);
+- a real Docker daemon and an installed-copy Task Scheduler registration.
+
+## 1d. v1.3.5 release
 
 The v1.3.5 release simplifies ordinary development: planned project commands,
 package managers, test runners, repository scripts, shell wrappers and local
@@ -264,7 +293,7 @@ single-dash Compose option cluster with an attached value (for example `-wdev`)
 is conservatively refused as detach; and the full default discovery suite was
 not run to completion on the `/mnt/c` checkout.
 
-## 1d. v1.3.4 release
+## 1e. v1.3.4 release
 
 The v1.3.4 release includes the v1.3.3 worker-concurrency changes and the
 Claude setup, health, executable-discovery, strict-MCP isolation and
@@ -276,7 +305,7 @@ Interactive Claude CLI and Desktop Code trials were skipped at the operator's
 request, so no live host compatibility, desktop progress/observer, cancellation
 or reattach claim is made from this release.
 
-## 1e. v1.3.2 coordinator candidate
+## 1f. v1.3.2 coordinator candidate
 
 The v1.3.2 candidate continues the interactive foreground workflow and keeps the
 supervisor protocol, state/config schema, report contract and evidence schema
