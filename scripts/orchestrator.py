@@ -832,6 +832,16 @@ def _validated_config(cfg):
         raise ValueError("workers must be an object")
     if not isinstance(cfg.get("limits"), dict):
         raise ValueError("limits must be an object")
+    quota_wait = cfg["limits"].get("max_quota_wait_hours")
+    if quota_wait is not None:
+        if isinstance(quota_wait, bool) or not isinstance(quota_wait, numbers.Number):
+            raise ValueError("limits.max_quota_wait_hours must be a positive number")
+        try:
+            positive = math.isfinite(float(quota_wait)) and float(quota_wait) > 0
+        except (TypeError, ValueError, OverflowError):
+            positive = False
+        if not positive:
+            raise ValueError("limits.max_quota_wait_hours must be a positive number")
     grant_lock_wait_seconds(cfg)
     for role in ("explorer", "implementer", "reviewer"):
         if role not in workers:
@@ -13723,7 +13733,7 @@ def _report_reask_supported(format_name):
 def extract_cli_report(format_name, out: str, path: Path, kind=None,
                        expected_session=None, require_terminal=False,
                        require_contract=False, diagnostics=None,
-                       repair_unescaped=False):
+                       repair_unescaped=False, cfg=None):
     if format_name == "codex":
         report_file = path / "last-message.json"
         if not report_file.exists():
@@ -13746,7 +13756,7 @@ def extract_cli_report(format_name, out: str, path: Path, kind=None,
             require_terminal=require_terminal, diagnostics=diagnostics, kind=kind)
     if format_name == "claude":
         data = parse_json_object(out)
-        failure = claude_result_failure(data)
+        failure = claude_result_failure(data, cfg=cfg)
         if failure is not None:
             raise failure
         if isinstance(data.get("structured_output"), dict):
@@ -16536,7 +16546,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             report, session_id = extract_cli_report(
                 output_format, output, jpath, kind=check_kind,
                 expected_session=continuation, require_terminal=True,
-                require_contract=require_contract, diagnostics=ingestion)
+                require_contract=require_contract, diagnostics=ingestion,
+                cfg=cfg)
         except ReportIngestionError as exc:
             # 1. Apply the existing deterministic repair before any model call.
             repaired = None
@@ -16546,7 +16557,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                     output_format, output, jpath, kind=check_kind,
                     expected_session=continuation, require_terminal=True,
                     require_contract=require_contract, diagnostics=ingestion,
-                    repair_unescaped=True)
+                    repair_unescaped=True, cfg=cfg)
             except ReportIngestionError as repair_exc:
                 repair_error = repair_exc
             if repaired is not None:

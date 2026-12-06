@@ -155,8 +155,8 @@ class NetworkRecoveryTests(unittest.TestCase):
             self.moment - dt.timedelta(seconds=1))
 
     def test_fast_network_failures_back_off_without_budget(self):
-        expected = [30, 60, 120, 240, 480, 900, 900]
-        for index, seconds in enumerate(expected):
+        for index in range(20):
+            expected = min(900, 30 * (2 ** index))
             attempt = reserve(self.state)
             close(self.state, attempt, "network", budgeted=False,
                   reason_code="network_fast")
@@ -166,11 +166,11 @@ class NetworkRecoveryTests(unittest.TestCase):
             self.assertEqual(wait["class"], "network")
             self.assertAlmostEqual(
                 orc._clock_moment(record["resume_not_before"])
-                .__sub__(self.moment).total_seconds(), seconds, delta=2)
+                .__sub__(self.moment).total_seconds(), expected, delta=2)
             self.assertFalse(attempt["budgeted"])
             self.assertEqual(
                 orc._automatic_recovery_view(self.state)["attempts"], 0)
-            self._advance(seconds + 1)
+            self._advance(expected + 1)
             self._clamp_wait_elapsed()
         boundary = self.state["retry_ledger"]["boundaries"][
             orc.retry_boundary_key(self.state)]
@@ -190,6 +190,14 @@ class NetworkRecoveryTests(unittest.TestCase):
         self.assertEqual(decision["action"], "exhaust")
 
     def test_slow_network_failure_consumes_one_transient_attempt(self):
+        fast = orc.classify_dispatch_failure(
+            orc.NetworkFailure("ECONNRESET"), spawned=True,
+            elapsed_seconds=119)
+        self.assertFalse(fast["budgeted"])
+        slow = orc.classify_dispatch_failure(
+            orc.NetworkFailure("ECONNRESET"), spawned=True,
+            elapsed_seconds=120)
+        self.assertTrue(slow["budgeted"])
         attempt = reserve(self.state)
         close(self.state, attempt, "network", budgeted=True,
               reason_code="network_slow")
@@ -293,6 +301,8 @@ class DurableWaitTests(unittest.TestCase):
             admission = orc._automatic_recovery_conditions(
                 restarted, now_moment=orc._clock_moment())
             self.assertTrue(admission["allowed"], admission)
+            decision = orc._automatic_owner_step(Path("unused"), restarted)
+            self.assertEqual(decision["action"], "resume")
 
     def test_pause_and_cancel_end_wait_immediately(self):
         state = recovery_state()
