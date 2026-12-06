@@ -40,7 +40,11 @@ remain readable.
 - Dotenv-derived values are redacted from exported review/status logs, argv and
   projection JSON while raw logs and digests remain in restricted supervisor
   evidence. Redacted projection logs carry their own hash, an explicit
-  limitation and preserved exit-code/execution binding.
+  limitation and preserved exit-code/execution binding. Collection walks
+  dot-directories and reports completeness; when a file/value/byte limit is
+  reached or a file cannot be read, logs, argv and the authoritative record are
+  omitted from the readable projection instead of exporting partially redacted
+  text.
 - Automatic OpenCode rebinding now requires a bounded live effective-profile
   probe of the exact changed binary, bound to the role, dialect and project.
   Failed or unavailable probes leave the old pin intact; unchanged executables

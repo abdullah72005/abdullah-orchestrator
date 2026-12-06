@@ -237,11 +237,17 @@ effective-profile probe of the exact changed binary, not generated rules alone.
 Admission and spawn both resolve the executable through the scrubbed check
 `PATH` and verify its SHA-256 identity; a replacement between preflight and
 execution fails closed. Preflight, evidence and reuse all call the same policy.
-Dotenv-derived values are redacted from exported review/status logs and argv
-while raw logs and digests stay in the restricted supervisor evidence. Arbitrary
-code inside an allowed test runner is outside the isolation boundary: the
-policy prevents accidental deployment/installation commands, not malicious test
-code.
+Dotenv-derived values are redacted on a best-effort basis from exported
+review/status logs and argv while raw logs and digests stay in the restricted
+supervisor evidence. Collection covers dotenv-named files (including
+dot-directories) up to explicit file/value/byte limits. If any limit is reached
+or a file cannot be read, the export fails closed: check logs, argv and the
+authoritative verification record are omitted from the readable projection and
+an explicit limitation is recorded. Known non-goals: values shorter than
+`DOTENV_VALUE_MIN_CHARS`, values not stored in a dotenv-named file, and values
+removed from dotenv files before the projection is built. Arbitrary code inside
+an allowed test runner is outside the isolation boundary: the policy prevents
+accidental deployment/installation commands, not malicious test code.
 
 **This is not filesystem, network or credential isolation.** It does not prevent
 an allowed command from touching files, the network, or credentials.

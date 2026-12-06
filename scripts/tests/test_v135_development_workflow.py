@@ -211,7 +211,7 @@ class DockerLaunchAdaptationTests(unittest.TestCase):
                 result.stdout = json.dumps(document)
             return result
 
-        planned = ["docker", "compose", "run", "--rm", "web", "pytest", "-d"]
+        planned = ["docker", "compose", "run", "--rm", "web", "pytest", "-dT"]
         policy = orc.verification_command_policy(
             planned, shipped_config(), project=project)
         with patch.object(orc, "_docker_probe_binary",
@@ -222,17 +222,29 @@ class DockerLaunchAdaptationTests(unittest.TestCase):
             label_holder["label"] = proof["attempt_label"]
             proof = orc.finalize_docker_source(proof, project)
         self.assertTrue(proof["attested"], proof)
-        self.assertEqual(executed[-1], "-d")
+        self.assertEqual(executed[-1], "-dT")
         self.assertEqual(proof["execution"]["container_command"]["argv"],
-                         ["pytest", "-d"])
-        with patch.object(orc.subprocess, "run",
-                          side_effect=AssertionError("must not probe")), \
-                patch.object(orc, "_docker_probe_binary",
-                             side_effect=AssertionError("must not probe")):
-            with self.assertRaisesRegex(RuntimeError, "detach"):
-                orc.prepare_docker_check(
-                    project, ["docker", "compose", "run", "--detach", "web",
-                              "pytest"], cfg=shipped_config(), policy=None)
+                         ["pytest", "-dT"])
+        for option in ("--detach", "--detach=true", "--detach=1", "-dT", "-Td"):
+            with self.subTest(option=option):
+                with patch.object(
+                        orc.subprocess, "run",
+                        side_effect=AssertionError("must not probe")), \
+                        patch.object(orc, "_docker_probe_binary",
+                                     side_effect=AssertionError("must not probe")):
+                    with self.assertRaisesRegex(RuntimeError, "detach"):
+                        orc.prepare_docker_check(
+                            project, ["docker", "compose", "run", option,
+                                      "web", "pytest"],
+                            cfg=shipped_config(), policy=None)
+        with patch.object(orc, "_docker_probe_binary",
+                          return_value=("docker", True)), \
+                patch.object(orc.subprocess, "run", side_effect=runner):
+            _proof, executed = orc.prepare_docker_check(
+                project, ["docker", "compose", "run", "--detach=false",
+                          "web", "pytest"],
+                cfg=shipped_config(), policy=None)
+        self.assertIn("--detach=false", executed)
 
 
 class DockerCleanupTests(unittest.TestCase):
@@ -903,7 +915,8 @@ class DotenvEvidenceRedactionTests(unittest.TestCase):
         short = orc.short_log_evidence(evidence)[0]
         self.assertNotIn(value, short["output_tail"])
         self.assertNotIn(value, " ".join(short["argv"]))
-        secrets = orc._dotenv_secret_values(self.project)
+        secrets, complete = orc._dotenv_secret_values(self.project)
+        self.assertTrue(complete)
         self.assertIn(value, secrets)
         self.assertNotIn("example-placeholder", secrets)
         projection, rejection = orc.prepare_review_projection(
@@ -922,6 +935,89 @@ class DotenvEvidenceRedactionTests(unittest.TestCase):
         self.assertIn("useful diagnostic", projected_log)
         self.assertIn(value, Path(evidence["commands"][0]["log"]).read_text(
             encoding="utf-8"))
+
+    def _evidence_for(self, code):
+        check = [sys.executable, "-c", code]
+        batch = {"title": "dotenv", "goal": "verify", "acceptance": ["works"],
+                 "checks": [check], "risk": "ordinary"}
+        self.state.update({
+            "plan_version": "plan-dotenv", "plan_revision": 1,
+            "amendment_epoch": 0, "batch_index": 0,
+            "plan": plan_with([check])})
+        evidence = orc.run_checks(
+            self.rundir, self.state, self.cfg, self.project, batch)
+        self.assertTrue(evidence["passed"], evidence)
+        package = orc.verification_evidence_package(
+            {"path": evidence["path"], "passed": True,
+             "candidate_hash": evidence["after_hash"]},
+            evidence["after"], run_id="test-run00")
+        return evidence, package, batch
+
+    def test_more_than_the_value_limit_fails_closed(self):
+        secret = "value_secret_079"
+        (self.project / ".env").write_text(
+            "\n".join(f"VALUE_SECRET_{i:03d}=value_secret_{i:03d}"
+                      for i in range(80)) + "\n")
+        secrets, complete = orc._dotenv_secret_values(self.project)
+        self.assertFalse(complete)
+        self.assertNotIn(secret, secrets)
+        evidence, package, _batch = self._evidence_for(
+            f"print('useful {secret}')")
+        command = package["commands"][0]
+        self.assertTrue(command["log_omitted"])
+        self.assertTrue(command["dotenv_redaction"]["incomplete"])
+        self.assertEqual(command["output_tail"], orc.DOTENV_REDACTION)
+        self.assertEqual(command["argv"], [orc.DOTENV_REDACTION])
+        self.assertNotIn(secret, json.dumps(package))
+        self.assertTrue(any("could not be proven" in item["reason"]
+                            for item in package["limitations"]))
+        copied = orc._verification_projection_copy(
+            package, project=self.project)
+        self.assertIsNone(copied["commands"][0]["_log"])
+        self.assertTrue(copied["commands"][0]["projection_log_omitted"])
+        self.assertNotIn(secret, json.dumps(copied))
+        short = orc.short_log_evidence(evidence)[0]
+        self.assertEqual(short["output_tail"], orc.DOTENV_REDACTION)
+        self.assertNotIn(secret, json.dumps(short))
+        self.assertIn(secret, Path(evidence["commands"][0]["log"]).read_text())
+
+    def test_dot_directory_dotenv_is_redacted(self):
+        value = "dotenv-docker-999"
+        (self.project / ".docker").mkdir()
+        (self.project / ".docker" / ".env").write_text(
+            f"DB_PASSWORD={value}\n")
+        secrets, complete = orc._dotenv_secret_values(self.project)
+        self.assertTrue(complete)
+        self.assertIn(value, secrets)
+        _evidence, package, _batch = self._evidence_for(
+            f"print('useful {value}')")
+        self.assertNotIn(value, json.dumps(package))
+        self.assertIn("useful", package["commands"][0]["output_tail"])
+
+    def test_oversized_dotenv_fails_closed(self):
+        (self.project / ".env").write_text("A=" + "x" * 70000 + "\n")
+        _secrets, complete = orc._dotenv_secret_values(self.project)
+        self.assertFalse(complete)
+        _evidence, package, _batch = self._evidence_for(
+            "print('useful oversized')")
+        self.assertTrue(package["commands"][0]["log_omitted"])
+        self.assertEqual(package["commands"][0]["output_tail"],
+                         orc.DOTENV_REDACTION)
+
+    def test_vendored_dotenv_does_not_fail_closed(self):
+        (self.project / ".venv" / "lib" / "pkg").mkdir(parents=True)
+        (self.project / ".venv" / "lib" / "pkg" / ".env").write_text(
+            "VENDORED_SECRET=vendored-secret-123\n")
+        (self.project / ".env").write_text("TOKEN=ordinary-value-123\n")
+        secrets, complete = orc._dotenv_secret_values(self.project)
+        self.assertTrue(complete)
+        self.assertIn("ordinary-value-123", secrets)
+        self.assertNotIn("vendored-secret-123", secrets)
+        _evidence, package, _batch = self._evidence_for(
+            "print('useful ordinary')")
+        self.assertFalse(package["commands"][0]["log_omitted"])
+        self.assertIn("useful ordinary",
+                      package["commands"][0]["output_tail"])
 
 
 class RuntimeInputTests(unittest.TestCase):

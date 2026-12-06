@@ -413,7 +413,9 @@ still fail closed. The Implementer may install dependencies, manage local
 Docker services, build or pull development images and read or edit a scoped
 project `.env`; helpers and the independent Reviewer remain read-only, and
 secret contents are excluded from copied review evidence. Dotenv-derived values
-are redacted from exported logs/argv while raw artifacts stay restricted.
+are redacted from exported logs/argv while raw artifacts stay restricted; when
+the bounded dotenv collection cannot be proven complete, exported logs, argv and
+the raw verification record are omitted with an explicit limitation.
 Operating-system package management and unrelated checkout changes remain
 outside project work. `docker compose run --rm` is adapted to a foreground
 launch that preserves the approved argv, records what actually ran, and removes

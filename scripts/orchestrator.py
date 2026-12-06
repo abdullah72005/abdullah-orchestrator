@@ -9012,6 +9012,11 @@ def _compose_recipe_parts(argv, project):
         if token in COMPOSE_SAFE_RUN_OPTIONS:
             index += 1
             continue
+        if (token.startswith("--detach=")
+                and token.split("=", 1)[1].strip().casefold() == "false"):
+            # An explicit false is a supported no-op; any other value detaches.
+            index += 1
+            continue
         if token == "--":
             index += 1
             service_index = index
@@ -17666,6 +17671,30 @@ def bind_compose_attempt(cmd, proof):
     return bound
 
 
+def _compose_detach_requested(options):
+    """Whether Compose's own options request detached execution."""
+    value_options = set(COMPOSE_SAFE_VALUE_OPTIONS) | {"--label"}
+    index = 0
+    while index < len(options):
+        token = str(options[index])
+        if token in value_options:
+            index += 2
+            continue
+        if token == "--detach":
+            return True
+        if token.startswith("--detach="):
+            if token.split("=", 1)[1].strip().casefold() != "false":
+                return True
+            index += 1
+            continue
+        if token.startswith("-") and not token.startswith("--"):
+            # Short boolean clusters such as -dT and -Td mean detach + no TTY.
+            if "d" in token[1:]:
+                return True
+        index += 1
+    return False
+
+
 def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
                          env=None):
     """Admit attestable Compose checks and return the argv to execute.
@@ -17674,8 +17703,9 @@ def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
     before it can be observed, so the launch is adapted to keep the container
     (same service, mount, working directory and inner command).  The approved
     argv is recorded unchanged and the executed argv carries the adaptation, so
-    evidence still proves what actually ran.  The one-off container is removed
-    afterwards with ``docker compose rm -f <service>``.
+    evidence still proves what actually ran.  The supervisor removes the exact
+    attested one-off container after the check finishes (or by attempt label if
+    the check is interrupted).
     """
     cfg = cfg or config()
     if not (cfg.get("verification") or {}).get("require_docker_source_proof"):
@@ -17712,15 +17742,13 @@ def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
             "planned_argv": list(argv),
             "note": ("--rm was omitted for this launch so the supervisor can "
                      "attest the one-off container; the same service, mount, "
-                     "working directory and inner command run. Remove the "
-                     "container afterwards with `docker compose rm -f "
-                     "<service>`."),
+                     "working directory and inner command run. The supervisor "
+                     "removes the exact attested container after the check."),
         }
     # Only Compose's own options can request detach.  An inner command with its
     # own -d (for example a test runner flag) must arrive intact.
     compose_options = args[:option_end]
-    if op == "run" and ("-d" in compose_options
-                        or "--detach" in compose_options):
+    if op == "run" and _compose_detach_requested(compose_options):
         raise RuntimeError(
             "Compose run --detach returns before the check finishes, so its "
             "exit status, log and container cannot be attested; the check was "
@@ -20165,21 +20193,32 @@ DOTENV_VALUE_MIN_CHARS = 6
 DOTENV_SECRET_LIMIT = 64
 
 
-def _dotenv_secret_values(project, *, limit=DOTENV_SECRET_LIMIT):
-    """Bounded literal values from project dotenv files, longest first."""
+DOTENV_FILE_BYTES = 65536
+
+
+def _dotenv_secret_values(project, *, limit=DOTENV_SECRET_LIMIT,
+                          max_files=DOTENV_SECRET_LIMIT):
+    """Collect dotenv literals and report whether the collection is complete.
+
+    ``complete`` is False when any file/value/byte limit is reached or a dotenv
+    file cannot be read.  Callers must then omit the exported text rather than
+    publishing a partially redacted view.
+    """
     if project is None:
-        return []
+        return [], True
     try:
         root = Path(project)
     except (TypeError, ValueError):
-        return []
+        return [], False
     if not root.is_dir():
-        return []
+        return [], False
+    complete = True
     candidates = []
     for dirpath, dirnames, filenames in os.walk(root):
+        # Include dot-directories such as .docker/.devcontainer; the shared
+        # runtime skip list already excludes vendored/dependency trees.
         dirnames[:] = [name for name in dirnames
-                       if name not in RUNTIME_SKIP_PARTS
-                       and not name.startswith(".")]
+                       if name not in RUNTIME_SKIP_PARTS]
         for name in filenames:
             if not (name == ".env" or name.startswith(".env.")
                     or name.endswith(".env")):
@@ -20187,18 +20226,28 @@ def _dotenv_secret_values(project, *, limit=DOTENV_SECRET_LIMIT):
             if name.endswith((".example", ".template", ".sample")):
                 continue
             path = Path(dirpath) / name
-            if path.is_file():
-                candidates.append(path)
-                if len(candidates) >= limit:
-                    break
-        if len(candidates) >= limit:
+            if not path.is_file():
+                continue
+            if len(candidates) >= max_files:
+                complete = False
+                break
+            candidates.append(path)
+            if len(candidates) >= max_files:
+                complete = False
+        if not complete:
             break
     values = set()
     for path in candidates:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")[:65536]
+            with path.open("rb") as handle:
+                raw_bytes = handle.read(DOTENV_FILE_BYTES + 1)
         except OSError:
+            complete = False
             continue
+        if len(raw_bytes) > DOTENV_FILE_BYTES:
+            complete = False
+            raw_bytes = raw_bytes[:DOTENV_FILE_BYTES]
+        text = raw_bytes.decode("utf-8", errors="replace")
         for line in text.splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -20216,10 +20265,13 @@ def _dotenv_secret_values(project, *, limit=DOTENV_SECRET_LIMIT):
                     or value.casefold() in {"true", "false", "yes", "no",
                                             "none", "null"}):
                 continue
+            if len(values) >= limit:
+                complete = False
+                break
             values.add(value)
             if len(values) >= limit:
-                break
-    return sorted(values, key=len, reverse=True)
+                complete = False
+    return sorted(values, key=len, reverse=True), complete
 
 
 def _redact_dotenv_text(text, secrets):
@@ -20264,6 +20316,31 @@ def _redact_dotenv_structure(value, secrets, *, depth=0):
     return value
 
 
+def _redact_export_command_value(value, secrets, complete, *, depth=0):
+    """Redact command evidence; fail closed on argv when collection is partial."""
+    if complete:
+        return _redact_dotenv_structure(value, secrets, depth=depth)
+    if depth > 8:
+        return value
+    if isinstance(value, dict):
+        result = {}
+        for key, item in list(value.items())[:500]:
+            if key in {"argv", "executed_argv", "plan_argv"}:
+                result[key] = [DOTENV_REDACTION]
+            elif key == "container_command" and isinstance(item, dict):
+                result[key] = _redact_export_command_value(
+                    item, secrets, complete, depth=depth + 1)
+            else:
+                result[key] = _redact_export_command_value(
+                    item, secrets, complete, depth=depth + 1)
+        return result
+    if isinstance(value, list):
+        return [_redact_export_command_value(item, secrets, complete,
+                                             depth=depth + 1)
+                for item in value[:500]]
+    return value
+
+
 def _verification_projection_copy(package, *, project=None):
     """Copy complete, clearly-untrusted check logs for the Reviewer to read.
 
@@ -20271,11 +20348,32 @@ def _verification_projection_copy(package, *, project=None):
     re-hashes to the recorded ``log_sha256``.  Log text is untrusted data and
     is labelled as such in ``verification.json``, never executed or trusted.
     """
-    secrets = _dotenv_secret_values(project)
+    secrets, complete = _dotenv_secret_values(project)
     commands = []
     for number, command in enumerate(package.get("commands") or [], start=1):
         tail = command.get("output_tail")
         source = command.get("log_path") or command.get("log")
+        if not complete:
+            commands.append({
+                "argv": [DOTENV_REDACTION],
+                "argv_redacted": True,
+                "returncode": command.get("returncode"),
+                "source_log_path": source,
+                "source_log_sha256": command.get("log_sha256"),
+                "source_log_bytes": command.get("log_bytes"),
+                "projection_log": None,
+                "projection_log_sha256": None,
+                "projection_log_bytes": None,
+                "projection_log_redacted": False,
+                "projection_log_omitted": True,
+                "redaction": {
+                    "reason": "dotenv_collection_incomplete",
+                    "replacement": DOTENV_REDACTION,
+                    "raw_log_retained": True,
+                    "incomplete": True},
+                "_log": None,
+            })
+            continue
         content = None
         if source:
             try:
@@ -20335,6 +20433,8 @@ def _verification_projection_copy(package, *, project=None):
         "provenance_complete": package.get("provenance_complete"),
         "dotenv_redaction": {
             "applied": any(item.get("redaction") for item in commands),
+            "complete": complete,
+            "incomplete": not complete,
             "replacement": DOTENV_REDACTION,
             "raw_artifacts": "restricted supervisor run evidence",
         },
@@ -20464,13 +20564,27 @@ def prepare_review_projection(run_dir, state, cfg, project, batch, package):
             "approved_checks": (batch or {}).get("checks", []),
             "original_user_requirements": requirements,
         }
-        secrets = _dotenv_secret_values(project)
+        secrets, dotenv_complete = _dotenv_secret_values(project)
+        if dotenv_complete:
+            requirements_projection = _redact_dotenv_structure(
+                requirements, secrets)
+            batch_projection = _redact_dotenv_structure(batch or {}, secrets)
+            acceptance_projection = _redact_dotenv_structure(
+                acceptance, secrets)
+        else:
+            # Collection hit a limit or failed.  Do not publish a partially
+            # redacted command surface; keep non-command user context and mark
+            # every check argv as omitted.
+            requirements_projection = requirements
+            batch_projection = copy.deepcopy(batch or {})
+            batch_projection["checks"] = [[DOTENV_REDACTION]]
+            acceptance_projection = copy.deepcopy(acceptance)
+            acceptance_projection["approved_checks"] = [[DOTENV_REDACTION]]
         _projection_write(stage_dir, "requirements.json",
-                          _redact_dotenv_structure(requirements, secrets))
-        _projection_write(stage_dir, "batch.json",
-                          _redact_dotenv_structure(batch or {}, secrets))
+                          requirements_projection)
+        _projection_write(stage_dir, "batch.json", batch_projection)
         _projection_write(stage_dir, "acceptance_criteria.json",
-                          _redact_dotenv_structure(acceptance, secrets))
+                          acceptance_projection)
         verification_copy = _verification_projection_copy(
             package, project=project)
         logs = [item.pop("_log", None) for item in verification_copy["commands"]]
@@ -20482,7 +20596,10 @@ def prepare_review_projection(run_dir, state, cfg, project, batch, package):
                 record_bytes = Path(record_source).read_bytes()
             except OSError:
                 record_bytes = None
-        if record_bytes is not None and secrets:
+        if record_bytes is not None and not dotenv_complete:
+            record_bytes = None
+            record_omitted_for_secrets = True
+        elif record_bytes is not None and secrets:
             record_text = record_bytes.decode("utf-8", errors="replace")
             _redacted, applied, _count = _redact_dotenv_text(
                 record_text, secrets)
@@ -20501,25 +20618,37 @@ def prepare_review_projection(run_dir, state, cfg, project, batch, package):
                               log_bytes)
         delta = batch_delta_index(state)
         limitations = []
+        if not dotenv_complete:
+            limitations.append({
+                "path": "verification/logs/*",
+                "reason": ("dotenv redaction could not be proven; check logs and "
+                           "argv were omitted from the readable projection"),
+                "detail": ("The dotenv collection reached a limit or could not "
+                           "read a file. Exit codes and execution bindings remain; "
+                           "raw logs stay in the restricted supervisor evidence.")})
         if record_omitted_for_secrets:
             limitations.append({
                 "path": "verification/record.json",
                 "reason": ("authoritative verification record omitted from the "
+                           "readable projection because dotenv redaction could "
+                           "not be proven"
+                           if not dotenv_complete else
+                           "authoritative verification record omitted from the "
                            "readable projection because it may contain "
                            "dotenv-derived values"),
-                "detail": ("Use the redacted inline verification summary and "
-                           "exit codes; the raw record remains supervisor-"
-                           "restricted.")})
-        for command in verification_copy["commands"]:
-            if (command.get("projection_log_redacted")
-                    or command.get("argv_redacted")):
-                limitations.append({
-                    "path": command.get("projection_log"),
-                    "reason": ("dotenv-derived values redacted from the readable "
-                               "check log/argv"),
-                    "detail": ("The raw supervisor log and its digest remain in "
-                               "the restricted run evidence; this copy is a "
-                               "secret-safe view, not a byte-identical log.")})
+                "detail": ("Use the inline verification summary and exit codes; "
+                           "the raw record remains supervisor-restricted.")})
+        if dotenv_complete:
+            for command in verification_copy["commands"]:
+                if (command.get("projection_log_redacted")
+                        or command.get("argv_redacted")):
+                    limitations.append({
+                        "path": command.get("projection_log"),
+                        "reason": ("dotenv-derived values redacted from the "
+                                   "readable check log/argv"),
+                        "detail": ("The raw supervisor log and its digest remain "
+                                   "in the restricted run evidence; this copy is a "
+                                   "secret-safe view, not a byte-identical log.")})
         for record in state.get("batch_deltas", []):
             if record.get("batch_index") != state.get("batch_index", 0):
                 continue
@@ -21516,9 +21645,21 @@ def consume_last(state):
 def short_log_evidence(ev, limit=3000):
     project = ((ev.get("after") or {}).get("path")
                or (ev.get("candidate") or {}).get("path"))
-    secrets = _dotenv_secret_values(project)
+    secrets, complete = _dotenv_secret_values(project)
     pieces = []
     for command in ev.get("commands", []):
+        if not complete:
+            pieces.append({
+                "argv": [DOTENV_REDACTION],
+                "argv_redacted": True,
+                "returncode": command["returncode"],
+                "output_tail": DOTENV_REDACTION,
+                "output_tail_redacted": True,
+                "output_omitted": True,
+                "redaction_incomplete": True,
+                "source_proof": _redact_export_command_value(
+                    command.get("source_proof"), secrets, complete)})
+            continue
         log = Path(command["log"])
         output = log.read_text(encoding="utf-8", errors="replace") if log.exists() else "(log missing)"
         argv, argv_redacted, _ = _redact_dotenv_argv(command["argv"], secrets)
@@ -21528,7 +21669,8 @@ def short_log_evidence(ev, limit=3000):
                        "returncode": command["returncode"],
                        "output_tail": output,
                        "output_tail_redacted": output_redacted,
-                       "source_proof": command.get("source_proof")})
+                       "source_proof": _redact_export_command_value(
+                           command.get("source_proof"), secrets, complete)})
     return pieces
 
 
@@ -22147,7 +22289,7 @@ def verification_evidence_package(reference, current, *, run_id=None,
     provenance = loaded["provenance"]
     provenance_complete = loaded["provenance_complete"]
     project_path = (current or {}).get("path") if isinstance(current, dict) else None
-    secrets = _dotenv_secret_values(project_path)
+    secrets, dotenv_complete = _dotenv_secret_values(project_path)
     commands = []
     redaction_limitations = []
     for command in evidence.get("commands", []):
@@ -22174,36 +22316,64 @@ def verification_evidence_package(reference, current, *, run_id=None,
                 code="log_bytes_changed",
                 details={"verification_sha256": record_sha,
                          "log": str(command.get("log"))})
-        argv, argv_redacted, argv_hits = _redact_dotenv_argv(
-            command.get("argv"), secrets)
-        output_tail, output_redacted, output_hits = _redact_dotenv_text(
-            log["text"], secrets)
-        dotenv_redaction = {
-            "applied": bool(argv_redacted or output_redacted),
-            "argv_redacted": argv_redacted,
-            "output_tail_redacted": output_redacted,
-            "replacement": DOTENV_REDACTION,
-            "hits": argv_hits + output_hits,
-            "raw_log_retained": True,
-        }
-        if dotenv_redaction["applied"]:
-            redaction_limitations.append({
-                "reason": ("dotenv-derived values redacted from exported check "
-                           "evidence"),
-                "detail": ("Exit codes and the raw supervisor log/digest remain "
-                           "bound to the execution; argv and output shown here "
-                           "are a secret-safe view.")})
+        if not dotenv_complete:
+            argv = [DOTENV_REDACTION]
+            argv_redacted = True
+            output_tail = DOTENV_REDACTION
+            output_redacted = True
+            dotenv_redaction = {
+                "applied": True,
+                "complete": False,
+                "incomplete": True,
+                "argv_redacted": True,
+                "output_tail_redacted": True,
+                "replacement": DOTENV_REDACTION,
+                "hits": None,
+                "raw_log_retained": True,
+            }
+            if not redaction_limitations:
+                redaction_limitations.append({
+                    "reason": ("dotenv redaction could not be proven; exported "
+                               "argv and output were omitted"),
+                    "detail": ("The dotenv collection reached a limit or could "
+                               "not read a file. Exit codes and the raw supervisor "
+                               "log/digest remain bound to the execution.")})
+        else:
+            argv, argv_redacted, argv_hits = _redact_dotenv_argv(
+                command.get("argv"), secrets)
+            output_tail, output_redacted, output_hits = _redact_dotenv_text(
+                log["text"], secrets)
+            dotenv_redaction = {
+                "applied": bool(argv_redacted or output_redacted),
+                "complete": True,
+                "incomplete": False,
+                "argv_redacted": argv_redacted,
+                "output_tail_redacted": output_redacted,
+                "replacement": DOTENV_REDACTION,
+                "hits": argv_hits + output_hits,
+                "raw_log_retained": True,
+            }
+            if dotenv_redaction["applied"]:
+                redaction_limitations.append({
+                    "reason": ("dotenv-derived values redacted from exported "
+                               "check evidence"),
+                    "detail": ("Exit codes and the raw supervisor log/digest "
+                               "remain bound to the execution; argv and output "
+                               "shown here are a secret-safe view.")})
         commands.append({
             "argv": argv,
             "argv_redacted": argv_redacted,
             "returncode": command.get("returncode"),
-            "source_proof": command.get("source_proof"),
-            "command_policy": command.get("command_policy"),
+            "source_proof": _redact_export_command_value(
+                command.get("source_proof"), secrets, dotenv_complete),
+            "command_policy": _redact_export_command_value(
+                command.get("command_policy"), secrets, dotenv_complete),
             "log_path": log["path"],
             "log_sha256": log["sha256"],
             "log_bytes": log["bytes"],
             "log_truncated": log["truncated"],
             "log_strategy": log["strategy"],
+            "log_omitted": not dotenv_complete,
             "output_tail": output_tail,
             "output_tail_redacted": output_redacted,
             "dotenv_redaction": dotenv_redaction,
