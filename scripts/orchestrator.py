@@ -10206,6 +10206,8 @@ QUOTA_LIMIT_WORDING_PAT = re.compile(
     r"(?:hit\s+your\s+limit|usage[\s_-]?limit|rate[\s._-]?limit|"
     r"quota[^\n]{0,24}(?:exceeded|exhausted)|try again in|"
     r"insufficient[\s_-]?quota)", re.I)
+CLAUDE_LIMIT_HINT_PAT = re.compile(
+    r"\b(?:limit|quota|credit|credits|exhausted)\b", re.I)
 NETWORK_FAILURE_PAT = re.compile(
     r"\b(?:ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ETIMEDOUT|"
     r"EPIPE|EHOSTUNREACH|ENETUNREACH|Connection lost|connection reset|"
@@ -10386,19 +10388,20 @@ def claude_result_failure(data, *, cfg=None):
                            ("subtype", "terminal_reason", "error", "errors"))
     combined = "\n".join(part for part in (result_text, error_text) if part)
     is_error = data.get("is_error") is True
+    if status is not None and 500 <= status <= 599:
+        return NetworkFailure(
+            result_text or f"Claude reported HTTP {status}",
+            reason_code="provider_http_error",
+            session_id=data.get("session_id"))
     limit = bool(status == 429 or QUOTA_LIMIT_WORDING_PAT.search(combined)
                  or RATE_LIMIT_PHRASE_PAT.search(combined)
-                 or QUOTA_EPOCH_SUFFIX_PAT.search(combined))
+                 or QUOTA_EPOCH_SUFFIX_PAT.search(combined)
+                 or (is_error and CLAUDE_LIMIT_HINT_PAT.search(combined)))
     if limit:
         deadline, source = quota_wait_deadline(combined, cfg=cfg)
         return QuotaFailure(
             "rate_limited: " + (result_text or "Claude reported a usage/rate limit"),
             wait_until=deadline, wait_source=source,
-            session_id=data.get("session_id"))
-    if status is not None and 500 <= status <= 599:
-        return NetworkFailure(
-            result_text or f"Claude reported HTTP {status}",
-            reason_code="provider_http_error",
             session_id=data.get("session_id"))
     if is_error or status is not None or data.get("subtype") not in {None, "", "success"}:
         return TransientDispatchFailure(

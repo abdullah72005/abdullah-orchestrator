@@ -97,6 +97,9 @@ class TypedFailureTests(unittest.TestCase):
         unparsed = orc.claude_result_failure({
             "is_error": True, "result": "usage limit reached"})
         self.assertIsInstance(unparsed, orc.QuotaFailure)
+        vague = orc.claude_result_failure({
+            "is_error": True, "result": "You have no credits left"})
+        self.assertIsInstance(vague, orc.QuotaFailure)
 
     def test_claude_http_5xx_is_network(self):
         for status in (529, 500):
