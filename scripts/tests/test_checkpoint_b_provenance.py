@@ -87,7 +87,8 @@ class CheckpointBProvenance(unittest.TestCase):
         self.assertEqual(evidence["provenance"]["version"], orc.SOURCE_PROVENANCE_VERSION)
         command = evidence["commands"][0]
         self.assertTrue(command["command_policy"]["interpreter_string"])
-        self.assertIn(command["command_policy"]["policy"], {"explicit", "exception"})
+        self.assertIn(command["command_policy"]["policy"],
+                      {"ordinary", "recipe", "exception"})
         if command["command_policy"]["policy"] == "exception":
             exception = command["command_policy"]["exception"]
             self.assertIn(exception["authorized_by"],
@@ -102,15 +103,12 @@ class CheckpointBProvenance(unittest.TestCase):
         self.assertFalse(package["legacy_evidence"])
         self.assertTrue(package["provenance_complete"])
 
-    def test_command_policy_rejects_wrappers_and_script_files(self):
+    def test_command_policy_records_wrappers_and_script_files_as_ordinary(self):
         cfg = copy.deepcopy(self.cfg)
         cfg["verification"].setdefault("command_policy", {})["reject_shell_wrappers"] = True
         policy = orc.verification_command_policy(["bash", "-c", "pytest"], cfg)
         self.assertTrue(policy["shell_wrapper"])
-        self.assertFalse(policy["allowed"])
-        with self.assertRaisesRegex(RuntimeError, "command policy"):
-            orc.run_checks(self.rundir, self.state, cfg, self.project,
-                           {"title": "wrapper", "checks": [["bash", "-c", "true"]]})
+        self.assertTrue(policy["allowed"], policy)
         for argv, key in ((["bash", "-lc", "x"], "shell_wrapper"),
                           (["bash", "-e", "-u", "-c", "x"], "shell_wrapper"),
                           (["python", "-B", "-I", "-c", "x"], "interpreter_string"),
@@ -128,7 +126,12 @@ class CheckpointBProvenance(unittest.TestCase):
             with self.subTest(argv=argv):
                 policy = orc.verification_command_policy(argv, plain)
                 self.assertTrue(policy[key], policy)
-                self.assertEqual(policy["policy"], "explicit")
+                self.assertTrue(policy["allowed"], policy)
+                self.assertIn(key, policy["classification_reasons"])
+        # A malformed token still fails before spawn with an actionable label.
+        with self.assertRaisesRegex(RuntimeError, "command policy"):
+            orc.run_checks(self.rundir, self.state, cfg, self.project,
+                           {"title": "malformed", "checks": [["bash", ""]]})
 
     def test_compose_provenance_records_identity_and_rejects_outside_build(self):
         outside = subprocess.CompletedProcess([], 0, stdout=json.dumps({

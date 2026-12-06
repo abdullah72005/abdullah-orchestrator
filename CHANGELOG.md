@@ -4,6 +4,81 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.5] — 2026-12-06
+
+**Release tag `v1.3.5`.** The public product version is `1.3.5`. Internal
+identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. Existing `1.3.4` runs
+remain readable.
+
+### Changed
+
+- Ordinary development commands are admitted by default. Planned package
+  manager, test runner, repository script, shell wrapper and local development
+  tool argv no longer depend on a positive recipe list to run. Malformed argv is
+  refused with an actionable reason, and the actual executable/argv plus its
+  classification are still recorded. Unconditional push, deploy,
+  publish/release, network-CLI, broad-destructive and production operations still
+  fail closed.
+- The Implementer may read and edit a scoped project `.env`, install project
+  dependencies, and manage local Docker/Compose services, builds and pulls.
+  Operating-system package managers and `sudo` remain denied: project work does
+  not authorize OS or unrelated checkout changes. Helpers and the independent
+  Reviewer remain read-only; `.env` and other secret contents stay out of copied
+  review evidence and user-facing status.
+- `docker compose run --rm` is adapted to a foreground launch that keeps the
+  one-off container long enough to attest it. Compose options are parsed
+  separately from the inner argv, so an inner `-d` is preserved while an actual
+  Compose detach request is refused before probing. After attestation the exact
+  supervisor-labelled one-off container is removed; interrupted checks clean up
+  by the unique attempt label, unrelated containers survive, and cleanup errors
+  are recorded precisely.
+- A `verification_only` attestation is revalidated immediately before checks.
+  A changed but still attestable candidate is reattested and recorded with its
+  previous hash; a different plan boundary or incomplete runtime manifest stops
+  with the actual drift. An ordinary correction clears the stale attestation.
+- Dotenv-derived values are redacted from exported review/status logs, argv and
+  projection JSON while raw logs and digests remain in restricted supervisor
+  evidence. Redacted projection logs carry their own hash, an explicit
+  limitation and preserved exit-code/execution binding. Collection walks
+  dot-directories and reports completeness; when a file/value/byte limit is
+  reached or a file cannot be read, logs, argv and the authoritative record are
+  omitted from the readable projection instead of exporting partially redacted
+  text.
+- Automatic OpenCode rebinding now requires a bounded live effective-profile
+  probe of the exact changed binary, bound to the role, dialect and project.
+  Failed or unavailable probes leave the old pin intact; unchanged executables
+  do not run an extra probe.
+- Plan preflight is reused immediately before implementation and reports
+  executable/PATH and Docker prerequisites together. Local prerequisites are
+  checked again at the point of use.
+- A `verification_only` batch can attest an existing candidate and reach
+  supervisor verification without dispatching an Implementer whose only job is a
+  zero-edit report. The normal repair path still runs if verification fails.
+- A compatible in-place OpenCode upgrade is accepted automatically when the
+  executable location is unchanged, the adapter/profile still validates, and the
+  exact provider/model/effort/billing/account bindings still match. Old and new
+  executable evidence is recorded on the route. Material route or account changes
+  still refuse. A same-selection route refresh may proceed when the standalone
+  model catalogue is empty; authoritative unsupported metadata still refuses.
+
+### Verified / unverified
+
+- Disposable fixtures cover ordinary JavaScript/Python/repository checks, local
+  Docker admission and adaptation, scoped `.env` access and projection secrecy,
+  grouped preflight prerequisites, verification-only batches, compatible
+  OpenCode upgrades, material route drift, failed effective permissions, stale
+  evidence and competing-owner boundaries.
+- Known limitations (non-blocking): on the incomplete-dotenv-collection path,
+  `requirements.json` and non-check `batch.json` prose are exported without
+  redaction because only command surfaces fail closed; a single-dash Compose
+  option cluster with an attached value (for example `-wdev`) is conservatively
+  refused as detach, so use the separate form (`-w dev`); and the full default
+  discovery suite was not run to completion on the `/mnt/c` checkout.
+- Live gates not run: the Ikhtarli saved-run rebind
+  (`20261205T203356-775e4a5a`), a real Docker daemon, and the installed copy and
+  client settings. Only focused fixtures and fake Docker were used.
+
 ## [1.3.4] — 2026-12-05
 
 **Release tag `v1.3.4`.** The public product version is `1.3.4`. Internal
@@ -1276,7 +1351,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.4...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.5...main
+[1.3.5]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.5
 [1.3.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.4
 [1.3.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.2
 [1.3.1]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.1

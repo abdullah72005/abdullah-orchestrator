@@ -160,10 +160,9 @@ class ControlTests(unittest.TestCase):
         cfg_patch = patch.object(orc, "CONFIG_PATH", cfg_path)
         cfg_patch.start()
         self.addCleanup(cfg_patch.stop)
-        # The command policy no longer admits unclassified argv through a
-        # shared config regex.  Containment/provenance tests use short Python
-        # probes; model the operator's exact run-scoped grant for those probes
-        # only, instead of weakening the production classifier.
+        # Ordinary project argv is admitted by default; this compatibility hook
+        # keeps the historical run-scoped exception path exercised for the
+        # containment/provenance probes without weakening the hard-deny gate.
         real_run_exception = orc.run_scoped_check_exception
         harness_records = {}
 

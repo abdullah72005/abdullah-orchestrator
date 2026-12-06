@@ -286,8 +286,7 @@ class ComposeRunBindingTests(FakeDockerCase):
 
     def test_unattestable_run_options_are_refused_before_any_docker_probe(self):
         self.write_state([])
-        for option, pattern in (("--rm", "--rm"), ("--detach", "--detach"),
-                                ("-d", "--detach")):
+        for option, pattern in (("--detach", "--detach"), ("-d", "--detach")):
             with self.subTest(option=option):
                 self.log_path.unlink(missing_ok=True)
                 with self.assertRaisesRegex(RuntimeError, pattern):
@@ -296,6 +295,16 @@ class ComposeRunBindingTests(FakeDockerCase):
                 self.assertEqual(
                     self.probes(), [],
                     "the unverifiable recipe must stop before probing")
+
+    def test_rm_is_adapted_to_a_foreground_attestable_launch(self):
+        self.write_state([])
+        proof, executed = self.prepare(
+            ["docker", "compose", "run", "--rm", "web", "pytest"])
+        self.assertNotIn("--rm", executed)
+        self.assertEqual(proof["launch_adaptation"]["removed"], ["--rm"])
+        self.assertEqual(proof["execution"]["plan_argv"],
+                         ["docker", "compose", "run", "--rm", "web", "pytest"])
+        self.assertTrue(self.probes())
 
     def test_observation_uses_execution_binary_not_ambient_docker(self):
         self.write_state([])
@@ -470,13 +479,15 @@ class DockerAcceptanceBindingTests(FakeDockerCase):
 
 
 class RunChecksBeforeSpawnTests(unittest.TestCase):
-    """The live path refuses an unattestable recipe before the guarded spawn."""
+    """The live path passes the adapted, attestable argv to the guarded spawn."""
 
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
-    def test_compose_run_rm_is_refused_before_the_check_is_started(self):
+    def test_compose_run_rm_is_adapted_before_the_check_is_started(self):
         argv = ["docker", "compose", "run", "--rm", "web", "pytest"]
+        adapted = ["docker", "compose", "run", "--label",
+                   "abdullah.attempt=test", "web", "pytest"]
         self.state.update({
             "plan": {"contract_version": 2, "status": "complete",
                      "summary": "plan", "invariants": ["no edits"],
@@ -489,15 +500,139 @@ class RunChecksBeforeSpawnTests(unittest.TestCase):
             "plan_version": "plan-b02", "plan_revision": 1,
             "amendment_epoch": 0, "batch_index": 0})
         orc.save(self.rundir, self.state)
-        with patch.object(orc, "_spawn_guarded") as spawn:
-            with self.assertRaisesRegex(RuntimeError, "rm"):
-                orc.run_checks(self.rundir, self.state, shipped_config(),
-                               self.project,
-                               {"title": "docker", "checks": [argv]})
-            spawn.assert_not_called()
+
+        class FakeProc:
+            pid = os.getpid()
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        inspection = {"stopped": True, "survivors": [], "reasons": [],
+                      "liveness": {"alive": False}}
+        proof = {"kind": "compose-run", "attested": True,
+                 "launch_adaptation": {"removed": ["--rm"]}}
+        with patch.object(orc, "prepare_docker_check",
+                          return_value=(proof, adapted)) as prepare, \
+                patch.object(orc, "_spawn_guarded",
+                             return_value=(FakeProc(), None)) as spawn, \
+                patch.object(orc, "_wait_launch", return_value=None), \
+                patch.object(orc, "process_identity",
+                             return_value={"pid": os.getpid(),
+                                           "pid_start": 1}), \
+                patch.object(orc, "finalize_docker_source",
+                             side_effect=lambda proof, project, **kwargs: {
+                                 **proof, "attested": True}), \
+                patch.object(orc, "cleanup_docker_check",
+                             return_value={"removed": True,
+                                           "error": None}) as cleanup, \
+                patch.object(orc, "inspect_execution", return_value=inspection):
+            evidence = orc.run_checks(self.rundir, self.state,
+                                      shipped_config(), self.project,
+                                      {"title": "docker", "checks": [argv]})
+        prepare.assert_called_once()
+        self.assertIn("--rm", prepare.call_args.args[1])
+        spawn.assert_called_once()
+        self.assertNotIn("--rm", spawn.call_args.args[0])
+        cleanup.assert_called_once()
+        self.assertTrue(evidence["cleanup"][0]["removed"])
+        self.assertTrue(evidence["passed"], evidence)
         self.assertIsNone(self.state.get("active_check"))
-        self.assertFalse((self.rundir / "jobs").exists()
-                         and any((self.rundir / "jobs").glob("check-*")))
+
+    def test_unsuccessful_check_still_cleans_up_the_attempt_container(self):
+        argv = ["docker", "compose", "run", "--rm", "web", "pytest"]
+        adapted = ["docker", "compose", "run", "--label",
+                   "abdullah.attempt=test", "web", "pytest"]
+        proof = {"kind": "compose-run", "attested": True,
+                 "launch_adaptation": {"removed": ["--rm"]}}
+        self.state.update({
+            "plan": {"contract_version": 2, "status": "complete",
+                     "summary": "plan", "invariants": ["no edits"],
+                     "batches": [{"title": "docker", "goal": "verify",
+                                  "acceptance": ["works"], "checks": [argv],
+                                  "risk": "ordinary"}],
+                     "blocker": "",
+                     "required_exploration": {"job_id": "",
+                                              "scope_satisfied": True}},
+            "plan_version": "plan-b02-failed", "plan_revision": 1,
+            "amendment_epoch": 0, "batch_index": 0})
+        orc.save(self.rundir, self.state)
+
+        class FakeProc:
+            pid = os.getpid()
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+        inspection = {"stopped": True, "survivors": [], "reasons": [],
+                      "liveness": {"alive": False}}
+        with patch.object(orc, "prepare_docker_check",
+                          return_value=(proof, adapted)), \
+                patch.object(orc, "_spawn_guarded",
+                             return_value=(FakeProc(), None)), \
+                patch.object(orc, "_wait_launch", return_value=None), \
+                patch.object(orc, "process_identity",
+                             return_value={"pid": os.getpid(),
+                                           "pid_start": 1}), \
+                patch.object(orc, "finalize_docker_source",
+                             side_effect=lambda proof, project, **kwargs: {
+                                 **proof, "attested": True}), \
+                patch.object(orc, "cleanup_docker_check",
+                             return_value={"removed": True,
+                                           "error": None}) as cleanup, \
+                patch.object(orc, "inspect_execution", return_value=inspection):
+            evidence = orc.run_checks(self.rundir, self.state,
+                                      shipped_config(), self.project,
+                                      {"title": "docker", "checks": [argv]})
+        cleanup.assert_called_once()
+        self.assertFalse(evidence["passed"])
+        self.assertEqual(evidence["commands"][0]["returncode"], 1)
+        self.assertTrue(evidence["cleanup"][0]["removed"])
+
+    def test_interrupted_check_cleans_up_its_attempt_container(self):
+        argv = ["docker", "compose", "run", "--rm", "web", "pytest"]
+        proof = {"kind": "compose-run", "attested": False,
+                 "attempt_id": "attempt-interrupted",
+                 "attempt_label": "abdullah.attempt=attempt-interrupted",
+                 "service": "web", "docker_bin": "docker", "docker_env": {},
+                 "probe_prefix": [],
+                 "launch_adaptation": {"removed": ["--rm"]},
+                 "execution_context": {
+                     "operation": "run", "attempt_id": "attempt-interrupted",
+                     "attempt_label": "abdullah.attempt=attempt-interrupted"}}
+        self.state.update({
+            "plan": {"contract_version": 2, "status": "complete",
+                     "summary": "plan", "invariants": ["no edits"],
+                     "batches": [{"title": "docker", "goal": "verify",
+                                  "acceptance": ["works"], "checks": [argv],
+                                  "risk": "ordinary"}],
+                     "blocker": "",
+                     "required_exploration": {"job_id": "",
+                                              "scope_satisfied": True}},
+            "plan_version": "plan-b02-interrupted", "plan_revision": 1,
+            "amendment_epoch": 0, "batch_index": 0})
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "prepare_docker_check",
+                          return_value=(proof, argv)), \
+                patch.object(orc, "_spawn_guarded",
+                             side_effect=RuntimeError("spawn interrupted")), \
+                patch.object(orc, "cleanup_docker_attempt",
+                             return_value={"attempted": True, "removed": True,
+                                           "error": None}) as cleanup:
+            with self.assertRaisesRegex(RuntimeError, "spawn interrupted"):
+                orc.run_checks(self.rundir, self.state, shipped_config(),
+                               self.project, {"title": "docker",
+                                              "checks": [argv]})
+        cleanup.assert_called_once()
+        saved = orc.read_json(self.rundir / "state.json")
+        self.assertTrue(saved["active_check"]["cleanup"]["removed"])
 
 
 if __name__ == "__main__":

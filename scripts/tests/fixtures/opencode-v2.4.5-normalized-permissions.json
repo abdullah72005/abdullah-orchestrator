@@ -1,5 +1,5 @@
 {
-  "opencode_version": "2.2.7",
+  "opencode_version": "2.4.5",
   "roles": {
     "explorer": [
       {
@@ -187,12 +187,12 @@
       {
         "action": "read",
         "resource": "*.env",
-        "effect": "deny"
+        "effect": "allow"
       },
       {
         "action": "read",
         "resource": "*.env.*",
-        "effect": "deny"
+        "effect": "allow"
       },
       {
         "action": "read",
@@ -202,12 +202,12 @@
       {
         "action": "glob",
         "resource": "*.env",
-        "effect": "deny"
+        "effect": "allow"
       },
       {
         "action": "glob",
         "resource": "*.env.*",
-        "effect": "deny"
+        "effect": "allow"
       },
       {
         "action": "glob",
@@ -217,12 +217,12 @@
       {
         "action": "grep",
         "resource": "*.env",
-        "effect": "deny"
+        "effect": "allow"
       },
       {
         "action": "grep",
         "resource": "*.env.*",
-        "effect": "deny"
+        "effect": "allow"
       },
       {
         "action": "grep",
@@ -256,12 +256,92 @@
       },
       {
         "action": "shell",
-        "resource": "docker * down -v*",
+        "resource": "docker * push*",
         "effect": "deny"
       },
       {
         "action": "shell",
-        "resource": "docker * push*",
+        "resource": "sudo *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "apk *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "apt *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "apt-get *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "aptitude *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "brew *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "choco *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "dnf *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "flatpak *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "nix-env *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "pacman *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "port *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "scoop *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "snap *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "winget *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "yum *",
+        "effect": "deny"
+      },
+      {
+        "action": "shell",
+        "resource": "zypper *",
         "effect": "deny"
       },
       {

@@ -57,18 +57,24 @@ class GeneratedSchemasAreStrict(unittest.TestCase):
         batch = plan_batch_schema()
         self.assertEqual(set(batch["required"]), set(batch["properties"]))
         self.assertIn("verification_purpose", batch["required"])
+        self.assertIn("verification_only", batch["required"])
 
     def test_verification_purpose_is_required_nullable(self):
         purpose = plan_batch_schema()["properties"]["verification_purpose"]
         self.assertEqual(sorted(purpose["type"]), ["null", "string"])
         self.assertIn("description", purpose)
 
+    def test_verification_only_is_required_nullable_boolean(self):
+        only = plan_batch_schema()["properties"]["verification_only"]
+        self.assertEqual(sorted(only["type"]), ["boolean", "null"])
+        self.assertIn("description", only)
+
     def test_plan_shape_matches_supervisor_validation(self):
         # Fields validate_report() reads for every batch must be declared and
         # required, so a schema-valid report cannot omit validator inputs.
         batch = plan_batch_schema()
         for field in ("title", "goal", "acceptance", "checks", "risk",
-                      "verification_purpose"):
+                      "verification_only", "verification_purpose"):
             self.assertIn(field, batch["properties"])
             self.assertIn(field, batch["required"])
         plan = orc.schema("plan")

@@ -95,8 +95,6 @@ class CommandRecipeTests(unittest.TestCase):
                 (["git", "push", "origin", "main"], "push"),
                 (["make", "deploy"], "deploy"),
                 (["npm", "publish"], "publish_or_release"),
-                (["pip", "install", "requests"], "package_installation"),
-                (["npm", "install"], "package_installation"),
                 (["curl", "https://example.invalid/token"], "network_or_external_write"),
                 (["rm", "-rf", "/"], "broad_destructive"),
                 (["git", "reset", "--hard"], "broad_destructive"),
@@ -317,12 +315,18 @@ class DockerEvidenceTests(unittest.TestCase):
                 ["docker", "compose", "run", "--user", "1000", "web", "pytest"],
                 ["docker", "compose", "run", "-v", "/tmp:/work", "web", "pytest"],
                 ["docker", "compose", "run", "--entrypoint", "/bin/sh", "web", "pytest"],
-                ["docker", "compose", "run", "--env-file", ".env", "web", "pytest"],
-                ["docker", "compose", "up", "web"],
-                ["docker", "compose", "run", "web", "bash", "-c", "pytest"]):
+                ["docker", "compose", "run", "--env-file", ".env", "web", "pytest"]):
             with self.subTest(layer="policy", argv=argv):
                 decision = orc.verification_command_policy(argv, shipped_config())
                 self.assertFalse(decision["allowed"], decision)
+        # Ordinary local Compose setup/cleanup and a shell-wrapped inner check
+        # are admitted; evidence adaptation is covered separately.
+        for argv in (["docker", "compose", "up", "-d", "web"],
+                     ["docker", "compose", "down", "-v"],
+                     ["docker", "compose", "run", "web", "bash", "-c", "pytest"]):
+            with self.subTest(layer="ordinary", argv=argv):
+                decision = orc.verification_command_policy(argv, shipped_config())
+                self.assertTrue(decision["allowed"], decision)
 
     def _record(self, project, proof):
         snapshot = orc.source_snapshot(project, cfg=shipped_config())
@@ -390,7 +394,7 @@ class DockerEvidenceTests(unittest.TestCase):
 
 
 class ReadOnlyProfileTests(unittest.TestCase):
-    def test_read_only_profiles_deny_env_and_allow_example(self):
+    def test_profiles_scope_env_access_by_role_and_allow_example(self):
         for dialect in ("v1", "v2"):
             for role in ("explorer", "reviewer", "implementer"):
                 with self.subTest(dialect=dialect, role=role):
@@ -407,13 +411,18 @@ class ReadOnlyProfileTests(unittest.TestCase):
                         def effective(action, path):
                             return orc._v1_effective_permission(
                                 permission, action, path)
+                    expected = "allow" if role == "implementer" else "deny"
                     for action in ("read", "glob", "grep"):
-                        self.assertEqual(effective(action, ".env"), "deny")
+                        self.assertEqual(effective(action, ".env"), expected)
                         self.assertEqual(effective(action, ".env.example"), "allow")
                         if dialect == "v2":
                             self.assertEqual(
                                 effective(action, "config/.env.production"),
-                                "deny")
+                                expected)
+                    if role == "implementer":
+                        self.assertEqual(effective("edit", ".env"), "allow")
+                    else:
+                        self.assertEqual(effective("edit", ".env"), "deny")
 
     def test_safe_named_escaping_symlink_is_a_read_boundary_blocker(self):
         with tempfile.TemporaryDirectory() as tmp:

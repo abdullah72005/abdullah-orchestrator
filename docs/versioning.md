@@ -6,7 +6,7 @@ what each one controls.
 
 | Identifier | Current value | Where it lives | What breaks if you change it |
 |---|---|---|---|
-| **Public product version** | `1.3.4` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
+| **Public product version** | `1.3.5` | `PRODUCT_VERSION`, `orchestrator.py version`, and `orchestrator_status` | Nothing at runtime. It identifies the product revision. |
 | **Supervisor protocol version** | `3.1.0` | `SUPERVISOR_VERSION`; pinned in `runtime.supervisor_version` | A pin mismatch refuses to run; saved runs record it and report `supervisor_changed`. |
 | **State schema version** | `3` | `state.json` → `schema_version` | Older state needs an explicit, backup-first `migrate-run`; newer state is refused. |
 | **Config schema version** | `3` | `config.json` → `schema_version` | A newer config schema is refused rather than silently reinterpreted. |
@@ -24,7 +24,7 @@ python3 scripts/orchestrator.py version
 ```json
 {
   "product": "abdullah-orchestrator",
-  "product_version": "1.3.4",
+  "product_version": "1.3.5",
   "supervisor_version": "3.1.0",
   "state_schema_version": 3,
   "config_schema_version": 3,
@@ -69,6 +69,7 @@ schema ordering.
 | `v1.3.1` | Migration route proof, controlling-turn continuity and long-running activity evidence | Public patch release |
 | `v1.3.2` | Reviewer-reset recovery, pre-dispatch evidence admission and identity-bound progress | Public patch release; Desktop acceptance pending |
 | `v1.3.4` | v1.3.3 worker concurrency plus Claude setup health, isolation and recovery fixes | Public release; Claude CLI fixtures cover setup/isolation, interactive Claude and Desktop Code trials skipped |
+| `v1.3.5` | Ordinary-development command admission, Implementer `.env`/Docker workflows, grouped preflight, verification-only batches and compatible OpenCode upgrades | Public release; focused fixtures and fake Docker only, live host gates separate |
 | `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
 | `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
 | `v1.2.3` | Bounded Reviewer handoffs and quiet-Implementer observation | Previous release tag and GitHub Release published |
@@ -79,6 +80,25 @@ schema ordering.
 The `v1.3` tag and GitHub Release identify that release; at that tag
 `PRODUCT_VERSION` was `1.3.0`. Tags are never force-moved or deleted. If a release
 must be corrected, publish a new patch tag rather than rewriting an existing one.
+
+## Migrating to 1.3.5
+
+Version `1.3.5` keeps supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. Existing `1.3.4`
+runs stay readable. Planned project commands are admitted by default; malformed
+argv and unconditional push/deploy/publish/network/destructive/production
+categories still refuse. The Implementer may read and edit a scoped project
+`.env` and manage local Docker/Compose services; helpers and the independent
+Reviewer remain read-only, and OS package managers/`sudo` stay denied. A
+compatible in-place OpenCode upgrade at the same
+executable location is accepted when the validated profile and exact
+provider/model/effort/billing/account bindings still match. Material route or
+account changes still require a reviewed refresh or migration. Batch reports now
+carry `verification_only`; when true, the supervisor attests the existing
+candidate and proceeds to verification without a zero-edit Implementer call.
+Only focused fixtures and fake Docker were used for this release. The live gates
+were not run: the Ikhtarli saved-run rebind (`20261205T203356-775e4a5a`), a real
+Docker daemon, and the installed copy and client settings.
 
 ## Migrating to 1.3.4
 

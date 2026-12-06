@@ -209,31 +209,45 @@ configured, the supervisor fails closed rather than risk silent API billing.
 
 ## Command policy
 
-Verification runs argv arrays with no shell. The default is a **positive,
-argument-aware recipe list** for a trusted checkout:
+Verification runs argv arrays with no shell. Ordinary development commands are
+admitted by default: package managers, test runners, repository scripts, shell
+wrappers and local development tools. The argument-aware recipe classifier is
+still recorded as a diagnostic, but it is no longer the permission gate.
+Malformed argv is refused with an actionable reason.
 
-- Python `-m unittest`, `-m pytest` and `-m compileall`;
-- documented local Compose `run`/`exec` of a safe inner argv, with no
-  entrypoint, volume, user, name, env-file, network or environment overrides;
-- `npm test`, `npm run test:*`, `node --test` and `npx --no-install`;
-- `make` with `test`/`check`/`lint`/`build`-style targets;
-- read-only `git status`/`diff`/`log`/`show`/`rev-parse`/`ls-files`/...;
-- common local checkers and explicitly supplied absolute trusted executables.
+The following unconditional hard-deny categories have **no** acknowledgement or
+exception override:
 
-An argv outside the recipe list is unclassified and refused. The following
-hard-denied categories have **no** acknowledgement or exception override:
-supervisor push, deployment, publication/release, package installation,
-network/external writes, broad destructive filesystem/device actions and
-production/operations tools. Exceptions remain only for other unusual local
-checks and stay scoped to the exact argv, project/run, plan authority and
-recorded executable identity.
+- supervisor push, deployment and publication/release;
+- network/external-write CLIs;
+- broad destructive filesystem/device actions;
+- production/operations tools;
+- operating-system package managers and `sudo`;
+- Compose `run`/`exec` overrides that change the mount, user, entrypoint,
+  environment, network or name, because the existing container evidence cannot
+  bind them.
+
+Project package managers remain ordinary development; OS package management does
+not. `docker compose run --rm` is adapted to a foreground launch so its exact
+one-off container can be attested and then removed by its supervisor attempt
+label. A detach request in Compose's own options is refused before probing; an
+inner command's `-d` is preserved. Automatic OpenCode rebinding requires a live
+effective-profile probe of the exact changed binary, not generated rules alone.
 
 Admission and spawn both resolve the executable through the scrubbed check
 `PATH` and verify its SHA-256 identity; a replacement between preflight and
 execution fails closed. Preflight, evidence and reuse all call the same policy.
-Arbitrary code inside an allowed test runner is outside the isolation boundary:
-the recipe prevents accidental supervisor deployment/installation commands, not
-malicious test code.
+Dotenv-derived values are redacted on a best-effort basis from exported
+review/status logs and argv while raw logs and digests stay in the restricted
+supervisor evidence. Collection covers dotenv-named files (including
+dot-directories) up to explicit file/value/byte limits. If any limit is reached
+or a file cannot be read, the export fails closed: check logs, argv and the
+authoritative verification record are omitted from the readable projection and
+an explicit limitation is recorded. Known non-goals: values shorter than
+`DOTENV_VALUE_MIN_CHARS`, values not stored in a dotenv-named file, and values
+removed from dotenv files before the projection is built. Arbitrary code inside
+an allowed test runner is outside the isolation boundary: the policy prevents
+accidental deployment/installation commands, not malicious test code.
 
 **This is not filesystem, network or credential isolation.** It does not prevent
 an allowed command from touching files, the network, or credentials.

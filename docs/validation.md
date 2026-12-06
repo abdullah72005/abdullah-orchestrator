@@ -228,7 +228,43 @@ foreground call, so **Windows desktop, in-app Stop and desktop fresh-thread
 recovery were not exercised and remain an open acceptance gate.** Supervisor
 verification success is reported separately from Desktop acceptance.
 
-## 1c. v1.3.4 release
+## 1c. v1.3.5 release
+
+The v1.3.5 release simplifies ordinary development: planned project commands,
+package managers, test runners, repository scripts, shell wrappers and local
+development tools are admitted by default; malformed argv and unconditional
+push/deploy/publish/network/destructive/production categories still refuse. The
+Implementer may read/edit a scoped `.env` and manage local Docker/Compose
+services, while helpers and the independent Reviewer remain read-only and `.env`
+contents stay out of copied review evidence and dotenv-derived values are
+redacted from exported logs/argv. `docker compose run --rm` is adapted to a
+foreground launch that records the approved and executed argv, preserves an
+inner `-d`, refuses a real Compose detach before probing, and removes only the
+exact attested attempt container; interrupted checks clean up by the unique
+attempt label. Preflight runs again before implementation and reports
+executable/PATH and Docker prerequisites together; `verification_only` batches
+reattest the candidate before checks and clear the attestation when an ordinary
+correction takes over; and a compatible in-place OpenCode upgrade at the same
+executable location is accepted only after a live effective-profile probe of the
+changed binary and when the exact provider/model/effort/billing/account bindings
+still match.
+
+Disposable fixtures in `test_v135_development_workflow.py` cover those paths,
+material route/account drift, empty-catalogue refresh, stale runtime inputs and
+the serial-writer fallback. Only focused fixtures and fake Docker were used; a
+local no-model probe checks the generated V2 rules against OpenCode 2.4.5 when
+that binary is installed. The live gates were not run: the Ikhtarli saved-run
+rebind (`20261205T203356-775e4a5a`), a real Docker daemon, and the installed copy
+and client settings.
+
+Known limitations from the final batch review remain non-blocking: the
+incomplete-dotenv-collection path exports `requirements.json` and non-check
+`batch.json` prose without redaction because only command surfaces fail closed; a
+single-dash Compose option cluster with an attached value (for example `-wdev`)
+is conservatively refused as detach; and the full default discovery suite was
+not run to completion on the `/mnt/c` checkout.
+
+## 1d. v1.3.4 release
 
 The v1.3.4 release includes the v1.3.3 worker-concurrency changes and the
 Claude setup, health, executable-discovery, strict-MCP isolation and
@@ -240,7 +276,7 @@ Interactive Claude CLI and Desktop Code trials were skipped at the operator's
 request, so no live host compatibility, desktop progress/observer, cancellation
 or reattach claim is made from this release.
 
-## 1d. v1.3.2 coordinator candidate
+## 1e. v1.3.2 coordinator candidate
 
 The v1.3.2 candidate continues the interactive foreground workflow and keeps the
 supervisor protocol, state/config schema, report contract and evidence schema
