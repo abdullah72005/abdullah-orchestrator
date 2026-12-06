@@ -44,7 +44,8 @@
     "require_per_run_consent": true
   },
   "limits": {
-    "max_corrections_per_batch": 10,
+    "max_corrections_per_batch": 7,
+    "max_quota_wait_hours": 48,
     "max_batches": 12,
     "max_worker_seconds": 14400,
     "max_architect_seconds": 14400,

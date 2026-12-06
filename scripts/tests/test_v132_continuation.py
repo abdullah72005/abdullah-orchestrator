@@ -58,7 +58,7 @@ if role == 'reviewer':
     count += 1
     counter.write_text(str(count))
     if count <= int(os.environ.get('FAKE_REVIEW_RESET_COUNT', '0')):
-        print('provider connection reset', flush=True)
+        print('provider exited unexpectedly', flush=True)
         sys.exit(1)
 report = {'contract_version': 2, 'status': 'complete', 'summary': role,
           'findings': [], 'evidence': ['app.py:1'], 'files': ['app.py'],

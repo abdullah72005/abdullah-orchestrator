@@ -37,6 +37,7 @@ import threading
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent
@@ -10099,6 +10100,325 @@ class ReportIngestionError(ValueError):
         super().__init__(f"{code}: {message}")
 
 
+# --- Typed dispatch failures -------------------------------------------------
+# The dispatch path raises one of these at the point a failure is recognized so
+# recovery never has to guess from message substrings.  Untyped exceptions keep
+# the narrow substring fallback in ``classify_dispatch_failure``.
+
+DISPATCH_FAILURE_CLASSES = frozenset({
+    "quota", "network", "transient", "worker_lost", "report_invalid",
+    "deterministic", "admission"})
+
+
+class DispatchFailure(RuntimeError):
+    """A dispatch failure that names its recovery class durably."""
+
+    failure_class = "transient"
+    reason_code = "dispatch_failure"
+    budgeted = True
+    outcome = "failed"
+
+    def __init__(self, message, *, failure_class=None, reason_code=None,
+                 budgeted=None, outcome=None, wait_until=None,
+                 wait_source=None, retry_after_seconds=None, session_id=None):
+        super().__init__(message)
+        if failure_class is not None:
+            self.failure_class = failure_class
+        if reason_code is not None:
+            self.reason_code = reason_code
+        if budgeted is not None:
+            self.budgeted = bool(budgeted)
+        if outcome is not None:
+            self.outcome = outcome
+        self.wait_until = wait_until
+        self.wait_source = wait_source
+        self.retry_after_seconds = retry_after_seconds
+        self.session_id = session_id
+
+
+class QuotaFailure(DispatchFailure):
+    failure_class = "quota"
+    reason_code = "provider_quota"
+    budgeted = False
+
+
+class NetworkFailure(DispatchFailure):
+    failure_class = "network"
+    reason_code = "network_error"
+    budgeted = False
+
+
+class TransientDispatchFailure(DispatchFailure):
+    failure_class = "transient"
+    reason_code = "transient_error"
+    budgeted = True
+
+
+class WorkerLostFailure(DispatchFailure):
+    failure_class = "worker_lost"
+    reason_code = "worker_lost"
+    budgeted = True
+
+
+class ReportInvalidFailure(DispatchFailure):
+    failure_class = "deterministic"
+    reason_code = "report_invalid"
+    budgeted = True
+
+
+class ContractVersionFailure(DispatchFailure):
+    """Retained for callers that raise the contract mismatch explicitly."""
+
+    failure_class = "deterministic"
+    reason_code = "contract_version_mismatch"
+    budgeted = True
+
+
+QUOTA_WAIT_MIN_SECONDS = 5 * 60
+QUOTA_WAIT_PROBE_SECONDS = 30 * 60
+QUOTA_WAIT_DEFAULT_MAX_HOURS = 48.0
+NETWORK_FAST_FAILURE_SECONDS = 120.0
+NETWORK_BACKOFF_BASE_SECONDS = 30.0
+NETWORK_BACKOFF_MAX_SECONDS = 15 * 60.0
+NETWORK_WAIT_MAX_SECONDS = 24 * 60 * 60.0
+QUOTA_EPOCH_SUFFIX_PAT = re.compile(r"\|\s*(\d{10,13})\b")
+QUOTA_RESET_CLOCK_PAT = re.compile(
+    r"\bresets?\s+(?:at\s+)?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*"
+    r"(?P<meridiem>am|pm)?(?:\s*\((?P<zone>[A-Za-z0-9_+\-/ ]+)\))?", re.I)
+RETRY_AFTER_PAT = re.compile(
+    r"\bretry[-_ ]?after[\"']?\s*[:=]?\s*(\d+(?:\.\d+)?)\b", re.I)
+TRY_AGAIN_IN_PAT = re.compile(
+    r"\btry again in\s+((?:\d+\s*(?:hours?|hrs?|minutes?|mins?|seconds?|secs?)\s*)+)",
+    re.I)
+DURATION_PART_PAT = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", re.I)
+QUOTA_LIMIT_WORDING_PAT = re.compile(
+    r"(?:hit\s+your\s+limit|usage[\s_-]?limit|rate[\s._-]?limit|"
+    r"quota[^\n]{0,24}(?:exceeded|exhausted)|try again in|"
+    r"insufficient[\s_-]?quota)", re.I)
+NETWORK_FAILURE_PAT = re.compile(
+    r"\b(?:ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ETIMEDOUT|"
+    r"EPIPE|EHOSTUNREACH|ENETUNREACH|Connection lost|connection reset|"
+    r"getaddrinfo|Temporary failure in name resolution|"
+    r"overloaded|service unavailable)\b", re.I)
+
+
+def _parse_duration_seconds(text):
+    total = 0.0
+    found = False
+    for amount, unit in DURATION_PART_PAT.findall(text or ""):
+        try:
+            value = float(amount)
+        except (TypeError, ValueError):
+            continue
+        normalized = unit.lower().rstrip("s")
+        if normalized in {"h", "hr", "hour"}:
+            value *= 3600
+        elif normalized in {"m", "min", "minute"}:
+            value *= 60
+        elif normalized in {"s", "sec", "second"}:
+            pass
+        else:
+            continue
+        total += value
+        found = True
+    return total if found else None
+
+
+def _quota_deadline_from_epoch(epoch, *, moment):
+    try:
+        value = float(epoch)
+    except (TypeError, ValueError):
+        return None
+    if value > 10 ** 12:
+        value /= 1000.0
+    try:
+        reset = dt.datetime.fromtimestamp(value, tz=dt.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return reset + dt.timedelta(seconds=60)
+
+
+def _quota_deadline_from_clock(text, *, moment, local_zone):
+    match = QUOTA_RESET_CLOCK_PAT.search(text or "")
+    if not match:
+        return None
+    try:
+        hour = int(match.group("hour"))
+        minute = int(match.group("minute") or 0)
+    except (TypeError, ValueError):
+        return None
+    meridiem = (match.group("meridiem") or "").lower()
+    if meridiem == "pm" and hour < 12:
+        hour += 12
+    elif meridiem == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    zone = local_zone
+    zone_name = (match.group("zone") or "").strip()
+    if zone_name:
+        try:
+            zone = ZoneInfo(zone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = local_zone
+    if zone is None:
+        return None
+    candidate = moment.astimezone(zone).replace(
+        hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate <= moment.astimezone(zone):
+        candidate += dt.timedelta(days=1)
+    return (candidate + dt.timedelta(seconds=60)).astimezone(dt.timezone.utc)
+
+
+def parse_provider_reset(text, *, now_moment=None, local_zone=None):
+    """Parse a provider reset expression into an absolute UTC deadline.
+
+    Returns ``(deadline_iso, source)`` or ``(None, None)``.  The exact wording is
+    never required: an unparseable limit still classifies as ``quota`` and uses
+    the 30-minute re-probe fallback in ``quota_wait_deadline``.
+    """
+    moment = _as_aware(now_moment or _clock_moment())
+    zone = local_zone
+    if zone is None:
+        zone = dt.datetime.now().astimezone().tzinfo
+    text = str(text or "")
+    match = QUOTA_EPOCH_SUFFIX_PAT.search(text)
+    if match:
+        deadline = _quota_deadline_from_epoch(match.group(1), moment=moment)
+        if deadline is not None:
+            return _timestamp_at(deadline), "epoch suffix"
+    seconds = None
+    match = RETRY_AFTER_PAT.search(text)
+    if match:
+        seconds = float(match.group(1))
+        source = "retry-after"
+    else:
+        match = TRY_AGAIN_IN_PAT.search(text)
+        if match:
+            seconds = _parse_duration_seconds(match.group(1))
+            source = "try again in"
+        else:
+            seconds = None
+    if seconds is not None:
+        deadline = moment + dt.timedelta(seconds=seconds + 60)
+        return _timestamp_at(deadline.astimezone(dt.timezone.utc)), source
+    deadline = _quota_deadline_from_clock(text, moment=moment, local_zone=zone)
+    if deadline is not None:
+        return _timestamp_at(deadline), "resets clock"
+    return None, None
+
+
+def quota_wait_deadline(text, *, cfg=None, now_moment=None):
+    """Absolute wait deadline for one quota failure, clamped to the cap."""
+    moment = _as_aware(now_moment or _clock_moment())
+    deadline, source = parse_provider_reset(text, now_moment=moment)
+    if deadline is None:
+        deadline = _timestamp_at(
+            moment + dt.timedelta(seconds=QUOTA_WAIT_PROBE_SECONDS))
+        source = "unparsed re-probe"
+    parsed = _as_aware(_clock_moment(deadline))
+    seconds = max(0.0, (parsed - moment).total_seconds())
+    cap = _quota_wait_cap_seconds(cfg)
+    seconds = max(QUOTA_WAIT_MIN_SECONDS, min(seconds, cap))
+    return _timestamp_at(
+        (moment + dt.timedelta(seconds=seconds)).astimezone(
+            dt.timezone.utc)), source
+
+
+def _quota_wait_cap_seconds(cfg=None):
+    limits = (cfg or {}).get("limits") if isinstance(cfg, dict) else None
+    value = (limits or {}).get("max_quota_wait_hours",
+                               QUOTA_WAIT_DEFAULT_MAX_HOURS)
+    try:
+        hours = float(value)
+    except (TypeError, ValueError):
+        hours = QUOTA_WAIT_DEFAULT_MAX_HOURS
+    if not math.isfinite(hours) or hours <= 0:
+        hours = QUOTA_WAIT_DEFAULT_MAX_HOURS
+    return hours * 3600.0
+
+
+def _claude_status_code(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, numbers.Number):
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(value, str):
+        match = re.search(r"\b(\d{3})\b", value)
+        if match:
+            try:
+                return int(match.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def claude_result_failure(data, *, cfg=None):
+    """Classify a Claude ``--output-format json`` result before extraction.
+
+    ``is_error``, ``api_error_status`` and the ``result`` text are read first:
+    a usage/rate limit must never become ``report_missing``, whatever the exit
+    code.  Returns a typed exception or ``None`` for a normal result.
+    """
+    if not isinstance(data, dict):
+        return None
+    status = _claude_status_code(data.get("api_error_status"))
+    result_text = data.get("result")
+    if isinstance(result_text, dict):
+        result_text = json.dumps(result_text, ensure_ascii=False)
+    elif not isinstance(result_text, str):
+        result_text = ""
+    error_text = "\n".join(str(data.get(key) or "") for key in
+                           ("subtype", "terminal_reason", "error", "errors"))
+    combined = "\n".join(part for part in (result_text, error_text) if part)
+    is_error = data.get("is_error") is True
+    limit = bool(status == 429 or QUOTA_LIMIT_WORDING_PAT.search(combined)
+                 or RATE_LIMIT_PHRASE_PAT.search(combined)
+                 or QUOTA_EPOCH_SUFFIX_PAT.search(combined))
+    if limit:
+        deadline, source = quota_wait_deadline(combined, cfg=cfg)
+        return QuotaFailure(
+            "rate_limited: " + (result_text or "Claude reported a usage/rate limit"),
+            wait_until=deadline, wait_source=source,
+            session_id=data.get("session_id"))
+    if status is not None and 500 <= status <= 599:
+        return NetworkFailure(
+            result_text or f"Claude reported HTTP {status}",
+            reason_code="provider_http_error",
+            session_id=data.get("session_id"))
+    if is_error or status is not None or data.get("subtype") not in {None, "", "success"}:
+        return TransientDispatchFailure(
+            result_text or "Claude reported an error result",
+            session_id=data.get("session_id"))
+    return None
+
+
+def classify_cli_failure(output, format_name=None, *, cfg=None):
+    """Typed quota/network classification for a nonzero provider exit."""
+    text = str(output or "")
+    if format_name == "claude":
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            failure = claude_result_failure(data, cfg=cfg)
+            if failure is not None:
+                return failure
+    if QUOTA_LIMIT_WORDING_PAT.search(text) or RATE_LIMIT_PHRASE_PAT.search(text):
+        deadline, source = quota_wait_deadline(text, cfg=cfg)
+        return QuotaFailure(
+            "rate_limited: Provider reported a usage/rate limit",
+            wait_until=deadline, wait_source=source)
+    if NETWORK_FAILURE_PAT.search(text):
+        return NetworkFailure("Provider reported a network failure")
+    return None
+
+
 def _json_candidates(text):
     """Parsed JSON objects from one assistant message, with provenance.
 
@@ -12672,11 +12992,15 @@ def cli_command(host, role, route, prompt, path: Path, resume_session=None,
         # Print mode reads the full UTF-8 request from stdin; the text is never
         # a positional argv element.  This is application-level isolation, not
         # an OS sandbox.
-        return (["claude", "-p", "--model", route["model"], "--effort", route["effort"],
-                 "--permission-mode", permission, "--output-format", "json",
-                 "--json-schema", json.dumps(schema(schema_kind)),
-                 "--mcp-config", str(mcp_config), "--strict-mcp-config"],
-                env, "claude")
+        command = ["claude", "-p", "--model", route["model"], "--effort", route["effort"],
+                   "--permission-mode", permission, "--output-format", "json",
+                   "--json-schema", json.dumps(schema(schema_kind)),
+                   "--mcp-config", str(mcp_config), "--strict-mcp-config"]
+        if resume_session:
+            # One report re-ask resumes the same model session (installed CLI
+            # supports --resume <session-id>).
+            command.extend(["--resume", resume_session])
+        return (command, env, "claude")
     if host == "antigravity":
         env = scrubbed_env()
         # Large prompts, including Arabic, travel as UTF-8 bytes on stdin.
@@ -13114,6 +13438,9 @@ def extract_opencode_report(raw, expected_session=None, kind=None,
             "the OpenCode stream contained no JSON event envelopes")
     provider_error = _opencode_error_event(events)
     if provider_error:
+        typed = classify_cli_failure(provider_error["message"], "jsonl")
+        if typed is not None:
+            raise typed
         raise ReportIngestionError(
             "provider_error", provider_error["message"],
             **{key: value for key, value in provider_error.items()
@@ -13361,6 +13688,38 @@ def extract_antigravity_report(raw, *, expected_session=None,
         "Antigravity returned no structured report matching the contract")
 
 
+def _resume_session_from_output(format_name, output):
+    """Best-effort session identity for one report re-ask."""
+    if format_name == "claude":
+        try:
+            data = json.loads(output or "")
+        except (TypeError, ValueError):
+            return None
+        if isinstance(data, dict) and isinstance(data.get("session_id"), str):
+            return data["session_id"]
+        return None
+    if format_name in {"jsonl", "opencode"}:
+        session = None
+        for line in str(output or "").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                found = _opencode_event_session(event)
+                if found:
+                    session = found
+        return session
+    return None
+
+
+def _report_reask_supported(format_name):
+    """Hosts whose installed CLI exposes a usable same-session resume."""
+    # Codex exposes ``exec resume <id>`` but the supervisor does not record a
+    # thread id for codex dispatches, so it has no usable resume here.
+    return format_name in {"jsonl", "opencode", "claude"}
+
+
 def extract_cli_report(format_name, out: str, path: Path, kind=None,
                        expected_session=None, require_terminal=False,
                        require_contract=False, diagnostics=None,
@@ -13368,15 +13727,28 @@ def extract_cli_report(format_name, out: str, path: Path, kind=None,
     if format_name == "codex":
         report_file = path / "last-message.json"
         if not report_file.exists():
+            typed = classify_cli_failure(out, "codex")
+            if typed is not None:
+                raise typed
             raise ReportIngestionError(
                 "missing_final_message", "Codex returned no final response")
-        return parse_json_object(report_file.read_text(encoding="utf-8")), None
+        text = report_file.read_text(encoding="utf-8")
+        try:
+            return parse_json_object(text), None
+        except ReportIngestionError:
+            typed = classify_cli_failure(text + "\n" + str(out or ""), "codex")
+            if typed is not None:
+                raise typed
+            raise
     if format_name == "antigravity":
         return extract_antigravity_report(
             out, expected_session=expected_session,
             require_terminal=require_terminal, diagnostics=diagnostics, kind=kind)
     if format_name == "claude":
         data = parse_json_object(out)
+        failure = claude_result_failure(data)
+        if failure is not None:
+            raise failure
         if isinstance(data.get("structured_output"), dict):
             return data["structured_output"], data.get("session_id")
         if isinstance(data.get("result"), str):
@@ -15100,7 +15472,9 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                skill_assignment=None, control_dir=None, assignment=None,
                grant_state_dir=None, grant_reservation_id=None,
                grant_attempt_id=None, expected_binding=None, access_mode=None,
-               grant_scope=None):
+               grant_scope=None, allow_report_reask=True, reask_session=None,
+               reask_prompt=None, prior_attempt=None,
+               skip_retry_reservation=False):
     """Persist intent -> spawn -> observe; never replay a completed command.
 
     ``control_dir`` lets an isolated parallel-writer execution slot share the
@@ -15245,7 +15619,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         # A legacy saved run starts with one fresh, durable boundary rather than
         # escaping the budget entirely. Its historical attempts stay untouched.
         _retry_ledger(state)
-    if retry_enabled:
+    if retry_enabled and not skip_retry_reservation:
         retry_block = retry_boundary_exhausted(state)
         if retry_block:
             reason = retry_block.get("reason_code")
@@ -15570,6 +15944,12 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 continuation = None
             else:
                 continuation = prior["session_id"]
+    if reask_session:
+        # One report re-ask resumes the same model session without repeating the
+        # work.  The caller has already proven the host supports resume.
+        continuation = reask_session
+        if isinstance(reask_prompt, str) and reask_prompt.strip():
+            prompt = reask_prompt
     request = None
     request_context = None
     if isinstance(prompt, dict) and PROMPT_REQUEST_KEY in prompt:
@@ -15886,8 +16266,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         raise RuntimeError(
             "Dispatch not attempted: " + binding_problem
             + f" (diagnostic: {rejection_path})")
-    retry_attempt = None
-    if retry_enabled:
+    retry_attempt = prior_attempt if skip_retry_reservation else None
+    if retry_enabled and not skip_retry_reservation:
         # A Stop published while preflight/reconciliation ran is newer than this
         # admission and must prevent even the reservation.
         if _run_wide_stop_requested(control_dir):
@@ -16124,8 +16504,25 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             action = _run_cancel_action(control_dir) if state is not None else "run"
             if action in {"pause", "cancel"}:
                 raise InterruptedError(f"Run {action} requested")
+            typed = classify_cli_failure(output, output_format, cfg=cfg)
+            if typed is not None:
+                job["failure_class"] = ("rate_limited"
+                                        if typed.failure_class == "quota"
+                                        else typed.failure_class)
+                raise typed
             error = (classify_provider_failure(output)
                      or ("rate_limited" if is_rate_limited(output) else "failed"))
+            if error == "rate_limited":
+                deadline, source = quota_wait_deadline(output, cfg=cfg)
+                job["failure_class"] = "quota"
+                raise QuotaFailure(
+                    f"rate_limited: {role} exited {proc.returncode}",
+                    wait_until=deadline, wait_source=source)
+            if error in {"auth_failed", "permission_denied"}:
+                raise DispatchFailure(
+                    f"{error}: {role} exited {proc.returncode}; consult {out_file}",
+                    failure_class="admission", reason_code=error,
+                    budgeted=False)
             if error != "failed":
                 # Keep a typed, durable failure class for status/recovery; the
                 # existing message prefix stays readable for older readers.
@@ -16141,11 +16538,85 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 expected_session=continuation, require_terminal=True,
                 require_contract=require_contract, diagnostics=ingestion)
         except ReportIngestionError as exc:
-            ingestion.update({"error": str(exc), "code": exc.code})
-            atomic_json(jpath / "report-ingestion.json", ingestion)
-            if ingestion.get("candidate") is not None:
-                atomic_json(jpath / "rejected-report.json", ingestion["candidate"])
-            raise
+            # 1. Apply the existing deterministic repair before any model call.
+            repaired = None
+            repair_error = exc
+            try:
+                repaired = extract_cli_report(
+                    output_format, output, jpath, kind=check_kind,
+                    expected_session=continuation, require_terminal=True,
+                    require_contract=require_contract, diagnostics=ingestion,
+                    repair_unescaped=True)
+            except ReportIngestionError as repair_exc:
+                repair_error = repair_exc
+            if repaired is not None:
+                report, session_id = repaired
+                if state is not None:
+                    journal_event(run_dir, state, "report_repaired",
+                                  job_id=job_id, role=role, kind=kind,
+                                  code=exc.code,
+                                  repair=(ingestion.get("repair") or {}).get("ops"))
+            else:
+                ingestion.update({"error": str(repair_error),
+                                  "code": repair_error.code,
+                                  "repair_attempted": True})
+                atomic_json(jpath / "report-ingestion.json", ingestion)
+                if ingestion.get("candidate") is not None:
+                    atomic_json(jpath / "rejected-report.json",
+                                ingestion["candidate"])
+                resume_session = (reask_session
+                                  or _resume_session_from_output(
+                                      output_format, output))
+                if not allow_report_reask:
+                    # The one permitted re-ask has already been spent.  This is
+                    # the terminal deterministic report failure.
+                    raise ReportInvalidFailure(
+                        "report invalid after repair and one re-ask: "
+                        + str(repair_error))
+                if (_report_reask_supported(output_format)
+                        and resume_session):
+                    journal_event(run_dir, state, "report_reask_started",
+                                  job_id=job_id, role=role, kind=kind,
+                                  code=repair_error.code,
+                                  session_id=resume_session)
+                    try:
+                        return call_model(
+                            run_dir, state, cfg, role, kind, prompt, project,
+                            host=host, archive=archive, deadline=deadline,
+                            decision_binding=decision_binding, route=route,
+                            grant_state=grant_state, grant_dir=grant_dir,
+                            expected_source=expected_source,
+                            dispatch_evidence=dispatch_evidence,
+                            skill_assignment=skill_assignment,
+                            control_dir=control_dir, assignment=assignment,
+                            grant_state_dir=grant_state_dir,
+                            grant_reservation_id=grant_reservation_id,
+                            grant_attempt_id=grant_attempt_id,
+                            expected_binding=expected_binding,
+                            access_mode=access_mode, grant_scope=grant_scope,
+                            allow_report_reask=False,
+                            reask_session=resume_session,
+                            reask_prompt=(
+                                "Your final message was not a valid report "
+                                "object; resend only the JSON object."),
+                            prior_attempt=retry_attempt,
+                            skip_retry_reservation=True)
+                    except BaseException as reask_exc:
+                        journal_event(run_dir, state, "report_reask_failed",
+                                      job_id=job_id, role=role, kind=kind,
+                                      error=str(reask_exc)[:500])
+                        raise ReportInvalidFailure(
+                            "report invalid after repair and one re-ask: "
+                            + str(repair_error)) from reask_exc
+                if not _report_reask_supported(output_format):
+                    raise TransientDispatchFailure(
+                        "report re-ask is unavailable on this host; one "
+                        "budgeted transient retry will re-dispatch the stage",
+                        reason_code="report_reask_unavailable")
+                raise TransientDispatchFailure(
+                    "report re-ask has no usable session; one budgeted "
+                    "transient retry will re-dispatch the stage",
+                    reason_code="report_reask_unavailable")
         atomic_json(jpath / "report-ingestion.json", ingestion)
         job["reported_usage"] = extract_reported_usage(output, output_format)
         atomic_json(jpath / "raw_report.json", report)
@@ -16155,11 +16626,11 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         contract_version = report.get("contract_version", 0)
         if require_contract and contract_version != 2:
             if "contract_version" not in report:
-                raise RuntimeError(
+                raise ContractVersionFailure(
                     f"Newly dispatched {check_kind} reports must declare "
                     "contract_version: 2; the generated output schema omitted "
                     "or failed to require it, so the report cannot be emitted")
-            raise RuntimeError(
+            raise ContractVersionFailure(
                 f"Newly dispatched workers must return contract_version: 2; "
                 f"got {contract_version!r}")
         final_snapshot = source_snapshot(project)
@@ -16473,7 +16944,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             # child process (``proc``) may earn retry budget.
             classification = classify_dispatch_failure(
                 exc, spawned=spawn_attempted and proc is not None,
-                stopped=stopped)
+                stopped=stopped,
+                elapsed_seconds=(time.monotonic() - started))
             if job.get("source_mutation") or isinstance(job.get("permission_blocked"), dict):
                 classification = {**classification,
                                   "failure_class": "deterministic",
@@ -16507,7 +16979,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                     stopped=stopped,
                     source_intact=not bool(job.get("source_mutation")),
                     budgeted=classification["budgeted"],
-                    attempt_state=attempt_state)
+                    attempt_state=attempt_state,
+                    wait_until=getattr(exc, "wait_until", None),
+                    wait_source=getattr(exc, "wait_source", None),
+                    quota_cap_seconds=_quota_wait_cap_seconds(cfg))
         if state is not None:
             state.setdefault("failed_jobs", []).append(job)
             # Clear active identity only when the relevant execution is proven
@@ -18605,12 +19080,20 @@ def user_requirements(state, *, batch_index=None):
             "text": text,
         })
     index = state.get("batch_index", 0) if batch_index is None else batch_index
+    referenced = [entry for entry in (state.get("referenced_inputs") or [])
+                  if isinstance(entry, dict) and entry.get("relative")]
     return {
         "source": "user",
         "verbatim": True,
         "original_goal": goal if isinstance(goal, str) else "",
         "amendments": amendments,
         "amendment_ids": [item["id"] for item in amendments if item.get("id")],
+        "referenced_inputs": referenced,
+        "referenced_input_note": (
+            "Each referenced_inputs entry names an exact copy in the run "
+            "directory. Read those inputs/ copies (never the original external "
+            "path) as the authoritative brief for this goal."
+            if referenced else None),
         "batch_index": index,
         "note": ("These are the user's exact words. They are requirements, not an "
                  "Architect interpretation; a plan or summary that omits one does "
@@ -22699,6 +23182,49 @@ def _correction_review_context(state):
     }
 
 
+DEFAULT_MAX_CORRECTIONS_PER_BATCH = 7
+CORRECTION_REPLAN_INSTRUCTION = (
+    "Correction budget exhausted. Re-plan the remaining unmet acceptance "
+    "criteria and open findings for this batch into the smallest scope that "
+    "can pass; preserve the current checkout as the baseline.")
+
+
+def _max_corrections_per_batch(cfg):
+    limits = (cfg or {}).get("limits") if isinstance(cfg, dict) else None
+    value = (limits or {}).get("max_corrections_per_batch",
+                               DEFAULT_MAX_CORRECTIONS_PER_BATCH)
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        limit = DEFAULT_MAX_CORRECTIONS_PER_BATCH
+    return limit if limit >= 0 else DEFAULT_MAX_CORRECTIONS_PER_BATCH
+
+
+def _candidate_signature(state):
+    verification = state.get("verification") or {}
+    candidate = verification.get("candidate_hash")
+    if isinstance(candidate, str) and candidate:
+        return candidate
+    project = state.get("project")
+    if project:
+        try:
+            return signature(source_snapshot(Path(project)))
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            return None
+    return None
+
+
+def _record_acceptance_exhaustion(state, *, outcome, reason):
+    state["acceptance_exhaustion"] = {
+        "at": now(), "outcome": outcome, "reason": reason,
+        "candidate_signature": _candidate_signature(state),
+        "batch_index": state.get("batch_index", 0),
+        "plan_version": state.get("plan_version"),
+        "plan_revision": state.get("plan_revision", 0),
+        "amendment_epoch": state.get("amendment_epoch", 0),
+    }
+
+
 def handle_repair(run_dir, state, cfg, reason):
     if not isinstance(reason, str) or not reason.strip():
         # A correction without substantive text would launch an implement cycle
@@ -22709,8 +23235,42 @@ def handle_repair(run_dir, state, cfg, reason):
     state["check_progress"] = None
     state.pop("single_batch_verification", None)
     state["corrections"] += 1
-    if state["corrections"] > cfg["limits"]["max_corrections_per_batch"]:
-        pause_with(run_dir, state, "Correction budget exhausted; strong redesign or human direction required")
+    if state["corrections"] > _max_corrections_per_batch(cfg):
+        batch_key = str(state.get("batch_index", 0))
+        used = state.setdefault("budget_replan_used", {})
+        if batch_key not in used:
+            # One automatic diagnose -> replan per batch.  Existing plan
+            # approval gates still apply once the new plan is produced.
+            used[batch_key] = {
+                "at": now(), "batch_index": state.get("batch_index", 0),
+                "plan_version": state.get("plan_version"),
+                "plan_revision": state.get("plan_revision", 0),
+                "amendment_epoch": state.get("amendment_epoch", 0),
+                "corrections": state["corrections"],
+                "instruction": CORRECTION_REPLAN_INSTRUCTION,
+            }
+            _record_acceptance_exhaustion(
+                state, outcome="replan", reason=CORRECTION_REPLAN_INSTRUCTION)
+            state["corrections"] = 0
+            state["correction_replan"] = True
+            state["diagnosis_source"] = "correction_budget"
+            state["diagnosis_reason"] = CORRECTION_REPLAN_INSTRUCTION
+            state["phase"] = "diagnose"
+            save(run_dir, state)
+            journal_event(run_dir, state, "correction_budget_replan",
+                          batch_index=state.get("batch_index", 0),
+                          plan_revision=state.get("plan_revision", 0),
+                          corrections_reset=0,
+                          instruction=CORRECTION_REPLAN_INSTRUCTION)
+            return
+        reason = ("Correction budget exhausted; strong redesign or human "
+                  "direction required")
+        _record_acceptance_exhaustion(state, outcome="paused", reason=reason)
+        pause_with(run_dir, state, reason)
+        journal_event(run_dir, state, "correction_budget_exhausted",
+                      batch_index=state.get("batch_index", 0),
+                      plan_revision=state.get("plan_revision", 0),
+                      budget_replan_used=True)
         return
     if state["corrections"] >= 2:
         state["diagnosis_reason"] = reason
@@ -29414,6 +29974,9 @@ def advance(run_dir, state, cfg, deadline=None):
                                 "archived_at": now()})
         state["plan"] = plan
         _retire_plan_attempt(state, "replaced_by_accepted_plan")
+        # A new versioned plan supersedes a recorded exhausted-candidate stop;
+        # any later acceptance is for a genuinely new plan/source.
+        state.pop("acceptance_exhaustion", None)
         _record_stage_milestone(
             run_dir, state,
             f"plan recorded with {len(plan['batches'])} batch(es)",
@@ -30108,6 +30671,26 @@ def advance(run_dir, state, cfg, deadline=None):
             save(run_dir, state)
         return
     if stage == "accept":
+        exhaustion = state.get("acceptance_exhaustion")
+        if isinstance(exhaustion, dict) and exhaustion.get("outcome") == "paused":
+            try:
+                current_signature = signature(source_snapshot(project))
+            except (OSError, RuntimeError, subprocess.SubprocessError,
+                    ValueError):
+                current_signature = None
+            if (current_signature
+                    and exhaustion.get("candidate_signature") == current_signature):
+                # A restart or resume must not pay for another Architect
+                # acceptance call on the exact exhausted candidate.
+                pause_with(run_dir, state,
+                           exhaustion.get("reason")
+                           or "Correction budget exhausted; strong redesign or "
+                              "human direction required")
+                journal_event(run_dir, state, "acceptance_not_redriven",
+                              batch_index=state.get("batch_index", 0),
+                              candidate_signature=current_signature,
+                              reason="exhausted candidate")
+                return
         acceptance_batch = current_batch(state)
         if acceptance_batch:
             policy = risk_policy(acceptance_batch.get("risk"), cfg)
@@ -30968,6 +31551,10 @@ def _ensure_continuation_owner(run_id, *, reason="attach"):
     folder, state = load(run_id)
     if not _automatic_continuation_enabled(state):
         return continuation_owner_status(run_id, folder=folder, state=state)
+    if _upgrade_recovery_records(state):
+        save(folder, state)
+        journal_event(folder, state, "recovery_record_upgraded",
+                      policy=AUTOMATIC_RECOVERY_POLICY_VERSION)
     if state.get("status") in FINAL_STATES:
         return continuation_owner_status(run_id, folder=folder, state=state)
     if _run_cancel_requested(folder):
@@ -30982,13 +31569,24 @@ def _owner_heartbeat(folder, state):
         pass
 
 
-def _owner_sleep(folder, state, seconds):
-    """Durable cooldown wait; a real stop wins immediately."""
+def _owner_sleep(folder, state, seconds, deadline=None):
+    """Durable cooldown wait; a real stop wins immediately.
+
+    A persisted wall-clock ``deadline`` is authoritative: after laptop suspend
+    ``time.monotonic`` may stand still while the wall clock jumps past it, so the
+    remaining wait is recomputed from ``now()`` on every poll.
+    """
     end = time.monotonic() + max(0.0, float(seconds))
     while True:
         if _run_cancel_action(folder) in {"pause", "cancel"}:
             return False
-        remaining = end - time.monotonic()
+        if deadline:
+            try:
+                remaining = (_clock_moment(deadline) - _clock_moment()).total_seconds()
+            except (TypeError, ValueError):
+                remaining = end - time.monotonic()
+        else:
+            remaining = end - time.monotonic()
         if remaining <= 0:
             return True
         _owner_heartbeat(folder, state)
@@ -31001,15 +31599,25 @@ def _record_recovery_exhaustion(folder, state, view):
     record = _automatic_recovery_record(state, create=True)
     if isinstance(record, dict) and record.get("exhaustion_marker") == marker:
         return
-    reason = (
-        "Automatic recovery is unavailable (%s) after %s/%s transient "
-        "attempts; the run is paused with its current evidence preserved. "
-        "Inspect it, resume deliberately, or reset the retry boundary."
-        % (view.get("state"), view.get("attempts"), view.get("max_attempts")))
+    wait = view.get("wait") or {}
+    if view.get("state") == "quota_exhausted":
+        reason = (wait.get("reason")
+                  or "The configured quota wait cap was exhausted; the run is "
+                     "paused until the provider limit resets or a human decides.")
+    elif view.get("state") == "network_exhausted":
+        reason = (wait.get("reason")
+                  or "The cumulative network wait cap was exhausted; the run is "
+                     "paused with its current evidence preserved.")
+    else:
+        reason = (
+            "Automatic recovery is unavailable (%s) after %s/%s transient "
+            "attempts; the run is paused with its current evidence preserved. "
+            "Inspect it, resume deliberately, or reset the retry boundary."
+            % (view.get("state"), view.get("attempts"), view.get("max_attempts")))
     pause_with(folder, state, reason, "blocked")
     if isinstance(record, dict):
         record["exhaustion_marker"] = marker
-        record["state"] = "exhausted"
+        record["state"] = view.get("state") or "exhausted"
         save(folder, state)
     journal_event(folder, state, "automatic_recovery_exhausted",
                   recovery=view, reason=reason)
@@ -31032,13 +31640,23 @@ def _automatic_owner_step(folder, state):
         return {"action": "stop"}
     if state.get("status") == "uncertain":
         return {"action": "reconcile"}
+    wait_view = _automatic_recovery_view(state)
+    if wait_view.get("state") in {"quota_exhausted", "network_exhausted"}:
+        return {"action": "exhaust", "recovery": wait_view}
+    if wait_view.get("state") == "waiting":
+        wait = wait_view.get("wait") or {}
+        return {"action": "sleep",
+                "seconds": wait.get("remaining_seconds") or 0,
+                "deadline": wait.get("resume_not_before"),
+                "recovery": wait_view}
     admission = _automatic_recovery_conditions(state)
-    view = admission.get("view") or _automatic_recovery_view(state)
+    view = admission.get("view") or wait_view
     if admission.get("reason_code") in {"retry_exhausted", "recovery_expired"}:
         return {"action": "exhaust", "recovery": view,
                 "admission": admission}
     if admission.get("reason_code") == "recovery_cooling":
         return {"action": "sleep", "seconds": view.get("cooldown_seconds") or 0,
+                "deadline": view.get("next_attempt_at"),
                 "recovery": view, "admission": admission}
     decision = decision_view(state)
     action = str(decision.get("action") or "")
@@ -31079,6 +31697,10 @@ def _serve_owned(run_id):
     validate_workflow()
     run_dir, state = load(run_id)
     assert_state_compatible(state)
+    if _upgrade_recovery_records(state):
+        save(run_dir, state)
+        journal_event(run_dir, state, "recovery_record_upgraded",
+                      policy=AUTOMATIC_RECOVERY_POLICY_VERSION)
     if state.get("status") in FINAL_STATES:
         if _automatic_continuation_enabled(state):
             _write_continuation_owner(run_dir, state, status="complete")
@@ -31149,7 +31771,8 @@ def _serve_owned(run_id):
                 return
             if step == "sleep":
                 if not _owner_sleep(run_dir, state,
-                                    decision.get("seconds") or 0):
+                                    decision.get("seconds") or 0,
+                                    deadline=decision.get("deadline")):
                     _write_continuation_owner(run_dir, state, status="stopped",
                                               error="user stop during cooldown")
                     return
@@ -32680,6 +33303,116 @@ def validate_planning_trial(cfg, host, enabled, *, declared_risk="ordinary",
             "scope": "initial_plan_only"}
 
 
+MAX_REFERENCED_INPUTS = 8
+MAX_REFERENCED_INPUT_BYTES = 1024 * 1024
+GOAL_ABSOLUTE_PATH_PAT = re.compile(
+    r"(?<![\w:/])(?:[A-Za-z]:\\[^\s\"'`<>|;,]+|~/[^\s\"'`<>|;,]+|/[^\s\"'`<>|;,]+)")
+
+
+def _goal_reference_paths(goal):
+    """Absolute (or home-relative) path candidates in the user's goal text."""
+    found = []
+    for match in GOAL_ABSOLUTE_PATH_PAT.finditer(str(goal or "")):
+        candidate = match.group(0).rstrip(".,;:)]}'\"")
+        if not candidate or candidate in found:
+            continue
+        found.append(candidate)
+    return found
+
+
+def _referenced_input_basename(path):
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(path).name or "input")
+    return name[:120] or "input"
+
+
+def collect_goal_referenced_inputs(run_dir, goal):
+    """Copy referenced readable text briefs into ``<run_dir>/inputs``.
+
+    Returns ``(entries, skipped)``.  Every skip carries a stable reason so the
+    journal can explain exactly why a brief did not reach the Architect.
+    """
+    inputs = Path(run_dir) / "inputs"
+    entries = []
+    skipped = []
+    for raw in _goal_reference_paths(goal):
+        path = Path(raw).expanduser()
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            resolved = path
+        if not path.is_absolute():
+            skipped.append({"path": raw, "reason": "not_absolute"})
+            continue
+        if not resolved.exists():
+            skipped.append({"path": str(resolved), "reason": "missing"})
+            continue
+        if not resolved.is_file():
+            skipped.append({"path": str(resolved), "reason": "not_regular_file"})
+            continue
+        if _protected_projection_path(resolved) or _secret_read_name(resolved.name):
+            skipped.append({"path": str(resolved), "reason": "protected_secret"})
+            continue
+        try:
+            size = resolved.stat().st_size
+        except OSError as exc:
+            skipped.append({"path": str(resolved),
+                            "reason": f"unreadable: {exc}"})
+            continue
+        if size > MAX_REFERENCED_INPUT_BYTES:
+            skipped.append({"path": str(resolved), "reason": "too_large",
+                            "bytes": size})
+            continue
+        try:
+            data = resolved.read_bytes()
+        except OSError as exc:
+            skipped.append({"path": str(resolved),
+                            "reason": f"unreadable: {exc}"})
+            continue
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            skipped.append({"path": str(resolved), "reason": "binary"})
+            continue
+        if b"\x00" in data:
+            skipped.append({"path": str(resolved), "reason": "binary"})
+            continue
+        if len(entries) >= MAX_REFERENCED_INPUTS:
+            skipped.append({"path": str(resolved), "reason": "count_limit"})
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        name = f"{digest[:8]}-{_referenced_input_basename(resolved)}"
+        inputs.mkdir(parents=True, exist_ok=True)
+        destination = inputs / name
+        destination.write_bytes(data)
+        try:
+            _restrict_mode(destination, 0o600)
+        except (OSError, NameError):
+            pass
+        entries.append({
+            "original": str(resolved),
+            "relative": f"inputs/{name}",
+            "path": str(destination),
+            "sha256": digest,
+            "bytes": len(data),
+            "authoritative": True,
+        })
+    return entries, skipped
+
+
+def _referenced_inputs_section(entries):
+    if not entries:
+        return ""
+    lines = ["", "", "Referenced inputs:"]
+    for entry in entries:
+        lines.append(f"- {entry['original']} -> {entry['relative']} "
+                     f"(sha256 {entry['sha256']})")
+    lines.append("")
+    lines.append(
+        "Read the run-directory inputs/ copies above as the authoritative "
+        "brief. They are exact copies of the referenced files.")
+    return "\n".join(lines)
+
+
 def create_run(*, project, goal=None, goal_file=None, host=None,
                plan_approval=False, require_explorer=False, approved_handoff=None,
                authorize_handoff=False, skip_doctor=False, interactive=False,
@@ -32769,9 +33502,14 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
     try:
         folder.mkdir(parents=True, exist_ok=False, mode=STATE_DIR_MODE)
         _restrict_mode(folder, STATE_DIR_MODE)
+        referenced_inputs, skipped_references = collect_goal_referenced_inputs(
+            folder, goal)
+        if referenced_inputs:
+            goal = goal.rstrip() + _referenced_inputs_section(referenced_inputs)
         stored_skills = _store_skill_artifacts(folder, skill_assignments)
         state = {"id": identifier, "created_at": now(), "project": str(project),
                  "host": host, "goal": goal, "baseline": baseline,
+                 "referenced_inputs": referenced_inputs,
                  "schema_version": STATE_SCHEMA_VERSION,
                  "supervisor_version": SUPERVISOR_VERSION,
                  "config_schema_version": CONFIG_SCHEMA_VERSION,
@@ -32882,11 +33620,17 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
                       explorer_policy=policy,
                       ordinary_planning_trial=bool(trial),
                       skills=_skill_summary(state),
+                      referenced_inputs=referenced_inputs,
+                      skipped_references=skipped_references,
                       parallel_permission=state.get("parallel_permission"),
                       permission_preflight={
                           "ok": preflight["ok"],
                           "missing": len(preflight["missing"]),
                           "advisories": len(preflight["advisories"])})
+        if skipped_references:
+            journal_event(folder, state, "referenced_inputs_skipped",
+                          skipped=skipped_references,
+                          reason="unreadable, secret, binary, missing, too large or over the count limit")
         return identifier, folder, state
     except BaseException:
         release_checkout_lease({"id": identifier, "project": str(project),
@@ -34080,6 +34824,9 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         journal_event(folder, state, "fallback_approved", role=role)
         return True
     if action == "resume":
+        # A v1 recovery record upgrades to v2 on the first write transition.
+        # The upgrade never reopens an exhausted boundary.
+        _upgrade_recovery_records(state)
         # Bind this explicit resume to the exact control request it read.  A
         # Stop published while preflight/reconciliation/ownership checks run
         # advances the revision and stays authoritative.
@@ -34422,12 +35169,20 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                     reason_code = "containment_or_authority_failure"
                     budgeted = False
                 else:
-                    # Reuse the single failure classifier so an unchanged
-                    # deterministic report/contract error keeps zero automatic
-                    # redispatch after reconciliation too.
-                    classification = classify_dispatch_failure(
-                        RuntimeError(error or "worker exited without a report"),
-                        spawned=True, stopped=True)
+                    # A proven-stopped attempt with no recorded error is a lost
+                    # worker (sleep/reboot/kill), not a deterministic report
+                    # failure.  It is one budgeted transient attempt.
+                    if not error.strip():
+                        classification = {
+                            "failure_class": "worker_lost",
+                            "reason_code": "worker_lost",
+                            "budgeted": True, "outcome": "failed"}
+                    else:
+                        # Reuse the single failure classifier for a recorded
+                        # error so an unchanged report/contract cause keeps
+                        # zero automatic redispatch after reconciliation too.
+                        classification = classify_dispatch_failure(
+                            RuntimeError(error), spawned=True, stopped=True)
                     failure_class = classification["failure_class"]
                     reason_code = classification["reason_code"]
                     budgeted = classification["budgeted"]
@@ -35446,7 +36201,7 @@ RETRY_ATTEMPT_STATES = frozenset({
 CONTINUATION_VERSION = 1
 CONTINUATION_OWNER_FILE = "continuation-owner.json"
 OWNERSHIP_LOCK_FILE = "ownership.lock"
-AUTOMATIC_RECOVERY_POLICY_VERSION = 1
+AUTOMATIC_RECOVERY_POLICY_VERSION = 2
 AUTOMATIC_RECOVERY_MAX_ATTEMPTS = 5
 AUTOMATIC_RECOVERY_WINDOW_SECONDS = 6 * 60 * 60
 AUTOMATIC_RECOVERY_COOLDOWN_BASE_SECONDS = float(
@@ -35469,6 +36224,14 @@ def _recovery_policy_descriptor():
         "window_seconds": AUTOMATIC_RECOVERY_WINDOW_SECONDS,
         "cooldown_base_seconds": AUTOMATIC_RECOVERY_COOLDOWN_BASE_SECONDS,
         "cooldown_max_seconds": AUTOMATIC_RECOVERY_COOLDOWN_MAX_SECONDS,
+        "failure_classes": sorted(DISPATCH_FAILURE_CLASSES),
+        "quota_min_wait_seconds": QUOTA_WAIT_MIN_SECONDS,
+        "quota_probe_seconds": QUOTA_WAIT_PROBE_SECONDS,
+        "quota_max_wait_hours": QUOTA_WAIT_DEFAULT_MAX_HOURS,
+        "network_fast_failure_seconds": NETWORK_FAST_FAILURE_SECONDS,
+        "network_backoff_base_seconds": NETWORK_BACKOFF_BASE_SECONDS,
+        "network_backoff_max_seconds": NETWORK_BACKOFF_MAX_SECONDS,
+        "network_max_wait_seconds": NETWORK_WAIT_MAX_SECONDS,
     }
 
 
@@ -35478,6 +36241,13 @@ def _clock_moment(value=None):
         return dt.datetime.fromisoformat(value or now())
     except (TypeError, ValueError):
         return dt.datetime.fromisoformat(now())
+
+
+def _as_aware(moment):
+    """Normalize a parsed clock to the local zone when it arrived naive."""
+    if moment is not None and moment.tzinfo is None:
+        return moment.astimezone()
+    return moment
 
 
 def _timestamp_at(moment):
@@ -35501,7 +36271,64 @@ def _new_recovery_record(key):
                     seconds=AUTOMATIC_RECOVERY_WINDOW_SECONDS)),
             "next_attempt_at": None, "last_failure_class": None,
             "last_failure_at": None, "exhausted": False,
+            "resume_not_before": None, "wait_class": None,
+            "wait_reason": None, "wait_source": None,
+            "quota_wait_seconds": 0.0, "network_wait_seconds": 0.0,
+            "quota_exhausted": False, "network_exhausted": False,
+            "streak_started_at": None, "completed_at": None,
             "state": "idle"}
+
+
+_RECOVERY_V2_FIELDS = {
+    "resume_not_before": None, "wait_class": None, "wait_reason": None,
+    "wait_source": None, "quota_wait_seconds": 0.0,
+    "network_wait_seconds": 0.0, "quota_exhausted": False,
+    "network_exhausted": False, "streak_started_at": None,
+    "completed_at": None,
+}
+
+
+def _upgrade_recovery_record(record):
+    """Upgrade a v1 recovery record in place without reopening exhaustion."""
+    if not isinstance(record, dict):
+        return record
+    try:
+        version = int(record.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if version < AUTOMATIC_RECOVERY_POLICY_VERSION:
+        for field, default in _RECOVERY_V2_FIELDS.items():
+            record.setdefault(field, default)
+        record["version"] = AUTOMATIC_RECOVERY_POLICY_VERSION
+        record["policy"] = _recovery_policy_descriptor()
+        record["upgraded_from_version"] = version
+        record["upgraded_at"] = now()
+        # ``exhausted`` and the attempt ledger stay exactly as recorded: a v1
+        # exhausted boundary is not reopened by a version upgrade.
+    return record
+
+
+def _upgrade_recovery_records(state):
+    if not isinstance(state, dict):
+        return False
+    changed = False
+    history = state.get("automatic_recovery_by_boundary")
+    records = []
+    if isinstance(history, dict):
+        records.extend(history.values())
+    records.append(state.get("automatic_recovery"))
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        try:
+            version = int(record.get("version") or 1)
+        except (TypeError, ValueError):
+            version = 1
+        if version < AUTOMATIC_RECOVERY_POLICY_VERSION:
+            _upgrade_recovery_record(record)
+            changed = True
+    return changed
+
 
 
 def _recovery_history(state, *, create=False):
@@ -35531,15 +36358,17 @@ def _automatic_recovery_record(state, *, key=None, create=False):
     key = key or retry_boundary_key(state)
     history = _recovery_history(state, create=False)
     if isinstance(history, dict) and isinstance(history.get(key), dict):
+        record = _upgrade_recovery_record(history[key])
         if create and key == retry_boundary_key(state):
-            state["automatic_recovery"] = history[key]
-        return history[key]
+            state["automatic_recovery"] = record
+        return record
     legacy = state.get("automatic_recovery")
     if isinstance(legacy, dict) and legacy.get("boundary_key") == key:
+        record = _upgrade_recovery_record(legacy)
         if create:
             history = _recovery_history(state, create=True)
-            history[key] = legacy
-        return legacy
+            history[key] = record
+        return record
     if not create:
         return _new_recovery_record(key)
     history = _recovery_history(state, create=True)
@@ -35550,10 +36379,99 @@ def _automatic_recovery_record(state, *, key=None, create=False):
     return record
 
 
+def _streak_attempts(boundary):
+    """Attempts since the last successful attempt at this boundary."""
+    attempts = [item for item in (boundary or {}).get("attempts") or []
+                if isinstance(item, dict)]
+    last_complete = -1
+    for index, item in enumerate(attempts):
+        if item.get("outcome") == "complete":
+            last_complete = index
+    return attempts[last_complete + 1:]
+
+
+def _recovery_record_exists(state, key):
+    history = state.get("automatic_recovery_by_boundary")
+    if isinstance(history, dict) and isinstance(history.get(key), dict):
+        return True
+    legacy = state.get("automatic_recovery")
+    return isinstance(legacy, dict) and legacy.get("boundary_key") == key
+
+
 def _recovery_transient_failures(state, boundary):
-    return [item for item in (boundary or {}).get("attempts") or []
-            if isinstance(item, dict) and item.get("budgeted")
-            and item.get("failure_class") in {"transient", "rate_limit"}]
+    return [item for item in _streak_attempts(boundary)
+            if item.get("budgeted")
+            and item.get("failure_class") in {
+                "transient", "rate_limit", "worker_lost", "network"}]
+
+
+def _format_wait_duration(seconds):
+    seconds = max(0, int(seconds or 0))
+    hours, remainder = divmod(seconds, 3600)
+    minutes = remainder // 60
+    if hours:
+        return f"{hours} h {minutes} m"
+    return f"{minutes} m"
+
+
+def _local_deadline_text(deadline):
+    if deadline is None:
+        return None
+    try:
+        moment = _clock_moment(deadline)
+    except (ValueError, TypeError):
+        return None
+    local = moment.astimezone()
+    today = dt.datetime.now().astimezone().date()
+    if local.date() == today:
+        return local.strftime("%H:%M")
+    return local.strftime("%Y-%m-%d %H:%M")
+
+
+def _recovery_wait_view(record, moment):
+    """Future/past/exhausted projection of one persisted quota/network wait."""
+    if not isinstance(record, dict):
+        return None
+    wait_class = record.get("wait_class")
+    deadline = record.get("resume_not_before")
+    if not wait_class or not deadline:
+        return None
+    try:
+        deadline_moment = _as_aware(_clock_moment(deadline))
+    except (ValueError, TypeError):
+        return None
+    moment = _as_aware(moment)
+    policy = record.get("policy") or {}
+    if wait_class == "quota":
+        cumulative = float(record.get("quota_wait_seconds") or 0)
+        cap_hours = float(policy.get("quota_max_wait_hours")
+                          or QUOTA_WAIT_DEFAULT_MAX_HOURS)
+        cap = cap_hours * 3600
+        provider = "Claude" if "claude" in str(
+            record.get("wait_reason") or "").casefold() else "provider"
+        label = f"{provider} usage reset"
+    else:
+        cumulative = float(record.get("network_wait_seconds") or 0)
+        cap = float(policy.get("network_max_wait_seconds")
+                    or NETWORK_WAIT_MAX_SECONDS)
+        label = "network recovery"
+    remaining = max(0.0, (deadline_moment - moment).total_seconds())
+    exhausted = bool(record.get("quota_exhausted")
+                     or record.get("network_exhausted"))
+    local = _local_deadline_text(deadline)
+    text = (
+        f"Waiting for {label} until {local} "
+        f"({wait_class}, {_format_wait_duration(cumulative)} of "
+        f"{_format_wait_duration(cap)})")
+    return {
+        "class": wait_class, "resume_not_before": deadline,
+        "local_deadline": local, "reason": record.get("wait_reason"),
+        "source": record.get("wait_source"),
+        "cumulative_seconds": round(cumulative, 1),
+        "cap_seconds": round(cap, 1),
+        "remaining_seconds": round(remaining, 1),
+        "future": remaining > 0, "exhausted": exhausted, "text": text,
+    }
 
 
 def _automatic_recovery_view(state, *, key=None, now_moment=None):
@@ -35563,7 +36481,8 @@ def _automatic_recovery_view(state, *, key=None, now_moment=None):
     if record is None:
         return {"enabled": False, "state": "manual", "policy": None,
                 "next_attempt_at": None, "cooldown_seconds": 0,
-                "attempts": 0, "max_attempts": AUTOMATIC_RECOVERY_MAX_ATTEMPTS}
+                "attempts": 0, "max_attempts": AUTOMATIC_RECOVERY_MAX_ATTEMPTS,
+                "wait": None}
     boundary = _retry_boundary_for_key(state, key)
     failures = _recovery_transient_failures(state, boundary)
     attempts = max(int(record.get("attempts") or 0), len(failures))
@@ -35572,7 +36491,14 @@ def _automatic_recovery_view(state, *, key=None, now_moment=None):
     expires = _recovery_moment(record.get("window_expires_at"))
     cooldown = (max(0, (next_at - moment).total_seconds())
                 if next_at is not None else 0)
-    if record.get("state") == "complete":
+    wait = _recovery_wait_view(record, moment)
+    if wait and wait.get("exhausted"):
+        state_name = ("quota_exhausted" if wait["class"] == "quota"
+                      else "network_exhausted")
+    elif wait and wait.get("future"):
+        state_name = "waiting"
+        cooldown = wait["remaining_seconds"]
+    elif record.get("state") == "complete":
         state_name = "complete"
         cooldown = 0
     elif record.get("exhausted") or (failures and attempts >= int(
@@ -35602,6 +36528,9 @@ def _automatic_recovery_view(state, *, key=None, now_moment=None):
         "cooldown_seconds": round(cooldown, 1),
         "last_failure_class": record.get("last_failure_class"),
         "last_failure_at": record.get("last_failure_at"),
+        "wait": wait,
+        "wait_complete": bool(wait and not wait.get("future")
+                              and not wait.get("exhausted")),
     }
 
 
@@ -35671,12 +36600,23 @@ def _automatic_recovery_conditions(state, boundary=None, *, key=None,
             and boundary.get("exhausted_reason") not in {None, "retry_budget"}):
         return {"allowed": False, "reason": boundary.get("exhausted_reason")
                 or "not_transient", "reason_code": "retry_exhausted"}
+    view = _automatic_recovery_view(state, key=key, now_moment=now_moment)
+    if view.get("state") in {"quota_exhausted", "network_exhausted"}:
+        return {"allowed": False, "reason": view["state"],
+                "reason_code": "retry_exhausted", "view": view}
+    if view.get("state") == "waiting":
+        return {"allowed": False, "reason": "waiting",
+                "reason_code": "recovery_waiting", "view": view}
+    if view.get("wait_complete"):
+        return {"allowed": True, "reason": "wait_complete",
+                "reason_code": "recovery_ready", "view": view,
+                "boundary": boundary}
     failures = _recovery_transient_failures(state, boundary)
     if not failures:
         return {"allowed": False, "reason": "no_transient_failure",
                 "reason_code": "no_transient_failure"}
-    deterministic = [item for item in boundary.get("attempts") or []
-                     if isinstance(item, dict) and item.get("budgeted")
+    deterministic = [item for item in _streak_attempts(boundary)
+                     if item.get("budgeted")
                      and item.get("failure_class") == "deterministic"]
     if deterministic:
         return {"allowed": False, "reason": "deterministic_failure",
@@ -35685,7 +36625,6 @@ def _automatic_recovery_conditions(state, boundary=None, *, key=None,
            or item.get("source_intact") is not True for item in failures):
         return {"allowed": False, "reason": "recovery_unproven",
                 "reason_code": "recovery_unproven"}
-    view = _automatic_recovery_view(state, key=key, now_moment=now_moment)
     if view["state"] == "exhausted":
         return {"allowed": False, "reason": "exhausted",
                 "reason_code": "retry_exhausted", "view": view}
@@ -35840,7 +36779,7 @@ def retry_boundary_exhausted(state, *, phase=None, batch_index=None, lane=None):
         if (not admission.get("allowed")
                 and admission.get("reason_code") in {
                     "recovery_cooling", "recovery_expired",
-                    "recovery_unproven"}):
+                    "recovery_unproven", "recovery_waiting"}):
             return {"reason_code": admission.get("reason_code"),
                     "boundary_key": key,
                     "attempts": list(boundary.get("attempts") or []),
@@ -35883,13 +36822,32 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
                     "automatic": False}
         return {"allowed": False, "reason_code": "attempt_pending_recovery",
                 "boundary_key": key, "recover": last, "automatic": False}
-    budgeted = [item for item in attempts if item.get("budgeted")]
+    budgeted = [item for item in _streak_attempts(boundary)
+                if item.get("budgeted")]
+    # A persisted quota/network deadline is authoritative even when no budgeted
+    # failure exists.  A past deadline clears the wait and admits the same stage.
+    view = _automatic_recovery_view(state, key=key)
+    if view.get("state") in {"quota_exhausted", "network_exhausted"}:
+        return {"allowed": False, "reason_code": "retry_exhausted",
+                "reason": view["state"], "boundary_key": key,
+                "automatic": True, "recovery": view, "attempts": list(attempts)}
+    if view.get("state") == "waiting":
+        return {"allowed": False, "reason_code": "recovery_waiting",
+                "reason": "waiting", "boundary_key": key,
+                "automatic": True, "recovery": view, "attempts": list(attempts)}
+    if view.get("wait_complete"):
+        recovery_record = _automatic_recovery_record(state, key=key, create=True)
+        if isinstance(recovery_record, dict):
+            recovery_record.update({
+                "resume_not_before": None, "wait_class": None,
+                "wait_reason": None, "wait_source": None})
     # Every automatic transient retry is admitted through the one persisted
     # recovery decision, including when the ledger count cap has not been hit.
     # This is the gate the old code skipped: a status of ``expired``/``cooling``
     # could still reserve and launch another paid attempt.
     prior_transient = [item for item in budgeted
-                       if item.get("failure_class") in {"transient", "rate_limit"}]
+                       if item.get("failure_class") in {
+                           "transient", "rate_limit", "worker_lost", "network"}]
     if prior_transient and _automatic_continuation_enabled(state):
         admission = _automatic_recovery_conditions(state, boundary, key=key)
         if not admission.get("allowed"):
@@ -35919,7 +36877,8 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
             "reason": "proven transient recovery within the bounded window"})
         boundary["exhausted"] = False
         boundary["exhausted_reason"] = None
-    budgeted = [item for item in attempts if item.get("budgeted")]
+    budgeted = [item for item in _streak_attempts(boundary)
+                if item.get("budgeted")]
     deterministic = [item for item in budgeted
                      if item.get("failure_class") == "deterministic"]
     if deterministic:
@@ -35931,7 +36890,8 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
                 "failure_class": "deterministic",
                 "attempts": list(attempts)}
     transient = [item for item in budgeted
-                 if item.get("failure_class") in {"transient", "rate_limit"}]
+                 if item.get("failure_class") in {
+                     "transient", "rate_limit", "worker_lost", "network"}]
     if transient:
         if any(item.get("stopped") is not True
                or item.get("source_intact") is not True for item in transient):
@@ -35972,7 +36932,9 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
 def close_retry_attempt(state, *, outcome, reason_code="complete",
                         attempt=None, attempt_id=None, job_id=None,
                         failure_class=None, attempt_state=None, stopped=None,
-                        source_intact=None, budgeted=None, at=None):
+                        source_intact=None, budgeted=None, at=None,
+                        wait_until=None, wait_source=None,
+                        quota_cap_seconds=None):
     """Atomically close exactly one reserved/dispatched attempt.
 
     This is the single closure path used by genuine completion, verified
@@ -36016,57 +36978,155 @@ def close_retry_attempt(state, *, outcome, reason_code="complete",
                           else record.get("source_intact")),
     })
     if budgeted is None:
-        budgeted = failure_class in {"transient", "rate_limit", "deterministic"}
+        budgeted = failure_class in {"transient", "rate_limit", "deterministic",
+                                     "worker_lost"}
     record["budgeted"] = bool(budgeted)
+    finished_at = record["finished_at"]
+    finished_moment = _as_aware(_clock_moment(finished_at))
     if failure_class == "deterministic" and budgeted:
         boundary["exhausted"] = True
         boundary["exhausted_reason"] = "deterministic_failure"
     elif outcome == "complete":
-        boundary["last_complete_at"] = record["finished_at"]
-    failures = [item for item in boundary.get("attempts") or []
-                if item.get("budgeted")]
-    transient = [item for item in failures
-                 if item.get("failure_class") in {"transient", "rate_limit"}]
+        boundary["last_complete_at"] = finished_at
+    streak = _streak_attempts(boundary)
+    transient = [item for item in streak
+                 if item.get("budgeted")
+                 and item.get("failure_class") in {
+                     "transient", "rate_limit", "worker_lost", "network"}]
     if len(transient) >= _retry_capacity(state, boundary):
         boundary["exhausted"] = True
         boundary["exhausted_reason"] = "retry_budget"
-    recovery = _automatic_recovery_record(
-        state, key=key, create=bool(transient))
+    recovery_exists = _recovery_record_exists(state, key)
+    persist_recovery = (bool(transient)
+                        or failure_class in {"quota", "network"}
+                        or (outcome == "complete" and recovery_exists))
+    if persist_recovery:
+        recovery = _automatic_recovery_record(state, key=key, create=True)
+    elif outcome == "complete":
+        recovery = None
+    else:
+        recovery = _automatic_recovery_record(state, key=key, create=False)
     if isinstance(recovery, dict):
+        if (failure_class in {"transient", "rate_limit", "worker_lost", "network"}
+                and budgeted and len(transient) == 1):
+            # The six-hour window starts at the first budgeted failure of the
+            # current streak, not at the previous success.
+            recovery["window_started_at"] = finished_at
+            recovery["window_expires_at"] = _timestamp_at(
+                finished_moment + dt.timedelta(
+                    seconds=AUTOMATIC_RECOVERY_WINDOW_SECONDS))
+            recovery["streak_started_at"] = finished_at
         if outcome == "complete":
-            recovery.update({"state": "complete", "next_attempt_at": None,
-                             "cooldown_seconds": 0,
-                             "completed_at": record["finished_at"]})
-        elif failure_class in {"transient", "rate_limit"}:
+            # One success at this boundary ends the streak: budget, window and
+            # quota/network waiting reset together.
+            recovery.update({
+                "state": "complete", "next_attempt_at": None,
+                "cooldown_seconds": 0, "completed_at": finished_at,
+                "attempts": 0, "exhausted": False,
+                "window_started_at": finished_at,
+                "window_expires_at": _timestamp_at(
+                    finished_moment + dt.timedelta(
+                        seconds=AUTOMATIC_RECOVERY_WINDOW_SECONDS)),
+                "resume_not_before": None, "wait_class": None,
+                "wait_reason": None, "wait_source": None,
+                "quota_wait_seconds": 0.0, "network_wait_seconds": 0.0,
+                "quota_exhausted": False, "network_exhausted": False,
+                "streak_started_at": finished_at})
+        elif failure_class == "quota":
+            recovery["last_failure_class"] = "quota"
+            recovery["last_failure_at"] = finished_at
+            deadline = wait_until or _timestamp_at(
+                finished_moment + dt.timedelta(seconds=QUOTA_WAIT_PROBE_SECONDS))
+            try:
+                wait_seconds = max(0.0, (
+                    _clock_moment(deadline) - finished_moment).total_seconds())
+            except (TypeError, ValueError):
+                wait_seconds = QUOTA_WAIT_PROBE_SECONDS
+            cumulative = (float(recovery.get("quota_wait_seconds") or 0)
+                          + wait_seconds)
+            cap = float(quota_cap_seconds or (_quota_wait_cap_seconds(None)))
+            text = "Provider usage/rate limit"
+            recovery.update({
+                "attempts": len(transient),
+                "resume_not_before": deadline, "wait_class": "quota",
+                "wait_source": wait_source or "provider reset",
+                "wait_reason": text,
+                "quota_wait_seconds": round(cumulative, 3),
+                "next_attempt_at": deadline,
+                "cooldown_seconds": round(wait_seconds, 3),
+                "state": "waiting"})
+            if cumulative > cap:
+                recovery["quota_exhausted"] = True
+                recovery["state"] = "quota_exhausted"
+                recovery["wait_reason"] = (
+                    "Provider usage/rate limit exceeded the configured "
+                    f"{_format_wait_duration(cap)} quota wait cap")
+        elif failure_class == "network" and not budgeted:
+            recovery["last_failure_class"] = "network"
+            recovery["last_failure_at"] = finished_at
+            fast_failures = [item for item in streak
+                             if item.get("failure_class") == "network"
+                             and not item.get("budgeted")]
+            delay = min(NETWORK_BACKOFF_MAX_SECONDS,
+                        NETWORK_BACKOFF_BASE_SECONDS
+                        * (2 ** max(0, len(fast_failures) - 1)))
+            deadline = wait_until or _timestamp_at(
+                finished_moment + dt.timedelta(seconds=delay))
+            try:
+                wait_seconds = max(0.0, (
+                    _clock_moment(deadline) - finished_moment).total_seconds())
+            except (TypeError, ValueError):
+                wait_seconds = delay
+            cumulative = (float(recovery.get("network_wait_seconds") or 0)
+                          + wait_seconds)
+            recovery.update({
+                "attempts": len(transient),
+                "resume_not_before": deadline, "wait_class": "network",
+                "wait_source": wait_source or "fast network failure backoff",
+                "wait_reason": "Network unreachable before the stage did work",
+                "network_wait_seconds": round(cumulative, 3),
+                "next_attempt_at": deadline,
+                "cooldown_seconds": round(wait_seconds, 3),
+                "state": "waiting"})
+            if cumulative >= NETWORK_WAIT_MAX_SECONDS:
+                recovery["network_exhausted"] = True
+                recovery["state"] = "network_exhausted"
+                recovery["wait_reason"] = (
+                    "Network failures exceeded the "
+                    f"{_format_wait_duration(NETWORK_WAIT_MAX_SECONDS)} "
+                    "cumulative wait cap")
+        elif failure_class in {"transient", "rate_limit", "worker_lost", "network"}:
             recovery["attempts"] = len(transient)
             recovery["last_failure_class"] = failure_class
-            recovery["last_failure_at"] = record["finished_at"]
+            recovery["last_failure_at"] = finished_at
             delay = min(
                 AUTOMATIC_RECOVERY_COOLDOWN_MAX_SECONDS,
                 AUTOMATIC_RECOVERY_COOLDOWN_BASE_SECONDS
                 * (2 ** max(0, len(transient) - 1)))
             recovery["cooldown_seconds"] = round(delay, 3)
             recovery["next_attempt_at"] = _timestamp_at(
-                _clock_moment(record["finished_at"])
-                + dt.timedelta(seconds=delay))
+                finished_moment + dt.timedelta(seconds=delay))
             recovery["state"] = "cooling" if delay > 0 else "ready"
             if len(transient) >= _retry_capacity(state, boundary):
                 recovery["exhausted"] = True
                 recovery["state"] = "exhausted"
-    boundary["updated_at"] = record["finished_at"]
+    boundary["updated_at"] = finished_at
     return record
 
 
 def record_stage_attempt_outcome(state, attempt, *, outcome="complete",
                                  failure_class=None, reason_code="complete",
                                  job_id=None, stopped=None, source_intact=None,
-                                 budgeted=None, attempt_state=None, at=None):
+                                 budgeted=None, attempt_state=None, at=None,
+                                 wait_until=None, wait_source=None,
+                                 quota_cap_seconds=None):
     """Record the typed outcome of one reserved attempt."""
     return close_retry_attempt(
         state, attempt=attempt, outcome=outcome, failure_class=failure_class,
         reason_code=reason_code, job_id=job_id, stopped=stopped,
         source_intact=source_intact, budgeted=budgeted,
-        attempt_state=attempt_state, at=at)
+        attempt_state=attempt_state, at=at, wait_until=wait_until,
+        wait_source=wait_source, quota_cap_seconds=quota_cap_seconds)
 
 
 def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
@@ -36119,6 +37179,10 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
             "next_attempt_at": None, "cooldown_seconds": 0,
             "last_failure_class": None, "last_failure_at": None,
             "exhaustion_marker": None,
+            "resume_not_before": None, "wait_class": None,
+            "wait_reason": None, "wait_source": None,
+            "quota_wait_seconds": 0.0, "network_wait_seconds": 0.0,
+            "quota_exhausted": False, "network_exhausted": False,
             "reset_at": boundary["reset_at"],
             "reset_reason": reason.strip()})
         record.setdefault("resets", []).append({
@@ -36131,14 +37195,14 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
     return {"ok": True, "boundary_key": key, "boundary": boundary}
 
 
-def classify_dispatch_failure(exc, *, spawned, stopped=None):
+def classify_dispatch_failure(exc, *, spawned, stopped=None, elapsed_seconds=None):
     """Classify one failed dispatch for the retry ledger.
 
-    A failure before a child exists is deterministic and non-budgeted.  After a
-    child actually spawned, an unexplained exit is a crashed worker and gets the
-    single transient allowance unless it names an admission, source, permission
-    or report-contract cause.  An interruption neither earns nor consumes
-    budget.
+    A typed class from the detection site wins.  An unexplained post-spawn
+    failure is budgeted ``transient``; message substrings are a narrow fallback
+    for untyped exceptions only.  Admission/source/permission gates stay
+    non-budgeted deterministic refusals.  ``deterministic`` is reserved for a
+    prelaunch refusal, a contract mismatch and an unrepairable report.
     """
     if isinstance(exc, InterruptedError):
         return {"failure_class": None, "reason_code": "interrupted",
@@ -36147,10 +37211,36 @@ def classify_dispatch_failure(exc, *, spawned, stopped=None):
         return {"failure_class": "deterministic",
                 "reason_code": "prelaunch_failure", "budgeted": False,
                 "outcome": "failed"}
+    typed = getattr(exc, "failure_class", None)
+    if typed in DISPATCH_FAILURE_CLASSES:
+        reason = getattr(exc, "reason_code", typed) or typed
+        budgeted = bool(getattr(exc, "budgeted", True))
+        outcome = getattr(exc, "outcome", "failed") or "failed"
+        if typed == "network":
+            fast = (elapsed_seconds is not None
+                    and elapsed_seconds < NETWORK_FAST_FAILURE_SECONDS)
+            budgeted = not fast
+            reason = "network_fast" if fast else "network_slow"
+        elif typed == "admission":
+            typed = "deterministic"
+            budgeted = False
+        elif typed == "report_invalid":
+            typed = "deterministic"
+            budgeted = True
+        return {"failure_class": typed, "reason_code": reason,
+                "budgeted": budgeted, "outcome": outcome}
     message = str(exc).casefold()
-    if "rate_limited" in message or "rate limit" in message:
-        return {"failure_class": "rate_limit", "reason_code": "rate_limited",
-                "budgeted": True, "outcome": "failed"}
+    if (QUOTA_LIMIT_WORDING_PAT.search(message)
+            or RATE_LIMIT_PHRASE_PAT.search(message)
+            or "rate_limited" in message or "rate limit" in message):
+        return {"failure_class": "quota", "reason_code": "rate_limited",
+                "budgeted": False, "outcome": "failed"}
+    if NETWORK_FAILURE_PAT.search(message):
+        fast = (elapsed_seconds is not None
+                and elapsed_seconds < NETWORK_FAST_FAILURE_SECONDS)
+        return {"failure_class": "network",
+                "reason_code": "network_fast" if fast else "network_slow",
+                "budgeted": not fast, "outcome": "failed"}
     if isinstance(exc, (TimeoutError, OSError, subprocess.SubprocessError)):
         return {"failure_class": "transient", "reason_code": "transient_error",
                 "budgeted": True, "outcome": "failed"}
@@ -36165,10 +37255,9 @@ def classify_dispatch_failure(exc, *, spawned, stopped=None):
         return {"failure_class": "deterministic",
                 "reason_code": "admission_failure", "budgeted": False,
                 "outcome": "failed"}
-    deterministic_tokens = ("contract_version", "invalid", "report", "schema")
-    if any(token in message for token in deterministic_tokens):
+    if "contract_version" in message:
         return {"failure_class": "deterministic",
-                "reason_code": "deterministic_error", "budgeted": True,
+                "reason_code": "contract_version_mismatch", "budgeted": True,
                 "outcome": "failed"}
     return {"failure_class": "transient",
             "reason_code": "worker_exit",
@@ -39268,7 +40357,17 @@ def status_line(snapshot, state=None):
         if age_parts:
             detail_parts.append("Ages: " + ", ".join(age_parts) + ".")
     recovery_view = _automatic_recovery_view(state)
-    if recovery_view.get("state") == "cooling":
+    if recovery_view.get("state") == "waiting":
+        wait = recovery_view.get("wait") or {}
+        detail_parts.append((wait.get("text") or "Waiting for provider reset")
+                            + ".")
+        if wait.get("reason"):
+            detail_parts.append(str(wait["reason"]).rstrip(".") + ".")
+    elif recovery_view.get("state") in {"quota_exhausted", "network_exhausted"}:
+        wait = recovery_view.get("wait") or {}
+        detail_parts.append((wait.get("reason")
+                             or "Automatic recovery wait cap exhausted") + ".")
+    elif recovery_view.get("state") == "cooling":
         detail_parts.append(
             "Automatic retry cooldown: next attempt %s (%ss remaining)."
             % (recovery_view.get("next_attempt_at"),
@@ -39394,6 +40493,7 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
             "next_action": (live_progress.get("next_action")
                             or next_action_for(state, attempt_owner=attempt_owner, owner=owner)),
             "final_allowed": live_progress.get("final_allowed"),
+            "recovery": _automatic_recovery_view(state),
             "launch": live_progress.get("launch"),
             "progress": {
                 "version": 1,
@@ -40238,6 +41338,24 @@ def _recap_outstanding(state, facts, display_pause):
     return (items[0] if items else "none recorded")
 
 
+def _recap_recovery_text(state):
+    view = _automatic_recovery_view(state)
+    wait = view.get("wait") or {}
+    if wait.get("text"):
+        return wait["text"] + (
+            f" — {wait['reason']}" if wait.get("reason") else "")
+    if view.get("state") == "cooling":
+        return ("automatic retry cooldown; next attempt %s"
+                % (view.get("next_attempt_at") or "pending"))
+    if view.get("state") == "ready":
+        return "automatic retry is eligible"
+    if view.get("state") in {"exhausted", "expired"}:
+        return ("automatic recovery %s after %s/%s attempts"
+                % (view.get("state"), view.get("attempts"),
+                   view.get("max_attempts")))
+    return "none active"
+
+
 def recap_run(run_id, detail="quick"):
     folder, state = load(run_id)
     if detail not in {"quick", "developer"}:
@@ -40308,6 +41426,7 @@ def recap_run(run_id, detail="quick"):
                                  "known missing decision(s)"))),
             "Decisions: " + ("; ".join(decision_bits) if decision_bits else "none recorded"),
             "Outstanding: " + _recap_outstanding(state, facts, display_pause)[:160],
+            "Recovery: " + _recap_recovery_text(state),
             "Usage: " + usage_line(facts["usage"]),
             "Next: " + current_action,
         ]
@@ -40368,6 +41487,7 @@ def recap_run(run_id, detail="quick"):
                         str(handoff.get("execution_restrictions", ""))[:300])
     sections.append("\nUsage and effort:")
     sections.append("- " + usage_line(facts["usage"]))
+    sections.append("- Recovery: " + _recap_recovery_text(state))
     sections.append(f"- Plan revision: {facts['plan_revision']}; archived plans: {facts['plan_history']}; invalidated accepted batches: {facts['accepted_history']}")
     sections.append("\nTests and verification evidence:")
     if facts["commands"]:

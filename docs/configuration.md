@@ -101,7 +101,8 @@ show individual keys to merge into your config, not standalone files.
     "require_per_run_consent": true
   },
   "limits": {
-    "max_corrections_per_batch": 10,
+    "max_corrections_per_batch": 7,
+    "max_quota_wait_hours": 48,
     "max_batches": 12,
     "max_worker_seconds": 14400,
     "max_architect_seconds": 14400,
@@ -657,7 +658,8 @@ tool.
 
 | Key | Meaning |
 |---|---|
-| `max_corrections_per_batch` | Bounded correction waves before escalation (shipped default `10`; the eleventh correction cannot start unless the limit is deliberately overridden) |
+| `max_corrections_per_batch` | Bounded correction waves before escalation (shipped default `7`; the eighth request triggers one automatic replan, and a second exhaustion pauses) |
+| `max_quota_wait_hours` | Cumulative provider usage/rate-limit waiting allowed in one recovery streak (optional, default `48`; after this the run pauses with a quota reason) |
 | `max_batches` | Maximum planned batches |
 | `max_worker_seconds` | Hard cap for one worker stage |
 | `max_architect_seconds` | Hard cap for one Architect call |
@@ -676,7 +678,7 @@ race the supervisor at the boundary.
 
 ### Carrying forward an existing correction limit
 
-The shipped example now defaults to ten correction waves. An existing
+The shipped example now defaults to seven correction waves. An existing
 configuration file is never rewritten in place. When the operator approves the
 candidate for installation, merge the candidate's `scripts/config.example.json`
 into the installed `~/.config/abdullah-orchestrator/config.json` or set only the
@@ -684,15 +686,31 @@ desired value explicitly:
 
 ```json
 "limits": {
-  "max_corrections_per_batch": 10
+  "max_corrections_per_batch": 7,
+  "max_quota_wait_hours": 48
 }
 ```
 
 Deliberate lower/higher overrides remain authoritative. The counter counts
 correction waves per batch; provider transport retries use their own ledger and
-never consume this limit. The eleventh correction request is refused before a
-new correction begins. This document describes the candidate only; installing
-it does not edit the live operator configuration.
+never consume this limit. Seven correction rounds may start. The eighth request
+runs one automatic diagnose → recovery replan (recorded as `budget_replan_used`,
+once per batch) with a fresh correction count; a second exhaustion pauses with
+the existing redesign/human-direction reason. Human plan approval, when
+configured, still gates the replanned plan.
+
+## Automatic recovery waits
+
+Automatic runs classify a dispatch failure before deciding what to do. `quota`
+(provider usage or rate limits) and fast `network` failures never consume the
+five-attempt transient budget. A quota wait honours a parsed reset time (an
+epoch suffix, `resets 5pm` / `resets 5pm (Area/City)`, `try again in …` or
+`retry-after`) and otherwise re-probes every 30 minutes. Cumulative quota waiting
+is capped by `max_quota_wait_hours`. Fast network failures back off from 30
+seconds to 15 minutes with a 24-hour cumulative cap. Every wait is stored as an
+absolute UTC `resume_not_before`, so a restart, `attach`, laptop suspend or
+reboot continues the same deadline. `status` and `recap` show the class, local
+deadline, reason and cumulative wait against the cap.
 
 ## Parallel writer permission and explicit skills
 
