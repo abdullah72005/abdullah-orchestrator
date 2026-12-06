@@ -227,7 +227,9 @@ class ReviewerPacketProofTests(ReleaseFixture):
         cmd, executable_problem = orc.bind_exact_executable(cmd, route, {})
         self.assertIsNone(executable_problem, executable_problem)
         problem = orc.transport_space_error(
-            cmd, env, prompt=prompt if output_format == "jsonl" else None,
+            cmd, env,
+            prompt=(prompt if output_format == "jsonl"
+                    and not orc.prompt_uses_stdin(output_format, cmd) else None),
             lease_fds=2)
         return route, prompt, cmd, env, problem, byte_limit
 
@@ -380,11 +382,17 @@ class ReviewerPacketProofTests(ReleaseFixture):
                 orc.advance(scratch, state, self.cfg)
         spawn.assert_called_once()
         cmd, _cwd, env = spawn.call_args.args[:3]
+        stdin_prompt = spawn.call_args.kwargs.get("stdin_data")
         self.assertFalse(state.get("review"))
         self.assertEqual(state.get("phase"), "review")
-        prompt = cmd[-1]
-        self.assertIsNone(orc.transport_space_error(
-            cmd, env, prompt=prompt, lease_fds=2))
+        if stdin_prompt is None:
+            prompt = cmd[-1]
+            self.assertIsNone(orc.transport_space_error(
+                cmd, env, prompt=prompt, lease_fds=2))
+        else:
+            prompt = stdin_prompt
+            self.assertNotIn(prompt, cmd)
+            self.assertIsNone(orc.transport_space_error(cmd, env, lease_fds=2))
         body = prompt.split("Task and evidence:\n", 1)[1].rsplit(
             "\n\nReply with ONE valid JSON object", 1)[0]
         data = json.loads(body)
@@ -448,11 +456,15 @@ class ReviewerPacketProofTests(ReleaseFixture):
                 orc.advance(run, state, self.cfg)
         spawn.assert_called_once()
         cmd, _cwd, env = spawn.call_args.args[:3]
-        prompt = cmd[-1]
+        stdin_prompt = spawn.call_args.kwargs.get("stdin_data")
+        self.assertIsNotNone(stdin_prompt)
+        prompt = stdin_prompt
         wrapped_size = len(prompt.encode("utf-8"))
-        self.assertLessEqual(wrapped_size, orc._arg_string_limit() - 1024)
-        self.assertIsNone(orc.transport_space_error(
-            cmd, env, prompt=prompt, lease_fds=2))
+        self.assertNotIn(prompt, cmd)
+        self.assertIsNone(orc.transport_space_error(cmd, env, lease_fds=2))
+        # The request itself is no longer bounded by the argv string ceiling;
+        # it only has to stay inside the render context budget.
+        self.assertGreater(wrapped_size, 0)
         data = json.loads(prompt.split("Task and evidence:\n", 1)[1].rsplit(
             "\n\nReply with ONE valid JSON object", 1)[0])
         self.assertEqual(data["requirements"], orc.user_requirements(state))
@@ -520,7 +532,8 @@ class ReviewerPacketProofTests(ReleaseFixture):
 
     def test_review_refuses_when_verbatim_requirements_exceed_transport(self):
         state = json.loads(json.dumps(self.state))
-        state["goal"] = "Ω" * orc._arg_string_limit()
+        context_budget = int(orc.config()["limits"]["max_context_chars"])
+        state["goal"] = "Ω" * (context_budget + 1000)
         run = self.linked_run
         run.mkdir(parents=True, exist_ok=True)
         orc.atomic_json(run / "control.json", {"action": "run"})
@@ -566,7 +579,7 @@ class ReviewerPacketProofTests(ReleaseFixture):
                          "review-overflow")
         reason_text = "; ".join(rejection["reasons"])
         self.assertIn("Essential handoff context exceeds", reason_text)
-        self.assertRegex(reason_text, r"limit \d+ chars, \d+ bytes")
+        self.assertRegex(reason_text, r"limit \d+ chars")
         self.assertIn("UTF-8 bytes", reason_text)
         # The older artifact and the fixture verification survive untouched.
         self.assertEqual(old_artifact.read_bytes(), old_bytes)

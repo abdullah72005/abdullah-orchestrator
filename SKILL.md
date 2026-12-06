@@ -7,7 +7,7 @@ description: Run or resume Abdullah's durable, quota-aware software engineering 
 
 One interactive conversation is the coordinator. The visible model (Luna Medium in Codex) talks to the user and invokes a bundled Python MCP supervisor. The supervisor owns execution state, process lifecycle, checkpoints, verification and recovery; a separate strong Architect (Sol High in Codex) makes consequential decisions. The **original** `abdullah-architect` and `abdullah-implementer` remain untouched.
 
-Public product version **1.3.5**. The internal supervisor protocol remains
+Public product version **1.4.0**. The internal supervisor protocol remains
 `3.1.0`, state/config schema `3`, and report contract `2`; a public tag never
 renumbers them. `python3 scripts/orchestrator.py version` prints all identifiers.
 See `docs/versioning.md` for upgrade and compatibility policy.
@@ -240,6 +240,8 @@ The runtime selects OpenCode V1 or V2 configuration based on the installed CLI v
 Use the MCP tools below. Every tool except `orchestrator_start` and `orchestrator_runs` takes `run_id`. Do not invent tool names or bypass these operations with ad-hoc supervisor commands.
 
 1. **Start a run** — `orchestrator_start` with the absolute `project`, a precise `goal`, and the required controlling `host` (`codex`, `claude` or `antigravity`). Other optional arguments: `plan_approval`, `require_explorer`, `allow_explorer`, `explorer_policy` (`none`|`on_demand`|`required`), `approved_handoff` plus `authorize_handoff`, `skip_doctor`, and `ordinary_planning_trial` (with `planning_trial_risk: "ordinary"`). New and legacy runs default to `explorer_policy=none` unless permission is explicit. It creates durable state and does **not** dispatch a worker.
+
+   When the user attaches a brief, pass its absolute path in the `goal`; the supervisor copies referenced files into the run. For the CLI form, prefer `--goal-file` when a brief *is* the whole goal.
 
    `orchestrator_start` also accepts `max_parallel_writers: 1..3` (default 1)
    and an explicit `skills` object keyed by role and stable writer ID. Pass

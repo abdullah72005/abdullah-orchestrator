@@ -15,7 +15,7 @@ Each newly generated batch includes nullable `helper_slices`. For substantial se
 
 When required exploration is in scope, include `"required_exploration":{"job_id":"...","scope_satisfied":true}` only if the Architect dispatched and consumed that Explorer and it covers the required scope; otherwise use an empty job_id and false.
 
-Each batch should be inspectable and coherent, not split by arbitrary file counts. Checks must be argv arrays (no implicit shell interpolation), with negative behavior cases where appropriate. A batch without verifiable required checks cannot receive unattended acceptance.
+Each batch should be inspectable and coherent, not split by arbitrary file counts. Make each batch one coherent, observable behaviour that a cheap Implementer can finish and a reviewer can check in one pass; split broad cross-cutting work, such as analytics across many surfaces, into several batches rather than one large batch. Checks must be argv arrays (no implicit shell interpolation), with negative behavior cases where appropriate. A batch without verifiable required checks cannot receive unattended acceptance.
 
 ## Worker
 `{"contract_version":2,"status":"complete|blocked|needs_architect","summary":"...","files":["..."],"tests":["..."],"evidence":["path:symbol"],"unknowns":["..."],"blocker":"..."}`
@@ -28,6 +28,8 @@ For a Reviewer the canonical output is the Worker object above with `status`, `s
 `{"contract_version":2,"verdict":"approved|changes_required|blocked","reason":"...","inspected":["path:symbol"],"correction":"...","dismissed_findings":[{"location":"path:line","claim":"exact finding claim","reason":"specific direct code evidence for why it is not a defect"}]}`
 
 `contract_version` is mandatory for every newly dispatched report, including the Architect decision. The generated output schema declares and requires it; omitting it is a supervisor/schema defect, not an acceptable legacy report, and is rejected before acceptance.
+
+The supervisor has already verified the checkout, candidate hashes and command-log digests. Do not re-verify them; spend your effort on behaviour against the acceptance criteria.
 
 Approvals require direct examination of behavior, tests and high-risk boundaries, matching git state and supervisor-issued tests. Confirmed high/critical findings require correction or an explicit evidence-based strong disposition using the exact location and claim (never majority voting). A changes-required verdict creates a bounded new correction wave; never silently reset the wave count on compaction.
 

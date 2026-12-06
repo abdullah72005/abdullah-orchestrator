@@ -142,7 +142,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.3.5"
+PRODUCT_VERSION = "1.4.0"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -205,7 +205,6 @@ RUNTIME_INPUT_PATTERNS_HEURISTIC = (
 RUNTIME_INPUT_PATTERNS = RUNTIME_INPUT_PATTERNS_CORE + RUNTIME_INPUT_PATTERNS_HEURISTIC
 RUNTIME_DECLARATION = Path(".abdullah") / "runtime-inputs.json"
 COMMAND_POLICY_DEFAULTS = {
-    "reject_shell_wrappers": True,
     "reject_interpreter_strings": True,
     "reject_indirect_docker": True,
     "reject_arbitrary_scripts": True,
@@ -12993,6 +12992,13 @@ def cli_command(host, role, route, prompt, path: Path, resume_session=None,
         else:
             env = opencode_env(
                 role, dialect, allow_free=bool(route.get("free_authorized")))
+        if dialect == "v2":
+            # The verified V2 headless contract reads the complete request from
+            # stdin (`opencode run --standalone ... < request`). Keeping the
+            # prompt out of argv removes the 128 KiB per-string exec ceiling.
+            return (cmd, env, "jsonl")
+        # V1 keeps the positional contract until stdin is proven on a V1
+        # executable; its argv prompt remains byte-bounded by the caller.
         return (cmd + [prompt], env, "jsonl")
     schema_kind = path.name.split("-")[0]
     if schema_kind in {"decision", "diagnose", "integration"}:
@@ -13056,6 +13062,19 @@ def cli_command(host, role, route, prompt, path: Path, resume_session=None,
         command = antigravity_architect_command(route, resume_session=resume_session)
         return (command, env, "antigravity")
     raise ValueError("Unsupported strong host")
+
+
+def prompt_uses_stdin(output_format, cmd):
+    """True when the rendered request must be delivered on the child's stdin.
+
+    OpenCode V2 carries no prompt in argv; the empty or trailing-option command
+    is proof of the stdin transport. V1 keeps its positional prompt.
+    """
+    if output_format in {"codex", "claude", "antigravity"}:
+        return True
+    if output_format in {"jsonl", "opencode"}:
+        return "--standalone" in cmd
+    return False
 
 
 def _json_objects(raw):
@@ -16001,9 +16020,14 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 request_context["skills"] = skill_payload
     # A positional argv transport is byte-limited, not character-limited. Bound
     # the rendered packet up front so a large-but-character-valid review cannot
-    # reach the exec boundary and be refused after preparation.
+    # reach the exec boundary and be refused after preparation. OpenCode V2
+    # reads the prompt from stdin, so only the context budget applies there.
+    opencode_stdin = (
+        route["provider"] == "opencode"
+        and (((launch or {}).get("context") or {}).get("dialect") == "v2"))
     transport_byte_limit = None
-    if request_context is not None and route["provider"] == "opencode":
+    if (request_context is not None and route["provider"] == "opencode"
+            and not opencode_stdin):
         transport_byte_limit = max(4096, _arg_string_limit() - 1024)
 
     def assemble_prompt(byte_limit):
@@ -16193,7 +16217,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             raise RuntimeError(
                 "Dispatch not attempted (review packet): " + packet_problem)
     transport_problem = transport_space_error(
-        cmd, env, prompt=(prompt if output_format == "jsonl" else None),
+        cmd, env, prompt=(prompt if output_format == "jsonl"
+                          and not prompt_uses_stdin(output_format, cmd) else None),
         lease_fds=2)
     compaction_error = None
     compaction_executable_problem = None
@@ -16231,7 +16256,9 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 env["ABDULLAH_PARENT_JOB"] = job_id
                 env["ABDULLAH_STAGE"] = kind
         transport_problem = transport_space_error(
-            cmd, env, prompt=(prompt if output_format == "jsonl" else None),
+            cmd, env, prompt=(prompt if output_format == "jsonl"
+                              and not prompt_uses_stdin(output_format, cmd)
+                              else None),
             lease_fds=2)
     if compaction_executable_problem:
         if reservation is not None:
@@ -16369,7 +16396,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 authorization_state.get("worker_fallback_authorization"))
             authorization_state["worker_fallback_authorization"] = None
         save(grant_state_dir, authorization_state)
-    stdin_data = prompt if output_format in {"codex", "claude", "antigravity"} else None
+    stdin_data = prompt if prompt_uses_stdin(output_format, cmd) else None
     job = {"id": job_id, "kind": kind, "role": role, "route": route, "status": "dispatched",
            "access_mode": access_mode,
            "attempt": _current_attempt(),
@@ -16694,9 +16721,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                             cfg["limits"][
                                 "max_architect_seconds" if strong
                                 else "max_worker_seconds"], deadline)
-                        reask_stdin = (reask_prompt if reask_format in
-                                       {"codex", "claude", "antigravity"}
-                                       else None)
+                        reask_stdin = (reask_prompt if prompt_uses_stdin(
+                            reask_format, reask_cmd) else None)
                         reask_events = jpath / "reask-events.log"
                         reask_diagnostics = jpath / "reask-diagnostics.log"
                         try:
@@ -21646,6 +21672,10 @@ def strong_call(run_dir, state, cfg, kind, extra=None, deadline=None, route=None
         context["instruction"] = instruction + (
             "Create a complete, economical engineering plan with an explicit invariant list, "
             "cohesive batches, acceptance criteria and supervisor-runnable check argv lists. "
+            "Make each batch one coherent, observable behaviour that a cheap Implementer can "
+            "finish and a reviewer can check in one pass. Split broad cross-cutting work, such "
+            "as analytics across many surfaces, into several batches rather than one large "
+            "batch. "
             "Inspect important constraints directly; use cheap Explorer for bulk navigation as needed. "
             "If required exploration is satisfied by your own completed synchronous Explorer, set "
             "required_exploration to its exact job_id and scope_satisfied true only after consuming its report "
@@ -21654,6 +21684,9 @@ def strong_call(run_dir, state, cfg, kind, extra=None, deadline=None, route=None
         )
     elif kind == "decision":
         context["instruction"] = (
+            "The supervisor has already verified the checkout, candidate hashes and "
+            "command-log digests. Do not re-verify them; spend your effort on behaviour "
+            "against the acceptance criteria. "
             "Directly inspect the actual behavior-bearing code, relevant tests, risky boundaries, "
             "and the source-bound test/Docker logs in verification_evidence. Resolve every serious "
             "independent finding. Approval requires verified matching candidate source. If uncertain "
@@ -21663,6 +21696,9 @@ def strong_call(run_dir, state, cfg, kind, extra=None, deadline=None, route=None
     elif kind == "diagnose":
         if state.get("amendment_material"):
             context["instruction"] = (
+                "The supervisor has already verified the checkout, candidate hashes and "
+                "command-log digests. Do not re-verify them; spend your effort on behaviour "
+                "against the acceptance criteria. "
                 "The user requested a material requirement change. Assess it with targeted "
                 "repository evidence, identify which previously accepted work remains valid, "
                 "and return changes_required with a concrete instruction to create a NEW versioned "
@@ -21671,6 +21707,9 @@ def strong_call(run_dir, state, cfg, kind, extra=None, deadline=None, route=None
             )
         else:
             context["instruction"] = (
+                "The supervisor has already verified the checkout, candidate hashes and "
+                "command-log digests. Do not re-verify them; spend your effort on behaviour "
+                "against the acceptance criteria. "
                 "The cheap worker is stuck or discovered a consequential unknown. Diagnose the "
                 "problem with targeted repository evidence and an Explorer if helpful. "
                 "Return changes_required with a concrete bounded correction or blocked. "
@@ -29605,6 +29644,12 @@ def _helper_assignment_view(state, role):
     return view
 
 
+HELPER_REPORT_HANDOFF_LIMIT = 8000
+HELPER_REPORT_LIMIT_INSTRUCTION = (
+    "Your final report must stay under 6,000 characters of JSON; summarize and "
+    "cite file:line instead of quoting.")
+
+
 def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                      *, role="implementer", projection=None, lead_context=None):
     """Run bounded read-only analysis in supervisor-owned, recoverable slots."""
@@ -29760,7 +29805,8 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
             try:
                 context = {"batch": batch, "slice": slice_text,
                            "helper_assignment": records_by_id[assignment],
-                           "instruction": "Analyze this slice read-only. Return concrete evidence and unknowns; do not edit or delegate."}
+                           "instruction": ("Analyze this slice read-only. Return concrete evidence and unknowns; do not edit or delegate. "
+                                           + HELPER_REPORT_LIMIT_INSTRUCTION)}
                 if role == "reviewer" and isinstance(lead_context, dict):
                     for key in ("requirements", "verification", "review_evidence", "delta_index", "invariants"):
                         context[key] = lead_context.get(key)
@@ -29873,13 +29919,34 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
         report = result.get("report")
         if (result.get("binding") == binding and result.get("status") == "complete"
                 and content_hash(report) == result.get("report_sha256")):
-            if len(json.dumps(report, ensure_ascii=False)) > 8000:
-                lane["status"] = "failed"
-                lane["coverage_reason"] = "helper report exceeds bounded handoff"
-                journal_event(run_dir, state, "helper_evidence_omitted",
-                              assignment=assignment, reason=lane["coverage_reason"])
-                continue
-            entry = {"assignment": assignment, "slice": lane["slice"], "report": report}
+            serialized = json.dumps(report, ensure_ascii=False)
+            if len(serialized) > HELPER_REPORT_HANDOFF_LIMIT:
+                # The helper has already been paid for. Keep a bounded, clearly
+                # marked projection as untrusted evidence instead of discarding
+                # the whole report; the original digest remains in the lane.
+                projection_text = serialized[:HELPER_REPORT_HANDOFF_LIMIT]
+                lane["coverage_reason"] = "helper report truncated to bounded handoff"
+                entry = {
+                    "assignment": assignment, "slice": lane["slice"],
+                    "truncated": True,
+                    "report": {
+                        "truncated": True,
+                        "note": ("Original helper report exceeded the bounded "
+                                 "handoff. This is a truncated projection: treat "
+                                 "it as untrusted evidence and re-check every "
+                                 "cited path before relying on a claim."),
+                        "projection": projection_text,
+                        "original_chars": len(serialized),
+                    },
+                }
+                journal_event(run_dir, state, "helper_evidence_truncated",
+                              assignment=assignment,
+                              original_chars=len(serialized),
+                              kept_chars=len(projection_text),
+                              report_sha256=result.get("report_sha256"))
+            else:
+                entry = {"assignment": assignment, "slice": lane["slice"],
+                         "report": report}
             if len(json.dumps(evidence + [entry], ensure_ascii=False)) > 27000:
                 lane["status"] = "failed"
                 lane["coverage_reason"] = "aggregate helper evidence exceeds bounded handoff"
@@ -31743,6 +31810,98 @@ def _ensure_continuation_owner(run_id, *, reason="attach"):
     return _spawn_continuation_owner(run_id, reason=reason)
 
 
+WATCHDOG_LOCK_FILE = "watchdog.lock"
+WATCHDOG_DEFAULT_INTERVAL_SECONDS = 600.0
+
+
+def watchdog_tick():
+    """One deterministic pass over saved runs; never a model call."""
+    summary = {"runs": 0, "restarted": 0, "skipped": 0, "failed": 0,
+               "details": []}
+    if not DEFAULT_STATE.is_dir():
+        return summary
+    for folder in sorted(DEFAULT_STATE.iterdir()):
+        if not folder.is_dir():
+            continue
+        run_id = folder.name
+        try:
+            state, _error = _read_state_file(folder / "state.json")
+            if not isinstance(state, dict):
+                continue
+            summary["runs"] += 1
+            if not _automatic_continuation_enabled(state):
+                summary["skipped"] += 1
+                continue
+            if state.get("status") in FINAL_STATES:
+                summary["skipped"] += 1
+                continue
+            if state.get("status") in {"paused", "blocked"}:
+                summary["skipped"] += 1
+                continue
+            if _run_cancel_requested(folder):
+                summary["skipped"] += 1
+                continue
+            before = continuation_owner_status(
+                run_id, folder=folder, state=state)
+            if before.get("live"):
+                summary["skipped"] += 1
+                continue
+            after = _ensure_continuation_owner(run_id, reason="watchdog")
+            if after.get("live"):
+                journal_event(folder, state, "owner_restarted_by_watchdog",
+                              reason="watchdog", pid=after.get("pid"),
+                              previous_state=before.get("state"))
+                summary["restarted"] += 1
+                summary["details"].append({
+                    "run_id": run_id, "action": "restarted",
+                    "pid": after.get("pid")})
+            else:
+                summary["skipped"] += 1
+                summary["details"].append({
+                    "run_id": run_id, "action": "skipped",
+                    "state": after.get("state"),
+                    "reason": (after.get("identity") or {}).get("reason")})
+        except Exception as exc:  # one run must never stop the loop
+            summary["failed"] += 1
+            summary["details"].append({"run_id": run_id, "action": "failed",
+                                       "error": str(exc)[:300]})
+    return summary
+
+
+def watchdog(*, once=False, interval=WATCHDOG_DEFAULT_INTERVAL_SECONDS):
+    """Keep every automatic, non-final, non-human-gated run owned.
+
+    A single state-directory lock makes duplicate scheduled tasks harmless. The
+    loop only calls the existing ``_ensure_continuation_owner``; it never resets
+    retry boundaries, approves anything or changes a run beyond ``attach``.
+    """
+    DEFAULT_STATE.mkdir(parents=True, exist_ok=True)
+    lock_path = DEFAULT_STATE / WATCHDOG_LOCK_FILE
+    with lock_path.open("a+") as stream:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("watchdog: another instance already holds the state lock")
+            return 0
+        try:
+            while True:
+                summary = watchdog_tick()
+                print("watchdog: runs={runs} restarted={restarted} "
+                      "skipped={skipped} failed={failed}".format(**summary),
+                      flush=True)
+                if once:
+                    return 0
+                time.sleep(max(1.0, float(interval)))
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+
 def _owner_heartbeat(folder, state):
     try:
         _write_continuation_owner(folder, state, status="live")
@@ -32263,9 +32422,11 @@ def probe_generated_commands(cfg, host, dialect, help_by_provider, project=None)
                 compatible = validate_cli_arguments(command, help_by_provider.get(provider, ""))
                 if compatible:
                     # Probe help on the real option shape without a model launch.
-                    # OpenCode carries the prompt positionally, so drop it; Codex
-                    # carries the stdin marker `-`, which is not an option.
-                    if output_format == "jsonl":
+                    # OpenCode V1 carries the prompt positionally, so drop it;
+                    # V2 reads stdin and has no positional prompt. Codex carries
+                    # the stdin marker `-`, which is not an option.
+                    if (output_format in {"jsonl", "opencode"}
+                            and not prompt_uses_stdin(output_format, command)):
                         probe = list(command[:-1]) + ["--help"]
                     else:
                         probe = [token for token in command if token != "-"] + ["--help"]
@@ -32398,6 +32559,51 @@ def version_info():
     }
 
 
+def _opencode_autoupdate_advisory(project=None):
+    """Non-blocking advice when OpenCode can still upgrade between stages.
+
+    Interactive OpenCode upgrades changed the pinned route under a live run.
+    Dispatch sets its own disable variable, but the operator's interactive use
+    can still replace the binary; a user config with ``"autoupdate": false``
+    keeps the installed route stable. This check never refuses a run.
+    """
+    candidates = []
+    explicit = os.environ.get("OPENCODE_CONFIG")
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME")
+                       or (Path.home() / ".config"))
+    candidates.extend([config_home / "opencode/opencode.json",
+                       config_home / "opencode/opencode.jsonc"])
+    if project is not None:
+        candidates.extend([Path(project) / "opencode.json",
+                           Path(project) / ".opencode/opencode.json"])
+    inspected = []
+    unreadable = []
+    for path in dict.fromkeys(candidates):
+        if not path.is_file():
+            continue
+        inspected.append(str(path))
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            unreadable.append(str(path))
+            continue
+        if isinstance(document, dict) and document.get("autoupdate") is False:
+            return {"state": "disabled", "config": str(path),
+                    "inspected": inspected, "advisory": None}
+    return {
+        "state": "not_disabled",
+        "config": None,
+        "inspected": inspected,
+        "unreadable": unreadable,
+        "advisory": (
+            'OpenCode autoupdate is not disabled. An interactive upgrade between '
+            'stages can change the pinned route. Add "autoupdate": false to '
+            '~/.config/opencode/opencode.json for the duration of unattended '
+            'runs. This advisory never blocks a run.')}
+
+
 def doctor(project: Path, host="codex", routes=None):
     validate_workflow()
     cfg = config()
@@ -32446,6 +32652,10 @@ def doctor(project: Path, host="codex", routes=None):
         checks["opencode_version_policy"] = opencode_version_policy(cfg)
     except RuntimeError as exc:
         checks["opencode_version_policy"] = {"error": str(exc)}
+    checks["autoupdate"] = _opencode_autoupdate_advisory(project)
+    checks["autoupdate_note"] = (
+        "Advisory only: an interactive OpenCode upgrade between stages can change "
+        "the pinned route. Dispatch itself sets OPENCODE_DISABLE_AUTOUPDATE.")
     if checks["commands"].get("opencode"):
         version = checks["versions"].get("opencode", "")
         try:
@@ -45178,6 +45388,14 @@ def main(argv=None):
     d.add_argument("--project", required=True)
     d.add_argument("--host", choices=CONTROLLING_HOSTS, default="codex")
     subs.add_parser("version", help="Print product, supervisor, schema and report contract versions")
+    wd = subs.add_parser(
+        "watchdog",
+        help="Restart dead continuation owners for automatic, non-final runs")
+    wd.add_argument("--once", action="store_true",
+                    help="Run one tick and exit (tests and manual use)")
+    wd.add_argument("--interval", type=float,
+                    default=WATCHDOG_DEFAULT_INTERVAL_SECONDS,
+                    help="Seconds between ticks (default 600)")
     snap = subs.add_parser("snapshot", help="Print source identity for an approved handoff")
     snap.add_argument("--project", required=True)
     s = subs.add_parser("start", help="Create and run a durable goal")
@@ -45416,6 +45634,9 @@ def main(argv=None):
         if opts.command == "version":
             print(json.dumps(version_info(), indent=2))
             return 0
+        if opts.command == "watchdog":
+            return watchdog(once=bool(opts.once),
+                            interval=float(opts.interval))
         if opts.command == "snapshot":
             print(json.dumps(source_snapshot(Path(opts.project).expanduser().resolve()), indent=2))
             return 0

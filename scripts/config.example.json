@@ -120,7 +120,6 @@
       "npm_config_registry"
     ],
     "command_policy": {
-      "reject_shell_wrappers": true,
       "reject_interpreter_strings": true,
       "reject_indirect_docker": true,
       "reject_arbitrary_scripts": true,

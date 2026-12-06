@@ -511,41 +511,32 @@ class AntigravityHostTests(unittest.TestCase):
 
     def test_routine_check_exception_is_narrow_and_run_scoped(self):
         argv, plan = self._plan_with_script_check()
+        # v1.3.5 deliberately admits ordinary planned repository scripts by
+        # default; no routine-check exception is needed or proposed.
         base = orc.verification_command_policy(argv, self.cfg,
                                                project=self.project)
-        self.assertFalse(base["allowed"])
-        self.assertIn("arbitrary_script", base["rejected_reasons"])
+        self.assertTrue(base["allowed"], base)
+        self.assertIn("arbitrary_script", base["classification_reasons"])
+        self.assertEqual(orc.ensure_routine_check_exceptions(
+            self.state, self.cfg, self.project), [])
 
-        records = orc.ensure_routine_check_exceptions(
-            self.state, self.cfg, self.project)
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["authorization_kind"], "automatic")
-        self.assertEqual(records[0]["scope"], "run")
-        # A supervisor proposal is not authority; the operator must grant the
-        # exact argv for this run/plan revision.
-        self.assertFalse(records[0]["authorizing"])
-        self.assertEqual(records[0]["status"],
-                         "requires_operator_authorization")
-        decision = orc.verification_command_policy(
-            argv, self.cfg, project=self.project, state=self.state)
-        self.assertFalse(decision["allowed"], decision)
+        # The exception path remains narrow and run-scoped even though ordinary
+        # project scripts no longer require it.
         granted = orc._check_exception_record(
             self.state, argv, self.project, reason="operator grant",
             authorized_by="operator", automatic=False)
-        self.state["check_exceptions"].append(granted)
-        decision = orc.verification_command_policy(
-            argv, self.cfg, project=self.project, state=self.state)
-        self.assertTrue(decision["allowed"])
-        self.assertEqual(decision["exception"]["source"],
-                         "run_scoped_exception")
-        self.assertEqual(decision["exception"]["argv_sha256"],
-                         granted["argv_sha256"])
+        self.state["check_exceptions"] = [granted]
+        matched = orc.run_scoped_check_exception(
+            self.state, argv, self.project)
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["scope"], "run")
+        self.assertEqual(matched["argv_sha256"], granted["argv_sha256"])
 
         # Another saved run cannot inherit it.
         other = {"id": "other-run", "project": str(self.project),
                  "plan_version": self.state["plan_version"],
                  "plan_revision": 3, "amendment_epoch": 0,
-                 "check_exceptions": copy.deepcopy(records)}
+                 "check_exceptions": copy.deepcopy(self.state["check_exceptions"])}
         self.assertIsNone(orc.run_scoped_check_exception(
             other, argv, self.project))
         # A new plan revision invalidates the old exception.

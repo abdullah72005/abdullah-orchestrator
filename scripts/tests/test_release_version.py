@@ -1,7 +1,7 @@
 """Release identity: public version never resets the protocol or schemas.
 
 These tests do not launch a model and do not touch live state.  They pin the
-public v1.3.5 candidate to its independent internal identifiers, check the CLI
+public v1.4.0 candidate to its independent internal identifiers, check the CLI
 surface, and check the documented example configuration.
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ class ReleaseIdentityTests(unittest.TestCase):
     def test_public_version_is_separate_and_exposed_by_the_version_command(self):
         info = orc.version_info()
         self.assertEqual(info["product"], "abdullah-orchestrator")
-        self.assertEqual(info["product_version"], "1.3.5")
+        self.assertEqual(info["product_version"], "1.4.0")
         # A public tag must not renumber the supervisor protocol or schemas.
         self.assertEqual(info["supervisor_version"], "3.1.0")
         self.assertEqual(info["state_schema_version"], 3)

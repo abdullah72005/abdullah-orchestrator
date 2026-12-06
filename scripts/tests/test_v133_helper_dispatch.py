@@ -478,7 +478,7 @@ print(json.dumps({'type': 'step_finish', 'sessionID': 'ses_plan',
         self.assertTrue(all(item.get('coverage_reason') for item in lanes.values()
                             if item['status'] == 'failed'))
 
-    def test_oversized_helper_report_requires_lead_coverage(self):
+    def test_oversized_helper_report_is_truncated_not_discarded(self):
         plan = coordinator.make_plan()
         batch = plan['batches'][0]
         batch['acceptance'] = ['first', 'second']
@@ -503,8 +503,20 @@ print(json.dumps({'type': 'step_finish', 'sessionID': 'ses_plan',
                                           'phase': 'implement', 'lanes': lanes}
         reports = orc._helper_evidence(self.rundir, self.state, self.cfg, self.project,
                                       batch, source, None)
-        self.assertEqual([item['assignment'] for item in reports], ['analysis-2'])
-        self.assertEqual(lanes['analysis-1']['status'], 'failed')
+        self.assertEqual([item['assignment'] for item in reports],
+                         ['analysis-1', 'analysis-2'])
+        first = next(item for item in reports if item['assignment'] == 'analysis-1')
+        self.assertTrue(first['truncated'])
+        self.assertLessEqual(len(first['report']['projection']),
+                             orc.HELPER_REPORT_HANDOFF_LIMIT)
+        self.assertEqual(lanes['analysis-1']['status'], 'complete')
+        self.assertIn('truncated', lanes['analysis-1']['coverage_reason'])
+        journal = [json.loads(line) for line in
+                   (self.rundir / orc.JOURNAL_FILE).read_text().splitlines()
+                   if line.strip()]
+        self.assertTrue(any(row.get('event') == 'helper_evidence_truncated'
+                            and row.get('assignment') == 'analysis-1'
+                            for row in journal))
 
     def test_controller_loss_reconciles_helpers_before_lead(self):
         import os
@@ -578,6 +590,10 @@ print(json.dumps({'type':'step_finish','sessionID':'ses_loss',
         self.assertEqual(orc.read_json(self.rundir / 'state.json')['phase'], 'verify')
         self.assertEqual(len([p for p in markers.iterdir()
                               if p.name.startswith('abdullah-explorer')]), 2)
+        helpers = [p for p in markers.iterdir()
+                   if p.name.startswith('abdullah-explorer')]
+        self.assertTrue(all("6,000 characters" in p.read_text()
+                            for p in helpers))
         lead = [p for p in markers.iterdir() if p.name.startswith('abdullah-implementer')]
         self.assertEqual(len(lead), 1)
         self.assertIn('first helper evidence', lead[0].read_text())

@@ -602,6 +602,8 @@ class InstallerBoundaryTests(_InstallerCase):
         self.assertIn("tool_timeout_sec = 18000", host)
         self.assertIn(str(self.abdullah_config), host)
         self.assertIn("Codex host settings:", result.stdout)
+        self.assertIn("Watchdog install command", result.stdout)
+        self.assertIn("install-watchdog.ps1", result.stdout)
 
     def test_boundary_rejects_short_timeout_before_any_registration(self):
         result = self.run_install("--register-codex", "--no-claude",

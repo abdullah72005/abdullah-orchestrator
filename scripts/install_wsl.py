@@ -2017,6 +2017,16 @@ def install(argv=None):
     print("  " + " ".join(shlex.quote(item) for item in manual_claude_command()))
     print("Next: check Go model and CLI with python3", SKILL / "scripts/orchestrator.py",
           "doctor --project /absolute/path/to/development/repo")
+    distro = os.environ.get("WSL_DISTRO_NAME")
+    if distro:
+        windows_script = ("\\\\wsl.localhost\\" + distro
+                          + str(SKILL).replace("/", "\\")
+                          + "\\scripts\\windows\\install-watchdog.ps1")
+    else:
+        windows_script = str(SKILL / "scripts/windows/install-watchdog.ps1")
+    print("Watchdog install command (run in Windows PowerShell; not run by this installer):")
+    print('  powershell.exe -ExecutionPolicy Bypass -File "'
+          + windows_script + '"')
     print("Open Codex with Luna medium, invoke $abdullah-orchestrator, and give it a goal.")
 
 
