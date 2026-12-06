@@ -10388,31 +10388,47 @@ def claude_result_failure(data, *, cfg=None):
                            ("subtype", "terminal_reason", "error", "errors"))
     combined = "\n".join(part for part in (result_text, error_text) if part)
     is_error = data.get("is_error") is True
+    # A successful result's prose is model output, not provider error text.  A
+    # report that merely discusses rate limiting or echoes a limit table must
+    # never be thrown away as a quota failure.
+    error_bearing = (is_error or status is not None
+                     or data.get("subtype") not in {None, "", "success"})
     if status is not None and 500 <= status <= 599:
         return NetworkFailure(
             result_text or f"Claude reported HTTP {status}",
             reason_code="provider_http_error",
             session_id=data.get("session_id"))
-    limit = bool(status == 429 or QUOTA_LIMIT_WORDING_PAT.search(combined)
-                 or RATE_LIMIT_PHRASE_PAT.search(combined)
-                 or QUOTA_EPOCH_SUFFIX_PAT.search(combined)
-                 or (is_error and CLAUDE_LIMIT_HINT_PAT.search(combined)))
+    limit = False
+    if error_bearing:
+        limit = bool(status == 429 or QUOTA_LIMIT_WORDING_PAT.search(combined)
+                     or RATE_LIMIT_PHRASE_PAT.search(combined)
+                     or QUOTA_EPOCH_SUFFIX_PAT.search(combined)
+                     or CLAUDE_LIMIT_HINT_PAT.search(combined))
     if limit:
         deadline, source = quota_wait_deadline(combined, cfg=cfg)
         return QuotaFailure(
             "rate_limited: " + (result_text or "Claude reported a usage/rate limit"),
             wait_until=deadline, wait_source=source,
             session_id=data.get("session_id"))
-    if is_error or status is not None or data.get("subtype") not in {None, "", "success"}:
+    if error_bearing:
         return TransientDispatchFailure(
             result_text or "Claude reported an error result",
             session_id=data.get("session_id"))
     return None
 
 
-def classify_cli_failure(output, format_name=None, *, cfg=None):
-    """Typed quota/network classification for a nonzero provider exit."""
+def classify_cli_failure(output, format_name=None, *, cfg=None,
+                         diagnostics=None):
+    """Typed quota/network classification for a nonzero provider exit.
+
+    Only the provider's own error channel is inspected.  Assistant text, model
+    prose and tool output are work product, not failure evidence: a report that
+    says "rate limit returns 429" must never be classified as a quota stop.
+    ``diagnostics`` is the separately captured stderr tail when available.
+    """
     text = str(output or "")
+    diagnostic_text = str(diagnostics or "")
+    scoped = ""
     if format_name == "claude":
         try:
             data = json.loads(text)
@@ -10422,12 +10438,27 @@ def classify_cli_failure(output, format_name=None, *, cfg=None):
             failure = claude_result_failure(data, cfg=cfg)
             if failure is not None:
                 return failure
-    if QUOTA_LIMIT_WORDING_PAT.search(text) or RATE_LIMIT_PHRASE_PAT.search(text):
-        deadline, source = quota_wait_deadline(text, cfg=cfg)
+        scoped = "\n".join(_plain_diagnostic_lines(text))
+    elif format_name in {"jsonl", "opencode"}:
+        parts = []
+        collected = {}
+        for event in _opencode_events(text, collected):
+            error_event = _opencode_error_event([event])
+            if error_event:
+                parts.append(error_event["message"])
+        parts.extend(_plain_diagnostic_lines(text))
+        scoped = "\n".join(parts)
+    else:
+        scoped = "\n".join(_plain_diagnostic_lines(text))
+    scoped = "\n".join(part for part in (scoped, diagnostic_text) if part)
+    if not scoped:
+        return None
+    if QUOTA_LIMIT_WORDING_PAT.search(scoped) or RATE_LIMIT_PHRASE_PAT.search(scoped):
+        deadline, source = quota_wait_deadline(scoped, cfg=cfg)
         return QuotaFailure(
             "rate_limited: Provider reported a usage/rate limit",
             wait_until=deadline, wait_source=source)
-    if NETWORK_FAILURE_PAT.search(text):
+    if NETWORK_FAILURE_PAT.search(scoped):
         return NetworkFailure("Provider reported a network failure")
     return None
 
@@ -13749,7 +13780,9 @@ def extract_cli_report(format_name, out: str, path: Path, kind=None,
         try:
             return parse_json_object(text), None
         except ReportIngestionError:
-            typed = classify_cli_failure(text + "\n" + str(out or ""), "codex")
+            # The final message is model output; only the CLI's own error
+            # diagnostics may supply a failure class here.
+            typed = classify_cli_failure(str(out or ""), "codex")
             if typed is not None:
                 raise typed
             raise
@@ -15485,9 +15518,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                skill_assignment=None, control_dir=None, assignment=None,
                grant_state_dir=None, grant_reservation_id=None,
                grant_attempt_id=None, expected_binding=None, access_mode=None,
-               grant_scope=None, allow_report_reask=True, reask_session=None,
-               reask_prompt=None, prior_attempt=None,
-               skip_retry_reservation=False):
+               grant_scope=None, allow_report_reask=True,
+               prior_attempt=None, skip_retry_reservation=False):
     """Persist intent -> spawn -> observe; never replay a completed command.
 
     ``control_dir`` lets an isolated parallel-writer execution slot share the
@@ -15957,12 +15989,6 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 continuation = None
             else:
                 continuation = prior["session_id"]
-    if reask_session:
-        # One report re-ask resumes the same model session without repeating the
-        # work.  The caller has already proven the host supports resume.
-        continuation = reask_session
-        if isinstance(reask_prompt, str) and reask_prompt.strip():
-            prompt = reask_prompt
     request = None
     request_context = None
     if isinstance(prompt, dict) and PROMPT_REQUEST_KEY in prompt:
@@ -16392,8 +16418,11 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     if state is not None:
         state["active_job"] = job
         save(run_dir, state)
-    # Complete every fallible local preparation (including the log stream) before
-    # the final binding check, then refuse immediately before guarded spawn.
+    # Complete every fallible local preparation before the final binding check,
+    # then refuse immediately before guarded spawn.  The spawn/wait sequence is
+    # reused by the one report re-ask: a re-ask resumes the same model session
+    # in this same job, containment boundary and control channel, and never
+    # re-runs dispatch admission against the pre-work snapshot.
     started = time.monotonic()
     out_file = jpath / "events.log"
     proc = None
@@ -16402,6 +16431,129 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     spawn_attempted = False
     handled_failure = False
     live_permission = None
+
+    def _spawn_and_wait(*, command, environment, stdin_payload, log,
+                        diagnostics_stream, events_path, diagnostics_path,
+                        launch_path, timeout_seconds,
+                        activity_prefix="worker"):
+        """Spawn one guarded child, observe it, and return its evidence."""
+        nonlocal proc, spawn_attempted, live_permission
+        child_started = time.monotonic()
+        lease_fd = None
+        try:
+            with log:
+                if _run_wide_stop_requested(control_dir):
+                    raise InterruptedError(
+                        "Run pause/cancel requested at the final launch boundary; "
+                        "no worker was launched")
+                spawn_attempted = True
+                if retry_attempt is not None and state is not None:
+                    retry_attempt["dispatched"] = True
+                    retry_attempt["launched_at"] = now()
+                    save(run_dir, state)
+                child, lease_fd = _spawn_guarded(
+                    command, worker_root, environment, log,
+                    launch_file=launch_path, error_stream=diagnostics_stream,
+                    stdin_data=stdin_payload)
+                launch_record = _wait_launch(launch_path)
+                identity = ((launch_record or {}).get("guard")
+                            if isinstance(launch_record, dict) else None) \
+                    or process_identity(child.pid) or {}
+                job.update({"pid": child.pid, "status": "running",
+                            "pid_start": identity.get("pid_start"),
+                            "pgid": identity.get("pgid"),
+                            "sid": identity.get("sid"),
+                            "boot_id": identity.get("boot_id"),
+                            "process": identity,
+                            "launch_file": str(launch_path),
+                            "launch": launch_record})
+                if state is not None:
+                    state["active_job"] = job
+                    save(run_dir, state)
+                    _record_stage_activity(
+                        run_dir, state, f"{activity_prefix}_launched",
+                        job_id=job_id, role=role)
+                while child.poll() is None:
+                    action = (_run_cancel_action(control_dir)
+                              if state is not None else "run")
+                    if action in {"pause", "cancel"}:
+                        terminate_identity(job, grace=8)
+                        try:
+                            child.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            _kill_owned_process(child, job)
+                        raise InterruptedError(f"Run {action} requested")
+                    if time.monotonic() - child_started > timeout_seconds:
+                        terminate_identity(job, grace=8)
+                        try:
+                            child.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            _kill_owned_process(child, job)
+                        raise TimeoutError(
+                            f"{role} ran beyond configured {timeout_seconds}s")
+                    if (live_permission is None
+                            and time.monotonic() - child_started >= 1.0):
+                        observed = _prompt_signal_from_file(events_path, route)
+                        if observed:
+                            live_permission = observed
+                            # Stop the whole run before the normal deadline.
+                            # Siblings see the same control channel and
+                            # preserve their work.
+                            _request_execution_pause(
+                                control_dir, "recognized authority prompt")
+                            terminate_identity(job, grace=8)
+                            try:
+                                child.wait(timeout=8)
+                            except subprocess.TimeoutExpired:
+                                _kill_owned_process(child, job)
+                            raise RuntimeError(
+                                "Recognized authority/credential prompt from "
+                                f"{role}; dispatch stopped before the configured "
+                                f"{timeout_seconds}s deadline. Correct the "
+                                "scoped authorization/authentication, then "
+                                "resume.")
+                    time.sleep(0.5)
+        finally:
+            diagnostics_stream.close()
+            if lease_fd is not None:
+                try:
+                    os.close(lease_fd)
+                except OSError:
+                    pass
+        proc = child
+        stderr_record = bounded_stderr_diagnostic(diagnostics_path)
+        output = events_path.read_text(encoding="utf-8", errors="replace")
+        if state is not None:
+            _record_stage_activity(
+                run_dir, state, f"{activity_prefix}_report_received",
+                job_id=job_id, role=role)
+        result_record = {
+            "returncode": child.returncode,
+            "seconds": round(time.monotonic() - child_started, 2),
+            "pid": child.pid, "process": process_identity(child.pid),
+            "identity": job.get("process"), "stderr": stderr_record}
+        job["stderr"] = stderr_record
+        if activity_prefix != "worker":
+            atomic_json(diagnostics_path.parent
+                        / f"{activity_prefix}-execution.json", result_record)
+        return child, result_record, output, stderr_record
+
+    binding_problem, binding_observed = _dispatch_binding_problem(
+        expected_binding, project)
+    if binding_problem:
+        reasons = ["Dispatch not attempted: " + binding_problem]
+        _refuse_dispatch_before_spawn(
+            run_dir, state, jpath, preflight, job,
+            authorization_state=authorization_state,
+            authoritative_dir=authoritative_dir, route=route,
+            grant_state_dir=grant_state_dir, cfg=cfg, deadline=deadline,
+            reason_code="dispatch_binding_changed", reasons=reasons,
+            observed_binding=binding_observed, spent_fallback=spent_fallback,
+            spent_worker_fallback=spent_worker_fallback,
+            retry_attempt=retry_attempt)
+        raise RuntimeError(
+            "Dispatch not attempted: " + binding_problem
+            + f" (diagnostic: {jpath / 'preflight-rejected.json'})")
     try:
         log = out_file.open("w", encoding="utf-8")
         diagnostics_stream = (jpath / "diagnostics.log").open(
@@ -16420,111 +16572,32 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         raise RuntimeError(
             "Dispatch not attempted: " + reasons[0]
             + f" (diagnostic: {jpath / 'preflight-rejected.json'})")
-    binding_problem, binding_observed = _dispatch_binding_problem(
-        expected_binding, project)
-    if binding_problem:
-        log.close()
-        diagnostics_stream.close()
-        reasons = ["Dispatch not attempted: " + binding_problem]
-        _refuse_dispatch_before_spawn(
-            run_dir, state, jpath, preflight, job,
-            authorization_state=authorization_state,
-            authoritative_dir=authoritative_dir, route=route,
-            grant_state_dir=grant_state_dir, cfg=cfg, deadline=deadline,
-            reason_code="dispatch_binding_changed", reasons=reasons,
-            observed_binding=binding_observed, spent_fallback=spent_fallback,
-            spent_worker_fallback=spent_worker_fallback,
-            retry_attempt=retry_attempt)
-        raise RuntimeError(
-            "Dispatch not attempted: " + binding_problem
-            + f" (diagnostic: {jpath / 'preflight-rejected.json'})")
     try:
-        with log:
-            if _run_wide_stop_requested(control_dir):
-                raise InterruptedError(
-                    "Run pause/cancel requested at the final launch boundary; "
-                    "no worker was launched")
-            spawn_attempted = True
-            if retry_attempt is not None and state is not None:
-                retry_attempt["dispatched"] = True
-                retry_attempt["launched_at"] = now()
-                save(run_dir, state)
-            proc, lease_fd = _spawn_guarded(cmd, worker_root, env, log,
-                                            launch_file=launch_file,
-                                            error_stream=diagnostics_stream,
-                                            stdin_data=stdin_data)
-            launch = _wait_launch(launch_file)
-            identity = ((launch or {}).get("guard") if isinstance(launch, dict) else None) \
-                or process_identity(proc.pid) or {}
-            job.update({"pid": proc.pid, "status": "running",
-                        "pid_start": identity.get("pid_start"),
-                        "pgid": identity.get("pgid"), "sid": identity.get("sid"),
-                        "boot_id": identity.get("boot_id"),
-                        "process": identity, "launch_file": str(launch_file),
-                        "launch": launch})
-            if state is not None:
-                state["active_job"] = job
-                save(run_dir, state)
-                _record_stage_activity(run_dir, state, "worker_launched",
-                                       job_id=job_id, role=role)
-            while proc.poll() is None:
-                action = _run_cancel_action(control_dir) if state is not None else "run"
-                if action in {"pause", "cancel"}:
-                    terminate_identity(job, grace=8)
-                    try:
-                        proc.wait(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        _kill_owned_process(proc, job)
-                    raise InterruptedError(f"Run {action} requested")
-                if time.monotonic() - started > timeout:
-                    terminate_identity(job, grace=8)
-                    try:
-                        proc.wait(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        _kill_owned_process(proc, job)
-                    raise TimeoutError(f"{role} ran beyond configured {timeout}s")
-                if live_permission is None and time.monotonic() - started >= 1.0:
-                    observed = _prompt_signal_from_file(out_file, route)
-                    if observed:
-                        live_permission = observed
-                        # Stop the whole run before the normal deadline. Siblings
-                        # see the same control channel and preserve their work.
-                        _request_execution_pause(control_dir,
-                                                 "recognized authority prompt")
-                        terminate_identity(job, grace=8)
-                        try:
-                            proc.wait(timeout=8)
-                        except subprocess.TimeoutExpired:
-                            _kill_owned_process(proc, job)
-                        raise RuntimeError(
-                            "Recognized authority/credential prompt from "
-                            f"{role}; dispatch stopped before the configured "
-                            f"{timeout}s deadline. Correct the scoped "
-                            "authorization/authentication, then resume.")
-                time.sleep(0.5)
-        diagnostics_stream.close()
-        stderr_record = bounded_stderr_diagnostic(jpath / "diagnostics.log")
-        output = out_file.read_text(encoding="utf-8", errors="replace")
-        if state is not None:
-            _record_stage_activity(run_dir, state, "worker_report_received",
-                                   job_id=job_id, role=role)
-        result_record = {"returncode": proc.returncode, "seconds": round(time.monotonic() - started, 2),
-                         "pid": proc.pid, "process": process_identity(proc.pid),
-                         "identity": job.get("process"), "stderr": stderr_record}
-        job["stderr"] = stderr_record
+        proc, result_record, output, stderr_record = _spawn_and_wait(
+            command=cmd, environment=env, stdin_payload=stdin_data,
+            log=log, diagnostics_stream=diagnostics_stream,
+            events_path=out_file,
+            diagnostics_path=jpath / "diagnostics.log",
+            launch_path=launch_file, timeout_seconds=timeout)
         atomic_json(jpath / "execution.json", result_record)
         if proc.returncode != 0:
             action = _run_cancel_action(control_dir) if state is not None else "run"
             if action in {"pause", "cancel"}:
                 raise InterruptedError(f"Run {action} requested")
-            typed = classify_cli_failure(output, output_format, cfg=cfg)
+            # Codex prints progress and the model's final message on stdout, so
+            # only its separately captured stderr may classify this exit.
+            typed = classify_cli_failure(
+                "" if output_format == "codex" else output,
+                output_format, cfg=cfg,
+                diagnostics=(stderr_record or {}).get("tail"))
             if typed is not None:
                 job["failure_class"] = ("rate_limited"
                                         if typed.failure_class == "quota"
                                         else typed.failure_class)
                 raise typed
-            error = (classify_provider_failure(output)
-                     or ("rate_limited" if is_rate_limited(output) else "failed"))
+            scoped_output = "" if output_format == "codex" else output
+            error = (classify_provider_failure(scoped_output)
+                     or ("rate_limited" if is_rate_limited(scoped_output) else "failed"))
             if error == "rate_limited":
                 deadline, source = quota_wait_deadline(output, cfg=cfg)
                 job["failure_class"] = "quota"
@@ -16575,12 +16648,13 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                                   "code": repair_error.code,
                                   "repair_attempted": True})
                 atomic_json(jpath / "report-ingestion.json", ingestion)
+                atomic_json(jpath / "report-ingestion-first-attempt.json",
+                            ingestion)
                 if ingestion.get("candidate") is not None:
                     atomic_json(jpath / "rejected-report.json",
                                 ingestion["candidate"])
-                resume_session = (reask_session
-                                  or _resume_session_from_output(
-                                      output_format, output))
+                resume_session = _resume_session_from_output(
+                    output_format, output)
                 if not allow_report_reask:
                     # The one permitted re-ask has already been spent.  This is
                     # the terminal deterministic report failure.
@@ -16593,28 +16667,56 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                                   job_id=job_id, role=role, kind=kind,
                                   code=repair_error.code,
                                   session_id=resume_session)
+                    reask_prompt = ("Your final message was not a valid report "
+                                    "object; resend only the JSON object.")
+                    reask_ingestion = {}
                     try:
-                        return call_model(
-                            run_dir, state, cfg, role, kind, prompt, project,
-                            host=host, archive=archive, deadline=deadline,
-                            decision_binding=decision_binding, route=route,
-                            grant_state=grant_state, grant_dir=grant_dir,
-                            expected_source=expected_source,
-                            dispatch_evidence=dispatch_evidence,
-                            skill_assignment=skill_assignment,
-                            control_dir=control_dir, assignment=assignment,
-                            grant_state_dir=grant_state_dir,
-                            grant_reservation_id=grant_reservation_id,
-                            grant_attempt_id=grant_attempt_id,
-                            expected_binding=expected_binding,
-                            access_mode=access_mode, grant_scope=grant_scope,
-                            allow_report_reask=False,
-                            reask_session=resume_session,
-                            reask_prompt=(
-                                "Your final message was not a valid report "
-                                "object; resend only the JSON object."),
-                            prior_attempt=retry_attempt,
-                            skip_retry_reservation=True)
+                        # Build the resume command for the same session and the
+                        # same job; only the prompt and evidence paths differ.
+                        reask_cmd, reask_env, reask_format = cli_command(
+                            route["provider"] if strong else host,
+                            access_role, route, reask_prompt, jpath,
+                            resume_session,
+                            evidence_root=(run_dir if role == "architect"
+                                           else None),
+                            prepared=launch)
+                        reask_cmd, reask_problem = bind_exact_executable(
+                            reask_cmd, route, preflight)
+                        if reask_problem:
+                            raise RuntimeError(
+                                "report re-ask executable unavailable: "
+                                + reask_problem)
+                        if reask_format != output_format:
+                            raise RuntimeError(
+                                "report re-ask changed the provider output "
+                                "format")
+                        reask_timeout = remaining_budget(
+                            cfg["limits"][
+                                "max_architect_seconds" if strong
+                                else "max_worker_seconds"], deadline)
+                        reask_stdin = (reask_prompt if reask_format in
+                                       {"codex", "claude", "antigravity"}
+                                       else None)
+                        reask_events = jpath / "reask-events.log"
+                        reask_diagnostics = jpath / "reask-diagnostics.log"
+                        try:
+                            reask_log = reask_events.open("w", encoding="utf-8")
+                            reask_diag = reask_diagnostics.open(
+                                "w", encoding="utf-8")
+                        except OSError as exc:
+                            raise RuntimeError(
+                                "report re-ask log stream could not be "
+                                "opened: " + str(exc)) from exc
+                        (reask_proc, reask_result, reask_output,
+                         reask_stderr) = _spawn_and_wait(
+                            command=reask_cmd, environment=reask_env,
+                            stdin_payload=reask_stdin,
+                            log=reask_log, diagnostics_stream=reask_diag,
+                            events_path=reask_events,
+                            diagnostics_path=reask_diagnostics,
+                            launch_path=jpath / "reask-launch.json",
+                            timeout_seconds=reask_timeout,
+                            activity_prefix="report_reask")
                     except BaseException as reask_exc:
                         journal_event(run_dir, state, "report_reask_failed",
                                       job_id=job_id, role=role, kind=kind,
@@ -16622,15 +16724,71 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                         raise ReportInvalidFailure(
                             "report invalid after repair and one re-ask: "
                             + str(repair_error)) from reask_exc
-                if not _report_reask_supported(output_format):
+                    if reask_proc.returncode != 0:
+                        journal_event(run_dir, state, "report_reask_failed",
+                                      job_id=job_id, role=role, kind=kind,
+                                      returncode=reask_proc.returncode)
+                        raise ReportInvalidFailure(
+                            "report invalid after repair and one re-ask: "
+                            + str(repair_error))
+                    try:
+                        report, session_id = extract_cli_report(
+                            reask_format, reask_output, jpath,
+                            kind=check_kind,
+                            expected_session=resume_session,
+                            require_terminal=True,
+                            require_contract=require_contract,
+                            diagnostics=reask_ingestion, cfg=cfg)
+                    except ReportIngestionError as reask_error:
+                        atomic_json(jpath / "reask-report-ingestion.json",
+                                    reask_ingestion)
+                        journal_event(run_dir, state, "report_reask_failed",
+                                      job_id=job_id, role=role, kind=kind,
+                                      error=str(reask_error)[:500])
+                        raise ReportInvalidFailure(
+                            "report invalid after repair and one re-ask: "
+                            + str(reask_error)) from reask_error
+                    # The re-ask is the same retry attempt: keep the outer
+                    # dispatch snapshot and evidence pipeline, but treat the
+                    # re-asked output as the authoritative report and usage.
+                    result_record = {
+                        **reask_result,
+                        "reask_of": result_record.get("pid"),
+                        "seconds": round(
+                            result_record["seconds"] + reask_result["seconds"],
+                            2)}
+                    output = reask_output
+                    stderr_record = reask_stderr
+                    job["report_reask"] = {
+                        "session_id": resume_session,
+                        "code": repair_error.code,
+                        "events": "reask-events.log",
+                        "diagnostics": "reask-diagnostics.log",
+                        "execution": "report_reask-execution.json",
+                        "returncode": reask_proc.returncode,
+                        "seconds": reask_result["seconds"]}
+                    atomic_json(jpath / "reask-execution.json", reask_result)
+                    atomic_json(jpath / "reask-report-ingestion.json",
+                                reask_ingestion)
+                    ingestion = {"report_reask": {
+                        "first_attempt_code": repair_error.code,
+                        "first_attempt_error": str(repair_error)[:1000],
+                        "session_id": resume_session},
+                        **reask_ingestion}
+                    journal_event(run_dir, state, "report_reask_completed",
+                                  job_id=job_id, role=role, kind=kind,
+                                  session_id=resume_session,
+                                  returncode=reask_proc.returncode)
+                elif not _report_reask_supported(output_format):
                     raise TransientDispatchFailure(
                         "report re-ask is unavailable on this host; one "
                         "budgeted transient retry will re-dispatch the stage",
                         reason_code="report_reask_unavailable")
-                raise TransientDispatchFailure(
-                    "report re-ask has no usable session; one budgeted "
-                    "transient retry will re-dispatch the stage",
-                    reason_code="report_reask_unavailable")
+                else:
+                    raise TransientDispatchFailure(
+                        "report re-ask has no usable session; one budgeted "
+                        "transient retry will re-dispatch the stage",
+                        reason_code="report_reask_unavailable")
         atomic_json(jpath / "report-ingestion.json", ingestion)
         job["reported_usage"] = extract_reported_usage(output, output_format)
         atomic_json(jpath / "raw_report.json", report)
@@ -17032,10 +17190,6 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 os.close(lease_fd)
             except OSError:
                 pass
-        try:
-            diagnostics_stream.close()
-        except (OSError, ValueError):
-            pass
         if proc is not None and proc.poll() is None:
             try:
                 proc.wait(timeout=5)
@@ -23197,6 +23351,8 @@ def _correction_review_context(state):
 
 
 DEFAULT_MAX_CORRECTIONS_PER_BATCH = 7
+CORRECTION_REPLAN_PAUSE_REASON = (
+    "Correction budget exhausted; replanning this batch automatically")
 CORRECTION_REPLAN_INSTRUCTION = (
     "Correction budget exhausted. Re-plan the remaining unmet acceptance "
     "criteria and open findings for this batch into the smallest scope that "
@@ -29873,17 +30029,22 @@ def advance(run_dir, state, cfg, deadline=None):
             pause_with(run_dir, state, "Strong diagnosis blocked: " + verdict["reason"])
             return
         state["correction"] = verdict.get("correction") or verdict["reason"]
-        replan = (state.pop("amendment_material", False)
-                  or state.pop("correction_replan", False))
+        amendment_replan = state.pop("amendment_material", False)
+        correction_replan = state.pop("correction_replan", False)
+        replan = amendment_replan or correction_replan
         if replan or state.get("plan") is None or current_batch(state) is None:
             state["phase"] = "plan"
             state["plan"] = None
             state["plan_version"] = None
             state["batch_index"] = 0
-            state["pause_reason"] = (
-                "Material amendment requires a new versioned plan"
-                if replan else
-                "A valid approved batch is required before implementation")
+            if amendment_replan:
+                state["pause_reason"] = (
+                    "Material amendment requires a new versioned plan")
+            elif correction_replan:
+                state["pause_reason"] = CORRECTION_REPLAN_PAUSE_REASON
+            else:
+                state["pause_reason"] = (
+                    "A valid approved batch is required before implementation")
         else:
             state["phase"] = "implement"
         state.pop("diagnosis_request", None)
@@ -30066,6 +30227,10 @@ def advance(run_dir, state, cfg, deadline=None):
                           amendment_epoch=state.get("amendment_epoch", 0),
                           confirmation=confirmation)
         else:
+            if state.get("pause_reason") == CORRECTION_REPLAN_PAUSE_REASON:
+                # The automatic replan completed; the pause text described the
+                # transition into planning, not the running plan stage.
+                state["pause_reason"] = None
             save(run_dir, state)
         return
     if stage == "explore":
@@ -33322,17 +33487,54 @@ def validate_planning_trial(cfg, host, enabled, *, declared_risk="ordinary",
 MAX_REFERENCED_INPUTS = 8
 MAX_REFERENCED_INPUT_BYTES = 1024 * 1024
 GOAL_ABSOLUTE_PATH_PAT = re.compile(
-    r"(?<![\w:/])(?:[A-Za-z]:\\[^\s\"'`<>|;,]+|~/[^\s\"'`<>|;,]+|/[^\s\"'`<>|;,]+)")
+    r"(?<![\w:/])(?:[A-Za-z]:[\\/]|~/|/)")
+GOAL_PATH_HARD_DELIMITERS = frozenset('\r\n<>|"`')
+GOAL_PATH_MAX_TOKENS = 32
+GOAL_PATH_MAX_CHARS = 4096
 
 
 def _goal_reference_paths(goal):
-    """Absolute (or home-relative) path candidates in the user's goal text."""
+    """Absolute (or home-relative) path candidates in the user's goal text.
+
+    A path may contain spaces.  From every absolute start, extend across
+    following space-separated tokens and keep the longest candidate that is an
+    existing regular file; otherwise keep the first token so a genuinely
+    missing reference is still journaled as ``missing``.  Quoted and backticked
+    paths end at the closing quote.
+    """
+    text = str(goal or "")
     found = []
-    for match in GOAL_ABSOLUTE_PATH_PAT.finditer(str(goal or "")):
-        candidate = match.group(0).rstrip(".,;:)]}'\"")
-        if not candidate or candidate in found:
+    for match in GOAL_ABSOLUTE_PATH_PAT.finditer(text):
+        start = match.start()
+        quoted_single = start > 0 and text[start - 1] == "'"
+        limit = min(len(text), start + GOAL_PATH_MAX_CHARS)
+        end = limit
+        for index in range(start, limit):
+            char = text[index]
+            if char in GOAL_PATH_HARD_DELIMITERS or (
+                    quoted_single and char == "'"):
+                end = index
+                break
+        segment = text[start:end]
+        spans = [span.span() for span in re.finditer(r"\S+", segment)]
+        if not spans:
             continue
-        found.append(candidate)
+        candidates = []
+        for span in spans[:GOAL_PATH_MAX_TOKENS]:
+            candidate = segment[:span[1]].rstrip(".,;:)]}'\"")
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+        existing = None
+        for candidate in candidates:
+            try:
+                path = Path(candidate).expanduser()
+                if path.is_file():
+                    existing = candidate
+            except (OSError, RuntimeError, ValueError):
+                continue
+        chosen = existing or candidates[0]
+        if chosen and chosen not in found:
+            found.append(chosen)
     return found
 
 
@@ -33341,15 +33543,23 @@ def _referenced_input_basename(path):
     return name[:120] or "input"
 
 
-def collect_goal_referenced_inputs(run_dir, goal):
+def collect_goal_referenced_inputs(run_dir, goal, project=None):
     """Copy referenced readable text briefs into ``<run_dir>/inputs``.
 
     Returns ``(entries, skipped)``.  Every skip carries a stable reason so the
     journal can explain exactly why a brief did not reach the Architect.
+    Files inside the run's project checkout are skipped because the Architect
+    reads those live; a copy would only be a stale source snapshot.
     """
     inputs = Path(run_dir) / "inputs"
     entries = []
     skipped = []
+    project_root = None
+    if project is not None:
+        try:
+            project_root = Path(project).expanduser().resolve()
+        except (OSError, RuntimeError):
+            project_root = None
     for raw in _goal_reference_paths(goal):
         path = Path(raw).expanduser()
         try:
@@ -33364,6 +33574,9 @@ def collect_goal_referenced_inputs(run_dir, goal):
             continue
         if not resolved.is_file():
             skipped.append({"path": str(resolved), "reason": "not_regular_file"})
+            continue
+        if project_root is not None and resolved.is_relative_to(project_root):
+            skipped.append({"path": str(resolved), "reason": "inside_project"})
             continue
         if _protected_projection_path(resolved) or _secret_read_name(resolved.name):
             skipped.append({"path": str(resolved), "reason": "protected_secret"})
@@ -33519,7 +33732,7 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
         folder.mkdir(parents=True, exist_ok=False, mode=STATE_DIR_MODE)
         _restrict_mode(folder, STATE_DIR_MODE)
         referenced_inputs, skipped_references = collect_goal_referenced_inputs(
-            folder, goal)
+            folder, goal, project)
         if referenced_inputs:
             goal = goal.rstrip() + _referenced_inputs_section(referenced_inputs)
         stored_skills = _store_skill_artifacts(folder, skill_assignments)
@@ -33646,7 +33859,9 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
         if skipped_references:
             journal_event(folder, state, "referenced_inputs_skipped",
                           skipped=skipped_references,
-                          reason="unreadable, secret, binary, missing, too large or over the count limit")
+                          reason="unreadable, secret, binary, missing, too "
+                                 "large, inside the project checkout, or over "
+                                 "the count limit")
         return identifier, folder, state
     except BaseException:
         release_checkout_lease({"id": identifier, "project": str(project),
@@ -37250,8 +37465,10 @@ def classify_dispatch_failure(exc, *, spawned, stopped=None, elapsed_seconds=Non
     if (QUOTA_LIMIT_WORDING_PAT.search(message)
             or RATE_LIMIT_PHRASE_PAT.search(message)
             or "rate_limited" in message or "rate limit" in message):
-        return {"failure_class": "quota", "reason_code": "rate_limited",
-                "budgeted": False, "outcome": "failed"}
+        # Only a typed QuotaFailure is unbudgeted.  An untyped message that
+        # merely talks about limits keeps the pre-B01 budgeted behaviour.
+        return {"failure_class": "rate_limit", "reason_code": "rate_limited",
+                "budgeted": True, "outcome": "failed"}
     if NETWORK_FAILURE_PAT.search(message):
         fast = (elapsed_seconds is not None
                 and elapsed_seconds < NETWORK_FAST_FAILURE_SECONDS)

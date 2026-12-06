@@ -138,6 +138,51 @@ class TypedFailureTests(unittest.TestCase):
             RuntimeError("contract_version must be 2"), spawned=True)
         self.assertEqual(classification["failure_class"], "deterministic")
 
+    def test_successful_claude_results_are_never_quota(self):
+        ok = {"type": "result", "is_error": False, "subtype": "success",
+              "structured_output": {"verdict": "approved"},
+              "session_id": "s"}
+        for text in ("Added rate limit middleware; tests pass.",
+                     "| batch | 1733500000 |",
+                     "the client should try again in 5 minutes on 429."):
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    orc.claude_result_failure(dict(ok, result=text)))
+
+    def test_opencode_model_text_does_not_classify_a_nonzero_exit(self):
+        events = [
+            {"type": "text", "sessionID": "ses-work",
+             "part": {"text": "test: rate limit returns 429 ... FAIL"}},
+            {"type": "tool", "sessionID": "ses-work",
+             "part": {"type": "tool",
+                      "state": {"output": "try again in 2 hours"}}},
+        ]
+        raw = "\n".join(json.dumps(event) for event in events)
+        self.assertIsNone(orc.classify_cli_failure(raw, "jsonl"))
+
+    def test_opencode_provider_error_event_still_sets_a_quota_deadline(self):
+        raw = json.dumps({
+            "type": "error", "sessionID": "ses-limit",
+            "error": {"message": "Rate limit exceeded, try again in 2 hours"}})
+        moment = orc._clock_moment("2026-12-06T10:00:00+00:00")
+        with patch.object(orc, "now",
+                          return_value="2026-12-06T10:00:00+00:00"):
+            failure = orc.classify_cli_failure(raw, "jsonl")
+            self.assertIsInstance(failure, orc.QuotaFailure)
+            deadline = orc._clock_moment(failure.wait_until)
+        self.assertAlmostEqual((deadline - moment).total_seconds(),
+                               2 * 3600 + 60, delta=5)
+
+    def test_untyped_limit_wording_is_budgeted_rate_limit(self):
+        for message in ("rate limit", "provider said rate_limited",
+                        "try again in 5 minutes"):
+            with self.subTest(message=message):
+                classification = orc.classify_dispatch_failure(
+                    RuntimeError(message), spawned=True)
+                self.assertEqual(classification["failure_class"], "rate_limit")
+                self.assertTrue(classification["budgeted"])
+                self.assertEqual(classification["outcome"], "failed")
+
 
 class NetworkRecoveryTests(unittest.TestCase):
     def setUp(self):

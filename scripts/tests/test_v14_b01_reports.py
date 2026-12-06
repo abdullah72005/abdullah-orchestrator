@@ -35,6 +35,10 @@ def emit(text, include_session=True):
     print(json.dumps(event))
     print(json.dumps(finish))
 valid = json.dumps(%(valid)r)
+valid_reviewer = json.dumps({
+    'contract_version': 2, 'status': 'complete', 'summary': 'reasked',
+    'findings': [], 'files': ['app.py'], 'tests': [],
+    'evidence': ['app.py:1'], 'unknowns': [], 'blocker': ''})
 if mode == 'repair':
     emit('{"contract_version":2,"status":"complete","summary":"say "hi"",'
          '"files":[],"tests":[],"evidence":["app.py:1"],"unknowns":[],"blocker":""}')
@@ -44,6 +48,21 @@ elif mode == 'reask':
              '"files":[],"tests":[],"evidence":["app.py:1"],"unknowns":[],"blocker":""}')
     else:
         emit(valid)
+elif mode == 'reask_edit':
+    if count == 1:
+        pathlib.Path('app.py').write_text('value = 2\n', encoding='utf-8')
+        emit('{"contract_version":2,"status":"complete","summary":"ok",,'
+             '"files":[],"tests":[],"evidence":["app.py:1"],"unknowns":[],"blocker":""}')
+    else:
+        emit(valid)
+elif mode == 'reask_reviewer':
+    if count == 1:
+        emit('{"contract_version":2,"status":"complete","summary":"ok",,'
+             '"findings":[]}')
+    else:
+        pathlib.Path(os.environ['FAKE_WRITE_PATH']).write_text(
+            'value = 3\n', encoding='utf-8')
+        emit(valid_reviewer)
 elif mode == 'reask_fail':
     emit('{"contract_version":2,"status":"complete","summary":"ok",,'
          '"files":[],"tests":[],"evidence":["app.py:1"],"unknowns":[],"blocker":""}')
@@ -72,11 +91,12 @@ class ReportRecoveryTests(unittest.TestCase):
                     "FAKE_COUNT": str(self.count),
                     "FAKE_SESSION": "ses-reask"}
 
-    def dispatch(self, mode):
+    def dispatch(self, mode, **kwargs):
         with patch.dict(os.environ, {**self.env, "FAKE_MODE": mode}):
             return orc.call_model(
-                self.rundir, self.state, self.cfg, "implementer",
-                "implementer", "Finish task", self.project)
+                self.rundir, self.state, self.cfg, kwargs.pop("role", "implementer"),
+                kwargs.pop("kind", "implementer"), "Finish task", self.project,
+                **kwargs)
 
     def journal_events(self):
         path = self.rundir / orc.JOURNAL_FILE
@@ -131,6 +151,42 @@ class ReportRecoveryTests(unittest.TestCase):
             orc.retry_boundary_key(self.state)]["attempts"][-1]
         self.assertTrue(attempt["budgeted"])
         self.assertEqual(attempt["failure_class"], "transient")
+
+    def test_implementer_reask_after_an_edit_keeps_outer_dispatch_evidence(self):
+        source = orc.source_snapshot(self.project)
+        report, job = self.dispatch("reask_edit", expected_source=source)
+        self.assertEqual(report["summary"], "reasked")
+        self.assertEqual(self.count.read_text(), "2")
+        # The outer dispatch snapshot remains the evidence baseline, and the
+        # Implementer's real change is attributed to it.
+        self.assertNotEqual(orc.signature(job["final_snapshot"]),
+                            orc.signature(source))
+        self.assertIn("app.py", job["final_snapshot"]["changed"])
+        integrity = json.loads(
+            (Path(job["path"]) / "source-integrity.json").read_text(
+                encoding="utf-8"))
+        self.assertTrue(integrity["mutated"])
+        self.assertIn("app.py",
+                      {item["path"] for item in integrity["paths"]})
+        self.assertEqual(job["status"], "complete")
+        events = [item["event"] for item in self.journal_events()]
+        self.assertIn("report_reask_completed", events)
+        attempt = self.state["retry_ledger"]["boundaries"][
+            orc.retry_boundary_key(self.state)]["attempts"][-1]
+        self.assertEqual(attempt["outcome"], "complete")
+
+    def test_reviewer_reask_that_mutates_source_is_still_a_violation(self):
+        env = {**self.env, "FAKE_WRITE_PATH": str(self.project / "app.py")}
+        with patch.dict(os.environ, {**env, "FAKE_MODE": "reask_reviewer"}):
+            with self.assertRaises(orc.SourceMutationError):
+                orc.call_model(
+                    self.rundir, self.state, self.cfg, "reviewer", "reviewer",
+                    "Review task", self.project)
+        self.assertEqual(self.count.read_text(), "2")
+        job = self.state["failed_jobs"][-1]
+        self.assertIn("app.py",
+                      {item["path"] for item in job["source_mutation"]["paths"]})
+        self.assertEqual(job["status"], "blocked")
 
 
 if __name__ == "__main__":

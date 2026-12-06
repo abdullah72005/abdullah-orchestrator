@@ -47,6 +47,9 @@ class CorrectionBudgetTests(unittest.TestCase):
         self.assertEqual(state["diagnosis_source"], "correction_budget")
         self.assertIn("Correction budget exhausted.",
                       state["diagnosis_reason"])
+        self.assertIn("replanning", orc.CORRECTION_REPLAN_PAUSE_REASON)
+        self.assertNotIn("Material amendment",
+                         orc.CORRECTION_REPLAN_PAUSE_REASON)
         self.assertIn("0", state["budget_replan_used"])
         self.assertEqual(state["acceptance_exhaustion"]["outcome"], "replan")
 
@@ -99,6 +102,38 @@ class CorrectionBudgetTests(unittest.TestCase):
         self.assertEqual(self.state["status"], "awaiting_plan_approval")
         self.assertEqual(self.state["phase"], "implement")
         self.assertFalse(self.state["plan_authority"]["approved"])
+
+    def test_diagnose_after_correction_replan_names_the_correction_reason(self):
+        verdict = {"verdict": "changes_required", "reason": "unmet criteria",
+                   "correction": "fix the remaining slice"}
+        self.state.update({
+            "status": "running", "phase": "diagnose", "plan": copy.deepcopy(PLAN),
+            "plan_version": orc.content_hash(PLAN), "plan_revision": 1,
+            "amendment_epoch": 0, "batch_index": 0, "corrections": 0,
+            "correction_replan": True,
+            "diagnosis_reason": orc.CORRECTION_REPLAN_INSTRUCTION})
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "strong_call", return_value=verdict):
+            orc.advance(self.rundir, self.state, self.cfg)
+        self.assertEqual(self.state["status"], "running")
+        self.assertEqual(self.state["phase"], "plan")
+        self.assertEqual(self.state["pause_reason"],
+                         orc.CORRECTION_REPLAN_PAUSE_REASON)
+        self.assertNotIn("Material amendment", self.state["pause_reason"])
+
+    def test_correction_replan_reason_clears_once_planning_succeeds(self):
+        self.state.update({
+            "status": "running", "phase": "plan", "plan": None,
+            "plan_version": None, "plan_revision": 1,
+            "amendment_epoch": 0, "batch_index": 0, "corrections": 0,
+            "correction_replan": True,
+            "pause_reason": orc.CORRECTION_REPLAN_PAUSE_REASON})
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "strong_call", return_value=copy.deepcopy(PLAN)):
+            orc.advance(self.rundir, self.state, self.cfg)
+        self.assertEqual(self.state["status"], "running")
+        self.assertEqual(self.state["phase"], "implement")
+        self.assertIsNone(self.state.get("pause_reason"))
 
 
 if __name__ == "__main__":

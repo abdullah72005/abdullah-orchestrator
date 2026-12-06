@@ -20,6 +20,7 @@ class ReferencedInputTests(unittest.TestCase):
         base = self.root / f"brief-project-{self._testMethodName}"
         base.mkdir(parents=True, exist_ok=True)
         project = baseline.setup_repo(base)
+        self.created_project = project
         with patch.object(orc, "DEFAULT_STATE", self.root / "runs"):
             return orc.create_run(
                 project=str(project), goal=goal, host="codex",
@@ -84,6 +85,56 @@ class ReferencedInputTests(unittest.TestCase):
             "Implement /definitely/not/a/real/brief.md")
         self.assertEqual(state["status"], "running")
         self.assertEqual(state["referenced_inputs"], [])
+
+    def test_path_with_spaces_is_copied(self):
+        # The Nov 28 shape: a directory and a filename that both contain spaces.
+        directory = self.root / "att dir"
+        directory.mkdir()
+        brief = directory / "Pasted text.txt"
+        brief.write_text("Nov 28 requirements\n", encoding="utf-8")
+        goal = (f"Read the attached brief at {brief}. "
+                "Inspect current repository.")
+        run_id, folder, state = self.create(goal)
+        self.assertEqual(len(state["referenced_inputs"]), 1)
+        entry = state["referenced_inputs"][0]
+        self.assertEqual(entry["original"], str(brief.resolve()))
+        self.assertIn("Referenced inputs:", state["goal"])
+        self.assertIn(str(brief.resolve()), state["goal"])
+        self.assertEqual((folder / entry["relative"]).read_text(
+            encoding="utf-8"), brief.read_text(encoding="utf-8"))
+
+    def test_quoted_path_with_spaces_is_copied(self):
+        directory = self.root / "quoted dir"
+        directory.mkdir()
+        brief = directory / "quoted brief.md"
+        brief.write_text("quoted brief\n", encoding="utf-8")
+        goal = f'Read the attached brief at "{brief}". Inspect the repository.'
+        run_id, folder, state = self.create(goal)
+        self.assertEqual(len(state["referenced_inputs"]), 1)
+        self.assertEqual(state["referenced_inputs"][0]["original"],
+                         str(brief.resolve()))
+        self.assertIn("Referenced inputs:", state["goal"])
+
+    def test_file_inside_project_is_skipped(self):
+        listed = self.root / "listed-brief.md"
+        listed.write_text("outside\n", encoding="utf-8")
+        # create_run builds its own checkout; reference its deterministic path.
+        base = self.root / f"brief-project-{self._testMethodName}"
+        project_file = base / "demo" / "app.py"
+        goal = (f"Implement {listed} and follow {project_file} exactly.")
+        run_id, folder, state = self.create(goal)
+        self.assertEqual([entry["original"]
+                          for entry in state["referenced_inputs"]],
+                         [str(listed.resolve())])
+        journal = [json.loads(line) for line in
+                   (folder / orc.JOURNAL_FILE).read_text(
+                       encoding="utf-8").splitlines() if line.strip()]
+        skipped = next(item for item in journal
+                       if item["event"] == "referenced_inputs_skipped")
+        reasons = {entry["path"]: entry["reason"]
+                   for entry in skipped["skipped"]}
+        self.assertEqual(reasons.get(str(project_file.resolve())),
+                         "inside_project")
 
 
 if __name__ == "__main__":
