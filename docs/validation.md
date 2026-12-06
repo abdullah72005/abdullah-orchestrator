@@ -228,7 +228,30 @@ foreground call, so **Windows desktop, in-app Stop and desktop fresh-thread
 recovery were not exercised and remain an open acceptance gate.** Supervisor
 verification success is reported separately from Desktop acceptance.
 
-## 1c. v1.3.4 release
+## 1c. v1.3.5 release
+
+The v1.3.5 release simplifies ordinary development: planned project commands,
+package managers, test runners, repository scripts, shell wrappers and local
+development tools are admitted by default; malformed argv and unconditional
+push/deploy/publish/network/destructive/production categories still refuse. The
+Implementer may read/edit a scoped `.env` and manage local Docker/Compose
+services, while helpers and the independent Reviewer remain read-only and `.env`
+contents stay out of copied review evidence. `docker compose run --rm` is
+adapted to a foreground launch that records the approved and executed argv.
+Preflight runs again before implementation and reports executable/PATH and
+Docker prerequisites together; `verification_only` batches attest an existing
+candidate without a zero-edit Implementer call; and a compatible in-place
+OpenCode upgrade at the same executable location is accepted when the validated
+profile and exact provider/model/effort/billing/account bindings still match.
+
+Disposable fixtures in `test_v135_development_workflow.py` cover those paths,
+material route/account drift, empty-catalogue refresh, stale runtime inputs and
+the serial-writer fallback. A local no-model probe checks the generated V2 rules
+against OpenCode 2.4.5 when that binary is installed. Live Ikhtarli runs,
+installed copies, actual client settings and interactive host trials remain out
+of this batch.
+
+## 1d. v1.3.4 release
 
 The v1.3.4 release includes the v1.3.3 worker-concurrency changes and the
 Claude setup, health, executable-discovery, strict-MCP isolation and
@@ -240,7 +263,7 @@ Interactive Claude CLI and Desktop Code trials were skipped at the operator's
 request, so no live host compatibility, desktop progress/observer, cancellation
 or reattach claim is made from this release.
 
-## 1d. v1.3.2 coordinator candidate
+## 1e. v1.3.2 coordinator candidate
 
 The v1.3.2 candidate continues the interactive foreground workflow and keeps the
 supervisor protocol, state/config schema, report contract and evidence schema

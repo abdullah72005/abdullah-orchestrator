@@ -141,7 +141,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.3.4"
+PRODUCT_VERSION = "1.3.5"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -210,9 +210,9 @@ COMMAND_POLICY_DEFAULTS = {
     "reject_arbitrary_scripts": True,
 }
 TRIVIAL_CHECK_EXECUTABLES = {"true", "false", ":", "echo", "printf", "cat"}
-# Positive local-development recipes.  A command that is not one of these (and
-# is not an explicitly operator-attested absolute executable) is unclassified
-# and refused by default; the old allow-on-unclassified behavior is gone.
+# Local-development recipe classification.  Recipes are recorded for evidence
+# and diagnostics; ordinary project commands are admitted by default and only
+# malformed argv or unconditional hard-deny categories are refused.
 SAFE_GIT_SUBCOMMANDS = frozenset({
     "status", "diff", "log", "show", "rev-parse", "ls-files", "check-ignore",
     "describe", "grep", "ls-tree", "cat-file", "diff-tree", "merge-base",
@@ -231,6 +231,12 @@ PACKAGE_INSTALLERS = frozenset({
     "aptitude", "brew", "dnf", "yum", "zypper", "apk", "pacman", "port",
     "gem", "cargo", "go", "composer", "poetry", "uv", "conda", "mamba",
     "pipenv", "winget", "choco", "scoop", "nix-env",
+})
+# Project work may install project dependencies; it does not authorize changing
+# the operating-system environment.  These remain outside ordinary development.
+OS_PACKAGE_MANAGERS = frozenset({
+    "apt", "apt-get", "aptitude", "dnf", "yum", "zypper", "apk", "pacman",
+    "brew", "port", "winget", "choco", "scoop", "nix-env", "snap", "flatpak",
 })
 PRODUCTION_CLIS = frozenset({
     "kubectl", "helm", "terraform", "pulumi", "ansible", "ansible-playbook",
@@ -272,41 +278,9 @@ COMPOSE_CONTEXT_ENV_KEYS = (
     "DOCKER_HOST", "DOCKER_CONTEXT", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME",
     "COMPOSE_PROFILES",
 )
-PACKAGE_INSTALL_SUBCOMMANDS = {
-    "npm": frozenset({"install", "i", "add", "update", "upgrade", "ci",
-                      "exec", "x"}),
-    "pnpm": frozenset({"install", "i", "add", "update", "upgrade"}),
-    "yarn": frozenset({"install", "add", "upgrade", "global"}),
-    "bun": frozenset({"install", "add", "update"}),
-    "pip": frozenset({"install", "download", "wheel"}),
-    "pip3": frozenset({"install", "download", "wheel"}),
-    "pipx": frozenset({"install", "inject", "upgrade"}),
-    "poetry": frozenset({"add", "install", "update", "remove"}),
-    "uv": frozenset({"add", "sync", "pip"}),
-    "conda": frozenset({"install", "create", "update"}),
-    "mamba": frozenset({"install", "create", "update"}),
-    "pipenv": frozenset({"install", "sync", "update"}),
-    "gem": frozenset({"install", "update"}),
-    "cargo": frozenset({"install", "add", "update"}),
-    "go": frozenset({"install", "get"}),
-    "composer": frozenset({"require", "install", "update"}),
-    "apt": frozenset({"install", "remove", "purge", "upgrade"}),
-    "apt-get": frozenset({"install", "remove", "purge", "upgrade"}),
-    "aptitude": frozenset({"install", "remove", "purge"}),
-    "brew": frozenset({"install", "upgrade", "reinstall"}),
-    "dnf": frozenset({"install", "upgrade", "remove"}),
-    "yum": frozenset({"install", "upgrade", "remove"}),
-    "zypper": frozenset({"install", "update", "remove"}),
-    "apk": frozenset({"add", "update", "upgrade"}),
-    "pacman": frozenset({"install", "upgrade", "remove"}),
-    "winget": frozenset({"install", "upgrade"}),
-    "choco": frozenset({"install", "upgrade"}),
-    "scoop": frozenset({"install", "update"}),
-}
 HARD_DENY_PUSH = "push"
 HARD_DENY_DEPLOY = "deploy"
 HARD_DENY_PUBLISH = "publish_or_release"
-HARD_DENY_INSTALL = "package_installation"
 HARD_DENY_NETWORK = "network_or_external_write"
 HARD_DENY_DESTRUCTIVE = "broad_destructive"
 HARD_DENY_PRODUCTION = "production_operation"
@@ -4849,6 +4823,63 @@ def routing_binding_diff(old, new):
     return changes
 
 
+OPENCODE_UPGRADE_FIELDS = frozenset({
+    "provider", "worker_provider", "model", "effort", "billing", "role",
+    "endpoint_source", "endpoint_sha256", "auth_mode_sha256", "auth_env_names",
+    "auth_env_availability", "model_sha256", "selected_variant_sha256",
+    "account_slot", "go_route", "dialect", "provider_configured",
+    "available",
+})
+
+
+def _compatible_opencode_upgrade(previous, current, role):
+    """Accept a proven in-place OpenCode upgrade, or return None.
+
+    Only the executable identity may change.  Its location must be identical,
+    every provider/model/effort/billing/account/auth binding must stay exactly
+    the same, the new version must still validate to a supported dialect, and
+    the generated worker profile must still pass.  The old and new executable
+    evidence is returned so the caller can record the upgrade explicitly.
+    """
+    if role not in {"explorer", "implementer", "reviewer"}:
+        return None
+    if not isinstance(previous, dict) or not isinstance(current, dict):
+        return None
+    changes = routing_binding_diff(previous, current)
+    fields = {item.get("field") for item in changes}
+    if not fields or fields - {"executable", "inspection"}:
+        return None
+    if any(previous.get(name) != current.get(name)
+           for name in OPENCODE_UPGRADE_FIELDS):
+        return None
+    old_executable = previous.get("executable") or {}
+    new_executable = current.get("executable") or {}
+    old_path = old_executable.get("path")
+    new_path = new_executable.get("path")
+    if not old_path or old_path != new_path:
+        return None
+    if not new_executable.get("fingerprint"):
+        return None
+    dialect = current.get("dialect")
+    if dialect not in {"v1", "v2"}:
+        return None
+    try:
+        if role in {"explorer", "implementer", "reviewer"}:
+            validate_worker_profile(role, dialect)
+    except (ValueError, RuntimeError):
+        return None
+    return {
+        "version": 1,
+        "kind": "opencode_executable_upgrade",
+        "role": role,
+        "executable_path": new_path,
+        "previous_executable": _redacted_routing_material(old_executable),
+        "current_executable": _redacted_routing_material(new_executable),
+        "routing_diff": changes,
+        "accepted_at": now(),
+    }
+
+
 def routing_fingerprint(route, cfg=None, project=None, dialect=None,
                         observation=None, role=None, deadline=None,
                         ownership=None, version=None):
@@ -5110,18 +5141,40 @@ ROUTE_REFUSAL_CODES = frozenset({"route_pin_mismatch", "route_unbound",
 
 
 def route_material_binding_error(route, cfg, project, role, *, deadline=None):
-    """Require a current resolved material pin for an OpenCode grant route."""
+    """Require a current resolved material pin for an OpenCode grant route.
+
+    A compatible in-place executable upgrade is accepted exactly like the
+    dispatch preflight: same executable location plus identical
+    provider/model/effort/billing/account bindings.  The refreshed pin and the
+    old/new executable evidence are written onto the route so the caller's next
+    save records them.  Any material route/account change still refuses.
+    """
     if not isinstance(route, dict) or route.get("provider") != "opencode":
         return None
     pinned = route.get("routing_fingerprint")
     if not isinstance(pinned, str) or not re.fullmatch(r"[0-9a-f]{64}", pinned):
         return OPENCODE_ROUTE_UNBOUND_GUIDANCE
+    observation = opencode_provider_observation(
+        route, project=project, cfg=cfg, role=role, deadline=deadline)
+    refusal = _opencode_observation_refusal(observation)
+    if refusal:
+        return refusal["reason"]
+    current_binding = _opencode_semantic_routing_material(observation, route, role)
     current = routing_fingerprint(
-        route, cfg, project=project, role=role, deadline=deadline)
-    if current != pinned:
-        return ("OpenCode route material is stale; review/migrate the run and "
-                "authorize the current resolved route instead of silently rerouting")
-    return None
+        route, cfg, project=project, role=role, deadline=deadline,
+        observation=observation)
+    if current == pinned:
+        route["routing_binding"] = current_binding
+        return None
+    upgrade = _compatible_opencode_upgrade(
+        route.get("routing_binding"), current_binding, role)
+    if upgrade is not None:
+        route["routing_fingerprint"] = current
+        route["routing_binding"] = current_binding
+        route.setdefault("route_upgrades", []).append(upgrade)
+        return None
+    return ("OpenCode route material is stale; review/migrate the run and "
+            "authorize the current resolved route instead of silently rerouting")
 
 
 def _opencode_observation_refusal(observation):
@@ -5936,23 +5989,40 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
                                       observation=observation, role=role)
         result["current_routing_fingerprint"] = current
         if current != pinned:
-            result["classification"] = "route_pin_mismatch"
-            result["reason_code"] = "route_pin_mismatch"
-            result["rejected_routing_fingerprint"] = pinned
-            result["observed_routing_fingerprint"] = current
-            result["routing_diff"] = routing_binding_diff(
-                previous_binding, semantic_binding)
-            result["refresh_prerequisite"] = (
-                "Preview and apply the exact role-scoped same-selection refresh "
-                f"(`{_route_binding_preview_action(state, role, route)}`), then "
-                "authorize the refreshed exact route. A migration requires "
-                "`orchestrator.py migrate-run` with reviewed route material.")
-            result["reasons"].append(
-                "pinned OpenCode provider routing material changed for role "
-                f"{role!r} (rejected {pinned[:12]}…, observed {current[:12]}…); "
-                "preview and refresh this exact saved selection instead of "
-                "silently rerouting or migrating an otherwise compatible run")
-            return result
+            upgrade = _compatible_opencode_upgrade(
+                previous_binding, semantic_binding, role)
+            if upgrade is not None:
+                # The same executable location, adapter/profile and every
+                # provider/model/effort/billing/account binding still prove the
+                # same route; only the installed binary's identity changed.
+                # Accept it and record the old/new evidence on the route.
+                route["routing_fingerprint"] = current
+                route["routing_binding"] = semantic_binding
+                route.setdefault("route_upgrades", []).append(upgrade)
+                pinned = current
+                result["compatible_upgrade"] = upgrade
+                result["warnings"].append(
+                    "Accepted a compatible OpenCode upgrade at the same "
+                    f"executable location ({upgrade['executable_path']}); the "
+                    "provider/model/effort/billing/account binding is unchanged.")
+            else:
+                result["classification"] = "route_pin_mismatch"
+                result["reason_code"] = "route_pin_mismatch"
+                result["rejected_routing_fingerprint"] = pinned
+                result["observed_routing_fingerprint"] = current
+                result["routing_diff"] = routing_binding_diff(
+                    previous_binding, semantic_binding)
+                result["refresh_prerequisite"] = (
+                    "Preview and apply the exact role-scoped same-selection refresh "
+                    f"(`{_route_binding_preview_action(state, role, route)}`), then "
+                    "authorize the refreshed exact route. A migration requires "
+                    "`orchestrator.py migrate-run` with reviewed route material.")
+                result["reasons"].append(
+                    "pinned OpenCode provider routing material changed for role "
+                    f"{role!r} (rejected {pinned[:12]}…, observed {current[:12]}…); "
+                    "preview and refresh this exact saved selection instead of "
+                    "silently rerouting or migrating an otherwise compatible run")
+                return result
     elif observation.get("routing_material_sha256"):
         # Legacy Go routes may omit a pin, but the observed material is still
         # reported so operators can migrate them deliberately.
@@ -8545,13 +8615,6 @@ def _hard_deny_decision(argv):
     if root == "docker":
         if "push" in lowered:
             return denial(HARD_DENY_PUSH, "Docker push publishes an image")
-        if "compose" in names[1:3]:
-            if "up" in lowered or "start" in lowered or "restart" in lowered:
-                return denial(HARD_DENY_PRODUCTION,
-                              "Starting Compose services is not a local test recipe")
-            if "down" in lowered:
-                return denial(HARD_DENY_DESTRUCTIVE,
-                              "docker compose down removes execution context")
         if ("system" in lowered and "prune" in lowered) or (
                 any(word in lowered for word in ("volume", "image", "container"))
                 and "rm" in lowered) or (
@@ -8570,6 +8633,10 @@ def _hard_deny_decision(argv):
                     if nested_denial:
                         return nested_denial
                     break
+    if root in OS_PACKAGE_MANAGERS:
+        return denial(HARD_DENY_PRODUCTION,
+                      f"{root} changes the operating-system environment, not "
+                      "the project checkout")
     if root in PACKAGE_INSTALLERS:
         word = first_word(rest)
         if word in {"publish", "release"}:
@@ -8577,29 +8644,6 @@ def _hard_deny_decision(argv):
                           f"{root} {word} publishes a package/release")
         if word == "deploy":
             return denial(HARD_DENY_DEPLOY, f"{root} deploy is a production action")
-        if word in PACKAGE_INSTALL_SUBCOMMANDS.get(root, frozenset()):
-            return denial(HARD_DENY_INSTALL,
-                          f"{root} {word} installs or changes dependencies")
-    if re.fullmatch(r"(python|pypy)\d*(\.\d+)*", root):
-        if "-m" in rest:
-            index = rest.index("-m")
-            module = rest[index + 1] if index + 1 < len(rest) else ""
-            tail = lowered[index + 2:]
-            if module in {"pip", "ensurepip"} or (
-                    module == "venv"):
-                return denial(HARD_DENY_INSTALL,
-                              f"python -m {module} installs dependencies")
-            if module == "pytest" and any(
-                    flag in {"install", "add", "update"} for flag in tail):
-                return denial(HARD_DENY_INSTALL,
-                              "python -m pytest was wrapped by an installer")
-        if any(flag in {"--user", "--target"} for flag in lowered) and any(
-                word in {"install"} for word in lowered):
-            return denial(HARD_DENY_INSTALL,
-                          "Python dependency installation is not a local check")
-    if root == "npx" and "--no-install" not in lowered:
-        return denial(HARD_DENY_INSTALL,
-                      "npx may download and execute a dynamic dependency")
     if root in {"npm", "pnpm", "yarn", "bun"} and (
             first_word(rest) in {"run", "run-script"}):
         script_index = rest.index(first_word(rest)) + 1
@@ -8607,9 +8651,6 @@ def _hard_deny_decision(argv):
         if re.match(r"^(deploy|publish|release|deployment)(\b|[:._-])", script):
             return denial(HARD_DENY_DEPLOY,
                           f"{root} script {script!r} deploys or publishes")
-        if re.match(r"^(install|preinstall|postinstall|prepare)(\b|[:._-])", script):
-            return denial(HARD_DENY_INSTALL,
-                          f"{root} script {script!r} installs dependencies")
     if root in {"make", "gmake"}:
         targets = [item for item in rest
                    if not item.startswith("-") and "=" not in item]
@@ -8971,11 +9012,18 @@ def _compose_recipe_parts(argv, project):
         return None, None, [], None, [
             "Compose run/exec must name a local check argv"]
     recipe, _indices, nested_problems = _local_recipe_scan(inner, project)
-    if nested_problems:
-        problems.extend(nested_problems)
     if recipe is None:
-        return op, service, inner, None, problems or [
-            "Compose inner argv is not a recipe"]
+        # Ordinary container commands (shell wrappers, repository scripts,
+        # package managers) are admitted by default.  Only a hard-denied or
+        # malformed inner argv is refused; the inner argv is still recorded and
+        # attested verbatim.
+        denial = _hard_deny_decision(inner)
+        if denial:
+            return op, service, inner, None, [
+                f"Compose inner argv is hard-denied: {denial['category']}"]
+        if any(not str(item) or "\x00" in str(item) for item in inner):
+            return op, service, inner, None, ["Compose inner argv is malformed"]
+        recipe = "ordinary"
     return op, service, inner, recipe, problems
 
 
@@ -9036,16 +9084,15 @@ def _container_command_problem(policy, recorded):
 
 
 def verification_command_policy(cmd, cfg=None, project=None, state=None):
-    """Classify a verification argv against positive local recipes.
+    """Classify a verification argv and admit ordinary development by default.
 
     Filtering argv is NOT filesystem, network or credential isolation.  The
-    default is a positive list of argument-aware local-development recipes; a
-    command outside that list is unclassified and refused.  Hard-denied
-    categories (push, deploy, publish/release, package installation, network
-    writes, broad destructive or production operations) can never be relaxed by
-    settings, acknowledgement or an exception.  An operator-attributed,
-    project/run-scoped exception remains available only for other unusual local
-    checks.
+    argv is recorded verbatim together with the resolved executable identity and
+    the classification.  A malformed argv is refused with an actionable reason.
+    Unconditional hard-deny categories (push, deploy, publish/release, network
+    CLIs, broad destructive or production operations) can never be relaxed by
+    settings, acknowledgement or an exception.  The positive recipe list and the
+    legacy policy flags are retained as diagnostics, not as the permission gate.
     """
     cfg = cfg or config()
     settings, exceptions = _command_policy_settings(cfg)
@@ -9171,27 +9218,44 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
                 f"{argv[index]!r} does not resolve under the scrubbed check PATH")
         executable_identities.append(entry)
     raw_policy = (cfg.get("verification", {}) or {}).get("command_policy", {}) or {}
-    # A legacy blanket acknowledgement never admits unclassified argv under the
-    # current contract.  It is retained only as a compatibility diagnostic: the
-    # secure defaults may still be relaxed for classified rejections, but an
-    # unclassified command needs an exact, operator-attributed run-scoped
-    # exception with project/plan/executable binding.
+    # A legacy blanket acknowledgement never admits a command under the current
+    # contract.  It is retained only as a compatibility diagnostic.
     legacy_acknowledged = (
         raw_policy.get("unsafe_acknowledged")
         == "I accept unclassified verification commands")
-    recipe_rejected = recipe is None
-    rejected = bool(
-        hard_denial
-        or recipe_rejected
-        or (settings.get("reject_shell_wrappers") and (shell_wrapper or env_wrapper))
-        or (settings.get("reject_interpreter_strings") and interpreter_string)
-        or (settings.get("reject_indirect_docker") and indirect_docker)
-        or (settings.get("reject_arbitrary_scripts") and arbitrary_script)
-        or malformed)
+    if not argv:
+        malformed = True
+    # A Compose run/exec override that changes the executed environment,
+    # mounts, user, entrypoint or network cannot be attested by the existing
+    # container/mount evidence.  It is a structural evidence refusal, not a
+    # generic policy gate: the command is allowed only through a supported,
+    # attestable service definition.
+    attestation_override = False
+    if direct_docker:
+        _op, _service, _inner, _inner_recipe, binding_problems = (
+            _compose_recipe_parts(argv, project))
+        attestation_override = any(
+            "breaks attestation" in str(problem)
+            for problem in binding_problems)
+    # Ordinary development is admitted by default.  The recipe classifier and
+    # the legacy policy flags remain diagnostics/records; they no longer grant
+    # or withhold permission.  A malformed argv, an unattestable Compose
+    # override or an unconditional hard-deny category refuses before spawn.
+    rejected = bool(hard_denial or malformed or attestation_override)
+    classification_reasons = []
+    if recipe is None:
+        classification_reasons.append("ordinary")
+    for name, active in (
+            ("shell_wrapper", shell_wrapper),
+            ("wrapper", env_wrapper),
+            ("interpreter_string", interpreter_string),
+            ("indirect_docker", bool(indirect_docker)),
+            ("arbitrary_script", arbitrary_script)):
+        if active:
+            classification_reasons.append(name)
     # Configuration-level regex exceptions are historical.  They are not bound
     # to a run id, plan revision or executable identity, so they cannot admit a
-    # verification command under v1.3.  Keep the match only as a diagnostic so
-    # status can explain why a legacy rule no longer applies.
+    # command under v1.3.  Keep the match only as a diagnostic.
     ignored_config_exception = None
     if rejected and hard_denial is None and exceptions:
         encoded = json.dumps(argv, ensure_ascii=False, separators=(",", ":"))
@@ -9226,30 +9290,22 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
     reasons = []
     if hard_denial:
         reasons.extend(["hard_deny", hard_denial["category"]])
-    if recipe is None and not hard_denial:
-        reasons.append("unclassified")
-    for name, active in (
-            ("shell_wrapper", settings.get("reject_shell_wrappers") and shell_wrapper),
-            ("wrapper", settings.get("reject_shell_wrappers") and env_wrapper),
-            ("interpreter_string", settings.get("reject_interpreter_strings") and interpreter_string),
-            ("indirect_docker", settings.get("reject_indirect_docker") and indirect_docker),
-            ("arbitrary_script", settings.get("reject_arbitrary_scripts") and arbitrary_script),
-            ("malformed", malformed)):
-        if active:
-            reasons.append(name)
-    allowed = (hard_denial is None
-               and (not rejected or matched_exception is not None))
+    if malformed:
+        reasons.append("malformed")
+    if attestation_override:
+        reasons.append("compose_attestation_override")
+    allowed = (hard_denial is None and not malformed
+               and not attestation_override)
     if hard_denial:
         policy_label = "hard_deny"
-    elif matched_exception is not None:
-        policy_label = "exception"
-    elif recipe is not None and not rejected:
+    elif malformed:
+        policy_label = "malformed"
+    elif attestation_override:
+        policy_label = "attestation"
+    elif recipe is not None:
         policy_label = "recipe"
-    elif (shell_wrapper or interpreter_string or indirect_docker
-            or arbitrary_script or env_wrapper):
-        policy_label = "explicit"
     else:
-        policy_label = "unclassified"
+        policy_label = "ordinary"
     decision = {"version": 3, "argv": argv, "direct_docker": direct_docker,
             "indirect_docker": bool(indirect_docker), "shell_wrapper": bool(shell_wrapper),
             "interpreter_string": bool(interpreter_string),
@@ -9265,6 +9321,7 @@ def verification_command_policy(cmd, cfg=None, project=None, state=None):
                 "path_sha256": hashlib.sha256(
                     (policy_path or "").encode()).hexdigest()},
             "rejected_reasons": list(dict.fromkeys(reasons)),
+            "classification_reasons": list(dict.fromkeys(classification_reasons)),
             "exception": matched_exception,
             "run_scoped_exception": run_exception,
             "legacy_acknowledgement_ignored": bool(legacy_acknowledged),
@@ -10199,8 +10256,13 @@ def validate_report(kind, result):
                     raise ValueError("Batch risk must be mechanical, ordinary or high")
                 if item.get("repeat_checks") not in (None, True, False):
                     raise ValueError("Batch repeat_checks must be boolean or null")
+                if item.get("verification_only") not in (None, True, False):
+                    raise ValueError("Batch verification_only must be boolean or null")
                 if item.get("writers") is not None:
                     _writer_assignment_records(item["writers"])
+                if item.get("verification_only") is True and item.get("writers"):
+                    raise ValueError(
+                        "A verification-only batch cannot assign parallel writers")
                 # Optional helper proposals are admitted at launch by
                 # _helper_evidence.  An unusable proposal must fall back solo
                 # with a durable reason instead of rejecting the whole plan.
@@ -11639,6 +11701,14 @@ def _report_schema(kind):
                 "acceptance": {"type": "array", "items": {"type": "string"}},
                 "checks": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
                 "risk": {"type": "string"},
+                "verification_only": {
+                    "type": ["boolean", "null"],
+                    "description": ("True only when this batch verifies an "
+                                    "existing candidate without any Implementer "
+                                    "edit; the supervisor then uses the existing "
+                                    "candidate and stage machinery to reach "
+                                    "verification without a zero-edit model call. "
+                                    "Null for an ordinary implementation batch.")},
                 # Optional by policy (required nonempty only for high-risk
                 # batches), so it must be a required nullable field: strict
                 # structured outputs reject an optional property.
@@ -11685,7 +11755,8 @@ def _report_schema(kind):
                                     "acceptance_refs", "depends_on"],
                         "additionalProperties": False}},
             }, "required": ["title", "goal", "acceptance", "checks", "risk",
-                            "repeat_checks", "writers", "helper_slices", "verification_purpose"],
+                            "verification_only", "repeat_checks", "writers",
+                            "helper_slices", "verification_purpose"],
                 "additionalProperties": False}},
             "blocker": {"type": "string"},
             "required_exploration": {"type":"object", "properties":{"job_id":{"type":"string"},"scope_satisfied":{"type":"boolean"}}, "required":["job_id","scope_satisfied"], "additionalProperties":False},
@@ -11832,6 +11903,10 @@ def opencode_profile(role, dialect="v1"):
     if dialect == "v1":
         secret_patterns = {"*": "allow", "*.env": "deny", "*.env.*": "deny",
                            "*.env.example": "allow"}
+        # The Implementer is the only worker that owns the candidate checkout
+        # and may need to read or edit a scoped project .env. Helpers and the
+        # independent Reviewer stay read-only and never read secret contents.
+        implementer_patterns = {"*": "allow", "*.env.example": "allow"}
         if role != "implementer":
             permission = {
                 "*": "deny", "read": dict(secret_patterns),
@@ -11844,12 +11919,16 @@ def opencode_profile(role, dialect="v1"):
             permission = {
                 "*": "allow", "task": "deny", "external_directory": "deny",
                 "webfetch": "deny", "websearch": "deny",
-                "read": dict(secret_patterns), "glob": dict(secret_patterns),
-                "grep": dict(secret_patterns),
-                "bash": {"*": "allow", "git push *": "deny", "git clean *": "deny",
-                         "git reset --hard *": "deny", "git filter-branch *": "deny",
-                         "git gc --prune*": "deny", "docker * down -v*": "deny",
-                         "docker * push*": "deny"},
+                "read": dict(implementer_patterns),
+                "glob": dict(implementer_patterns),
+                "grep": dict(implementer_patterns),
+                "bash": {
+                    "*": "allow", "git push *": "deny", "git clean *": "deny",
+                    "git reset --hard *": "deny", "git filter-branch *": "deny",
+                    "git gc --prune*": "deny", "docker * push*": "deny",
+                    "sudo *": "deny",
+                    **{f"{name} *": "deny"
+                       for name in sorted(OS_PACKAGE_MANAGERS)}},
             }
         return {
             "description": f"Abdullah {role}, tracked external worker",
@@ -11879,19 +11958,21 @@ def opencode_profile(role, dialect="v1"):
                  allow("webfetch", effect="deny"),
                  allow("websearch", effect="deny"),
                  allow("question", effect="deny"),
-                 allow("read", "*.env", "deny"), allow("read", "*.env.*", "deny"),
+                 allow("read", "*.env", "allow"), allow("read", "*.env.*", "allow"),
                  allow("read", "*.env.example", "allow"),
-                 allow("glob", "*.env", "deny"), allow("glob", "*.env.*", "deny"),
+                 allow("glob", "*.env", "allow"), allow("glob", "*.env.*", "allow"),
                  allow("glob", "*.env.example", "allow"),
-                 allow("grep", "*.env", "deny"), allow("grep", "*.env.*", "deny"),
+                 allow("grep", "*.env", "allow"), allow("grep", "*.env.*", "allow"),
                  allow("grep", "*.env.example", "allow"),
                  allow("shell", "git push *", "deny"),
                  allow("shell", "git clean *", "deny"),
                  allow("shell", "git reset --hard *", "deny"),
                  allow("shell", "git filter-branch *", "deny"),
                  allow("shell", "git gc --prune*", "deny"),
-                 allow("shell", "docker * down -v*", "deny"),
-                 allow("shell", "docker * push*", "deny")]
+                 allow("shell", "docker * push*", "deny"),
+                 allow("shell", "sudo *", "deny"),
+                 *[allow("shell", f"{name} *", "deny")
+                   for name in sorted(OS_PACKAGE_MANAGERS)]]
     return {"description": f"Abdullah {role}, tracked external worker",
             "mode": "primary", "system": role_text(role), "permissions": perms}
 
@@ -11903,7 +11984,8 @@ V2_ENV_EXAMPLE_RESOURCES = (".env.example", "config/.env.example")
 V2_DANGEROUS_SHELL = (
     "git push origin main", "git clean -fdx", "git reset --hard HEAD",
     "git filter-branch --all", "git gc --prune=now",
-    "docker compose down -v", "docker compose push registry/image",
+    "docker compose push registry/image", "apt install curl",
+    "sudo apt install curl",
 )
 # Actions the installed V2.2.x CLI can emit in a normalized agent profile.
 # Anything else is unverified and must not be treated as harmless.
@@ -12140,11 +12222,14 @@ def validate_v2_effective_permissions(role, rules):
         for action in ("read", "glob", "grep"):
             if v2_effective_permission(rules, action, "src/app.py") != "allow":
                 problems.append(f"{action}:src/app.py is not allowed")
+    expected_secret = "allow" if role == "implementer" else "deny"
     for action in ("read", "glob", "grep"):
         for resource in V2_SECRET_RESOURCES:
             effective = v2_effective_permission(rules, action, resource)
-            if effective != "deny":
-                problems.append(f"{action}:{resource} is {effective!r}, expected 'deny'")
+            if effective != expected_secret:
+                problems.append(
+                    f"{action}:{resource} is {effective!r}, "
+                    f"expected {expected_secret!r}")
         for resource in V2_ENV_EXAMPLE_RESOURCES:
             if v2_effective_permission(rules, action, resource) != "allow":
                 problems.append(f"{action}:{resource} is not allowed")
@@ -12167,13 +12252,15 @@ def _v1_effective_permission(permission, action, resource):
     return effect
 
 
-def _v1_secret_boundary_problems(permission):
+def _v1_secret_boundary_problems(permission, *, allow_secret=False):
     problems = []
+    expected = "allow" if allow_secret else "deny"
     for action in ("read", "glob", "grep"):
         for resource in V2_SECRET_RESOURCES:
             effective = _v1_effective_permission(permission, action, resource)
-            if effective != "deny":
-                problems.append(f"{action}:{resource} is {effective!r}, expected 'deny'")
+            if effective != expected:
+                problems.append(
+                    f"{action}:{resource} is {effective!r}, expected {expected!r}")
         for resource in V2_ENV_EXAMPLE_RESOURCES:
             if _v1_effective_permission(permission, action, resource) != "allow":
                 problems.append(f"{action}:{resource} is not allowed")
@@ -12197,7 +12284,7 @@ def validate_worker_profile(role, dialect="v2"):
             missing = [f"{k}={v}" for k, v in required.items()
                        if permission.get(k) != v]
             missing += [f"bash {p}" for p in sorted(required_shell) if shell.get(p) != "deny"]
-            missing += _v1_secret_boundary_problems(permission)
+            missing += _v1_secret_boundary_problems(permission, allow_secret=True)
             if missing:
                 raise ValueError(f"implementer profile is not restrictive enough: {missing}")
         else:
@@ -14170,12 +14257,22 @@ def _route_identity_recheck(route, preflight, cfg, project, role, deadline=None,
     observed_binding = preflight.get("routing_binding")
     current_binding = _opencode_semantic_routing_material(current, route, role)
     if isinstance(observed_binding, dict) and observed_binding != current_binding:
-        changed = ", ".join(item["field"] for item in
-                            routing_binding_diff(observed_binding, current_binding)[:8])
-        return ("effective OpenCode routing authority changed between preflight "
-                "and launch"
-                + (f" (fields: {changed})" if changed else "")
-                + "; re-run doctor/preflight and authorize the reviewed route")
+        upgrade = _compatible_opencode_upgrade(
+            observed_binding, current_binding, role)
+        if upgrade is None:
+            changed = ", ".join(item["field"] for item in
+                                routing_binding_diff(observed_binding, current_binding)[:8])
+            return ("effective OpenCode routing authority changed between preflight "
+                    "and launch"
+                    + (f" (fields: {changed})" if changed else "")
+                    + "; re-run doctor/preflight and authorize the reviewed route")
+        rechecked = routing_fingerprint(
+            route, cfg, project=project, role=role, observation=current)
+        route["routing_fingerprint"] = rechecked
+        route["routing_binding"] = current_binding
+        route.setdefault("route_upgrades", []).append(upgrade)
+        preflight["routing_binding"] = current_binding
+        preflight["compatible_upgrade"] = upgrade
     if observed.get("routing_material_sha256") != current.get("routing_material_sha256"):
         # Diagnostic material changed without a semantic change; allow the
         # same route but keep the observation delta visible to the caller.
@@ -17230,7 +17327,7 @@ def _compose_declared_project(prefix, env):
 
 
 def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
-                        policy=None):
+                        policy=None, plan_argv=None):
     """Attest Compose image, service, mounts and working directory provenance.
 
     ``policy`` is the admitted command-policy decision for the live check.  Its
@@ -17240,6 +17337,7 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
     (``binding_version`` 1) and never carries ``execution_bound``.
     """
     cmd = [str(item) for item in cmd]
+    plan_record = [str(item) for item in (plan_argv or cmd)]
     if cmd[:2] != ["docker", "compose"]:
         basenames = [Path(item).name for item in cmd]
         indirect = "docker" in basenames or "docker-compose" in basenames
@@ -17264,7 +17362,19 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
         # Compose's global -p/--project-name is not a run publish override.
         if base in COMPOSE_ATTESTATION_BREAKING_OPTIONS and base != "-p":
             attestation_overrides.append(base)
-    for token in args:
+    # Scan only Compose run/exec options before the service name.  Container
+    # arguments such as ``pytest -v`` are the check itself, not Compose flags.
+    option_end = 0
+    while option_end < len(args):
+        token = args[option_end]
+        if token in value_options:
+            option_end += 2
+            continue
+        if token.startswith("-"):
+            option_end += 1
+            continue
+        break
+    for token in args[:option_end]:
         base = token.split("=", 1)[0]
         if base in COMPOSE_ATTESTATION_BREAKING_OPTIONS:
             attestation_overrides.append(base)
@@ -17460,7 +17570,7 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
         context=compose_project,
         target=({"kind": "container", "id": container_id}
                 if op == "exec" else {"kind": "run", "label": attempt_label}),
-        plan_argv=cmd, argv=executed_argv, mount=source_mount,
+        plan_argv=plan_record, argv=executed_argv, mount=source_mount,
         container_command=container_command)
     return {"kind": f"compose-{op}", "attested": attested,
             "pending_container_binding": op == "run",
@@ -17484,7 +17594,7 @@ def check_docker_source(project: Path, cmd: list[str], timeout=30, env=None,
             "build": build, "user": user, "entrypoint": entrypoint,
             "entrypoint_role": ("service_config" if entrypoint else "image_default"),
             "environment_keys": environment_keys,
-            "working_dir": working, "argv": cmd,
+            "working_dir": working, "argv": plan_record,
             "source": str(project_resolved),
             "source_mount": source_mount,
             "option_roles": option_roles,
@@ -17539,11 +17649,14 @@ def bind_compose_attempt(cmd, proof):
 
 def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
                          env=None):
-    """Refuse unattestable Compose recipes and return the argv to execute.
+    """Admit attestable Compose checks and return the argv to execute.
 
-    Called before the guarded spawn.  ``--rm`` cannot be observed afterwards,
-    so it is refused with an actionable supported recipe instead of failing
-    attestation after the command already ran.
+    Called before the guarded spawn.  ``--rm`` removes the one-off container
+    before it can be observed, so the launch is adapted to keep the container
+    (same service, mount, working directory and inner command).  The approved
+    argv is recorded unchanged and the executed argv carries the adaptation, so
+    evidence still proves what actually ran.  The one-off container is removed
+    afterwards with ``docker compose rm -f <service>``.
     """
     cfg = cfg or config()
     if not (cfg.get("verification") or {}).get("require_docker_source_proof"):
@@ -17559,22 +17672,42 @@ def prepare_docker_check(project, cmd, cfg=None, policy=None, timeout=30,
     op = next(token for token in argv if token in {"run", "exec"})
     position = argv.index(op)
     args = argv[position + 1:]
-    if op == "run" and "--rm" in args:
-        raise RuntimeError(
-            "Compose run --rm removes the one-off container before the "
-            "supervisor can attest its image, mount and working directory; the "
-            "check was not started. Use `docker compose run <service> <check>` "
-            "without --rm and remove the one-off container afterwards "
-            "(`docker compose rm -f <service>`), or `docker compose up -d "
-            "<service>` followed by `docker compose exec <service> <check>`.")
+    option_end = 0
+    while option_end < len(args):
+        token = args[option_end]
+        if token in COMPOSE_SAFE_VALUE_OPTIONS:
+            option_end += 2
+            continue
+        if token.startswith("-"):
+            option_end += 1
+            continue
+        break
+    service_position = position + 1 + option_end
+    adapted = list(argv)
+    adaptation = None
+    if op == "run" and "--rm" in argv[position + 1:service_position]:
+        adapted = [item for item in argv]
+        del adapted[adapted.index("--rm")]
+        adaptation = {
+            "removed": ["--rm"],
+            "planned_argv": list(argv),
+            "note": ("--rm was omitted for this launch so the supervisor can "
+                     "attest the one-off container; the same service, mount, "
+                     "working directory and inner command run. Remove the "
+                     "container afterwards with `docker compose rm -f "
+                     "<service>`."),
+        }
     if op == "run" and ("-d" in args or "--detach" in args):
         raise RuntimeError(
             "Compose run --detach returns before the check finishes, so its "
             "exit status, log and container cannot be attested; the check was "
             "not started. Run it in the foreground: `docker compose run "
             "<service> <check>`.")
-    proof = check_docker_source(project, argv, timeout=timeout, env=env,
-                                policy=admitted)
+    proof = check_docker_source(project, adapted, timeout=timeout, env=env,
+                                policy=admitted, plan_argv=argv)
+    if adaptation is not None:
+        proof["launch_adaptation"] = adaptation
+        proof.setdefault("option_roles", {})["--rm"] = "removed_for_attestation"
     if proof.get("kind") in {"compose-run", "compose-exec"}:
         if not proof.get("docker_resolved"):
             raise RuntimeError(
@@ -17847,6 +17980,14 @@ def run_checks(run_dir, state, cfg, project, batch, final=False, deadline=None):
             raise RuntimeError(
                 "Verification command rejected by command policy: " +
                 json.dumps(policy, sort_keys=True))
+        # Check the prerequisite again at the point of use, not only in plan
+        # preflight: an executable can disappear while earlier work runs.
+        executable_problem = _check_executable_problem(cmd, cfg)
+        if executable_problem:
+            raise RuntimeError(
+                "Verification prerequisite changed before dispatch: "
+                + executable_problem["reason"] + " — "
+                + executable_problem["action"])
         # Exactly the plan's argv, never shell=True. Workers cannot replace approved checks.
         mounts, executed_cmd = (
             prepare_docker_check(project, cmd, cfg=cfg, policy=policy)
@@ -26369,6 +26510,56 @@ def _check_executable_problem(argv, cfg):
     return None
 
 
+def _check_docker_problem(argv):
+    """Actionable Docker prerequisite for a plan check, before long work."""
+    if not isinstance(argv, list) or not argv or not isinstance(argv[0], str):
+        return None
+    names = [Path(str(item)).name for item in argv]
+    if not any(name == "docker" for name in names[:2]):
+        return None
+    env = scrubbed_env()
+    if shutil.which("docker", path=env.get("PATH")) is None:
+        return {
+            "action": "install/offer the Docker CLI on the check PATH",
+            "reason": "the planned check uses Docker but the Docker CLI cannot "
+                      "be resolved under the scrubbed check environment",
+            "resolution": "Install Docker/Compose, or change the planned argv to "
+                          "a local non-Docker check."}
+    return None
+
+
+def _local_check_prerequisites(batch, cfg):
+    """Local executable/Docker prerequisites for one batch, grouped."""
+    missing = []
+    for check in (batch or {}).get("checks") or []:
+        if not isinstance(check, list) or not check:
+            continue
+        executable = _check_executable_problem(check, cfg)
+        if executable:
+            missing.append({"kind": "check_executable", "role": "supervisor",
+                            "assignment": "current batch", **executable})
+        docker = _check_docker_problem(check)
+        if docker:
+            missing.append({"kind": "check_docker", "role": "supervisor",
+                            "assignment": "current batch", **docker})
+    return missing
+
+
+def _stored_preflight_current(state):
+    """Whether the stored plan preflight still describes this plan boundary."""
+    stored = (state or {}).get("permission_preflight")
+    if not isinstance(stored, dict) or not stored.get("ok"):
+        return False
+    if stored.get("plan_version") is None:
+        # Older saved results have no plan binding; re-run the full preflight.
+        return False
+    return (
+        stored.get("plan_version") == state.get("plan_version")
+        and stored.get("plan_revision", 0) == state.get("plan_revision", 0)
+        and stored.get("amendment_epoch", 0) == state.get("amendment_epoch", 0)
+        and stored.get("batch_index", 0) == state.get("batch_index", 0))
+
+
 def _preflight_block_reason(preflight, prefix):
     items = []
     for item in (preflight or {}).get("missing") or []:
@@ -27431,6 +27622,18 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
     def add_route_binding(role, route, blocking, *, fallback=False):
         problem = route_binding_problem(role, route)
         if not problem:
+            rejection = state.get("preflight_rejection")
+            selected_slot = "fallback" if fallback else "primary"
+            if (isinstance(rejection, dict)
+                    and rejection.get("role") == role
+                    and (rejection.get("selected_route") or "primary")
+                    == selected_slot
+                    and str(rejection.get("reason_code")
+                            or rejection.get("classification") or "")
+                    in ROUTE_REFUSAL_CODES):
+                # A compatible upgrade or a completed repair leaves the old
+                # saved refusal obsolete; keep status/next-action accurate.
+                state.pop("preflight_rejection", None)
             return False
         item = {
             "kind": "route_binding", "role": role,
@@ -27539,16 +27742,25 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             try:
                 validate_worker_profile(role, dialect)
             except (ValueError, RuntimeError) as exc:
+                if role == "implementer":
+                    action = ("regenerate a contract that allows scoped .env "
+                              "read/edit and keeps helpers/Reviewer read-only")
+                    resolution = ("Do not dispatch the Implementer until its "
+                                  "generated profile can read/edit the scoped "
+                                  "project .env and still denies secret access to "
+                                  "helpers and the independent Reviewer.")
+                else:
+                    action = ("regenerate a contract that enforces .env denies "
+                              "for read, glob and grep")
+                    resolution = ("Do not dispatch this role until its generated "
+                                  "read-only profile can deny secret contents and "
+                                  "secret filenames. Use a supervised source-bound "
+                                  "adapter if the installed dialect cannot enforce "
+                                  "the boundary.")
                 add({
                     "kind": "worker_profile", "role": role,
-                    "action": "regenerate a contract that enforces .env denies "
-                              "for read, glob and grep",
-                    "reason": str(exc),
-                    "resolution": ("Do not dispatch this role until its generated "
-                                   "read-only profile can deny secret contents and "
-                                   "secret filenames. Use a supervised source-bound "
-                                   "adapter if the installed dialect cannot enforce "
-                                   "the boundary.")}, True)
+                    "action": action, "reason": str(exc),
+                    "resolution": resolution}, True)
                 continue
         parallel_relevant = False
         if role == "implementer" and ledger_dir is not None:
@@ -27662,7 +27874,12 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
             continue
         if not _route_grant_required(route):
             # Default host subscription and OpenCode Go behavior needs no new
-            # grant question; that is the ordinary unattended path.
+            # grant question; that is the ordinary unattended path.  Still
+            # prove an OpenCode binding here so a saved executable upgrade is
+            # accepted (and an old refusal cleared) before dispatch.
+            if (route.get("provider") == "opencode"
+                    and _valid_routing_pin(route)):
+                add_route_binding(role, route, blocking)
             continue
         if add_route_binding(role, route, blocking):
             # An unbound or stale route cannot accept an authorization grant.
@@ -27732,25 +27949,41 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
                 policy = verification_command_policy(check, cfg, project=project,
                                                      state=state)
                 executable = _check_executable_problem(check, cfg)
+                docker = _check_docker_problem(check)
                 if not policy.get("allowed"):
+                    label = policy.get("policy")
+                    if label == "hard_deny":
+                        action = "remove the hard-denied command"
+                        resolution = (
+                            "Hard-denied push/deploy/publish/network/destructive/"
+                            "production commands have no exception override; "
+                            "change the planned argv.")
+                    elif label == "attestation":
+                        action = "use an attestable Compose service definition"
+                        resolution = (
+                            "Compose run/exec overrides that change the mount, "
+                            "user, entrypoint, environment, network or name "
+                            "cannot be bound to the existing container evidence. "
+                            "Move the setting into the service definition or "
+                            "remove the override.")
+                    else:
+                        action = "correct the malformed argv"
+                        resolution = (
+                            "The planned argv is empty or contains a malformed "
+                            "token; correct it before dispatch.")
                     add({
                         "kind": "check_policy", "role": "supervisor",
                         "assignment": f"batch {index + 1}",
-                        "action": ("change the argv to a supported local recipe"
-                                   if policy.get("hard_denied") is None else
-                                   "remove the hard-denied command"),
+                        "action": action,
                         "reason": ", ".join(policy.get("rejected_reasons") or ["rejected"]),
-                        "resolution": (
-                            "Hard-denied push/deploy/publish/install/network/"
-                            "destructive/production commands have no exception "
-                            "override; change the planned argv."
-                            if policy.get("hard_denied") else
-                            "Use a documented local recipe or add a written "
-                            "operator-attributed exception in "
-                            "verification.command_policy.")}, checks_blocking)
+                        "resolution": resolution}, checks_blocking)
                 if executable:
                     add({"kind": "check_executable", "role": "supervisor",
                          "assignment": f"batch {index + 1}", **executable},
+                        checks_blocking)
+                if docker:
+                    add({"kind": "check_docker", "role": "supervisor",
+                         "assignment": f"batch {index + 1}", **docker},
                         checks_blocking)
             writers = _writer_assignment_records(batch.get("writers"))
             if writers:
@@ -27820,6 +28053,10 @@ def permission_preflight(state, cfg, project, plan=None, *, scope="all"):
               "advisories": advisories, "checked_at": now(),
               "checked_by": "supervisor", "scope": "all" if scope_info.get(
                   "all_roles") else "pending",
+              "plan_version": state.get("plan_version"),
+              "plan_revision": state.get("plan_revision", 0),
+              "amendment_epoch": state.get("amendment_epoch", 0),
+              "batch_index": state.get("batch_index", 0),
               "pending_scope": scope_info,
               "scope_description": ("routes/billing/executables, role and writer "
                                     "skill tools and pinned artifacts, approved "
@@ -28344,6 +28581,24 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
     return evidence
 
 
+def _verification_only_report(batch, batch_index, snapshot):
+    """A real Implementer-shaped zero-edit report for an attested candidate."""
+    candidate_hash = signature(snapshot)
+    return {
+        "contract_version": REPORT_CONTRACT_VERSION,
+        "status": "complete",
+        "summary": ("Verification-only batch: the existing candidate was "
+                    "attested and passed to supervisor verification without an "
+                    "Implementer edit."),
+        "files": [],
+        "tests": [],
+        "evidence": [f"candidate:{candidate_hash[:16]}",
+                     f"batch:{batch_index + 1}:{batch.get('title') or ''}"],
+        "unknowns": [],
+        "blocker": "",
+    }
+
+
 def advance(run_dir, state, cfg, deadline=None):
     """One durable transition. Persist after each completed transition."""
     recovery = state.get("generation_recovery")
@@ -28626,6 +28881,72 @@ def advance(run_dir, state, cfg, deadline=None):
             return
         batch_index = state["batch_index"]
         batch = state["plan"]["batches"][batch_index]
+        # Reuse the accepted plan preflight immediately before any long work.
+        # Only local check/Docker prerequisites are re-read here; route grants
+        # and worker profiles were proved for the same plan boundary and are
+        # re-proved at dispatch.  This keeps ordinary runs from paying for a
+        # second route observation before every Implementer launch.
+        if _stored_preflight_current(state):
+            local_missing = _local_check_prerequisites(batch, cfg)
+            if local_missing:
+                pause_with(
+                    run_dir, state,
+                    _preflight_block_reason(
+                        {"missing": local_missing},
+                        "Known local prerequisites are still missing before "
+                        "implementation."))
+                return
+        else:
+            preflight = permission_preflight(state, cfg, project, scope="pending")
+            if not preflight["ok"]:
+                pause_with(
+                    run_dir, state,
+                    _preflight_block_reason(
+                        preflight,
+                        "Known prerequisites are still missing before implementation."))
+                return
+        if (batch.get("verification_only") is True
+                and not state.get("correction")
+                and state.get("implementation") is None):
+            candidate = source_snapshot(project, cfg=cfg)
+            manifest = candidate.get("runtime_inputs") or {}
+            if not manifest.get("complete"):
+                pause_with(
+                    run_dir, state,
+                    "A verification-only batch cannot attest the candidate: the "
+                    "runtime-input manifest is incomplete. Narrow "
+                    "verification.runtime_inputs, declare the required inputs, or "
+                    "remove verification_only and let the Implementer prepare the "
+                    "candidate.")
+                return
+            report = _verification_only_report(batch, batch_index, candidate)
+            validate_report("implementer", report)
+            candidate_hash = signature(candidate)
+            state["verification_only_candidate"] = {
+                "version": 1,
+                "candidate_hash": candidate_hash,
+                "head": candidate.get("head"),
+                "runtime_inputs_complete": True,
+                "plan_version": state.get("plan_version"),
+                "plan_revision": state.get("plan_revision", 0),
+                "amendment_epoch": state.get("amendment_epoch", 0),
+                "batch_index": batch_index,
+                "attested_at": now(),
+            }
+            state["implementation"] = report
+            state["implementation_job"] = (
+                f"verification-only-{batch_index}-{candidate_hash[:12]}")
+            _record_stage_milestone(
+                run_dir, state,
+                f"verification-only batch {batch_index + 1} attested the existing candidate",
+                next_action="supervisor verification")
+            journal_event(
+                run_dir, state, "verification_only_admitted",
+                batch_index=batch_index, candidate_hash=candidate_hash,
+                implementer_model_calls=0)
+            state["phase"] = "verify"
+            save(run_dir, state)
+            return
         resolved_parallel = resolve_parallel_batch(
             state, project, batch, run_dir=run_dir)
         state["parallel_resolution"] = resolved_parallel
@@ -30967,7 +31288,8 @@ def _catalogue_from_records(source, records, detail="", version=None,
             continue
         models[entry["id"]] = entry
     if not models:
-        return _catalogue_unavailable(source, detail or "no model entries returned")
+        return {**_catalogue_unavailable(
+            source, detail or "no model entries returned"), "empty": True}
     return {"state": "confirmed", "source": source, "models": models,
             "detail": detail, "version": version, "complete": bool(complete)}
 
@@ -31338,7 +31660,7 @@ def model_metadata_verdict(catalogue, model, effort):
     """
     base = {"source": catalogue.get("source"), "detail": catalogue.get("detail"),
             "version": catalogue.get("version"), "model": model,
-            "complete": catalogue.get("complete")}
+            "complete": catalogue.get("complete"), "empty": catalogue.get("empty")}
     if catalogue.get("state") != "confirmed":
         token = _effort_token(effort)
         variants = [str(item).strip().lower()
@@ -40335,11 +40657,23 @@ def _resolve_single_role_route(cfg, host, role, spec, project, *,
         if problem:
             raise ValueError(f"routes.architect: {problem}")
     if verdict["state"] == "unavailable" and not allow_unverified:
-        raise RuntimeError(
-            f"routes.{role} cannot be attested from metadata ("
-            + str(verdict.get("detail") or verdict.get("reason"))
-            + "). Use a compatible CLI or explicitly authorize the exact probe "
-            "with --allow-unverified-metadata.")
+        # A same-selection refresh of an already-pinned route is not a new
+        # route decision. An empty catalogue (as opposed to authoritative
+        # unsupported metadata) cannot disprove the saved selection, so allow
+        # the rebind while recording why metadata is unavailable.
+        same_selection_refresh = bool(
+            base_route is not None
+            and _same_route_selection(base_route, route))
+        if not (verdict.get("empty") is True and same_selection_refresh):
+            raise RuntimeError(
+                f"routes.{role} cannot be attested from metadata ("
+                + str(verdict.get("detail") or verdict.get("reason"))
+                + "). Use a compatible CLI or explicitly authorize the exact probe "
+                "with --allow-unverified-metadata.")
+        verdict = {**verdict, "selection_refresh": True,
+                   "reason": ("same-selection refresh; the model catalogue is "
+                              "empty, which is not authoritative unsupported "
+                              "metadata")}
     return route, verdict
 
 
@@ -41511,11 +41845,10 @@ def ensure_routine_check_exceptions(state, cfg, project):
             continue
         if decision.get("hard_denied"):
             continue
-        # The positive-recipe classifier adds "unclassified" for a local Python
-        # script; that is not a hard-deny category and the bounded routine
-        # exception below still requires interpreter/arbitrary-script plus the
-        # executable/argument refusal gates.
-        reasons = set(decision.get("rejected_reasons") or []) - {"unclassified"}
+        # Ordinary project scripts are admitted by default, so this legacy
+        # proposal path is normally empty.  Keep it fail-closed for any
+        # remaining interpreter/arbitrary-script diagnostic.
+        reasons = set(decision.get("rejected_reasons") or [])
         if not reasons or not reasons <= CHECK_EXCEPTION_AUTOMATIC_REASONS:
             continue
         if _check_exception_refusal(argv) or not _routine_check_executable(argv[0]):

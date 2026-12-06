@@ -7,7 +7,7 @@
 <p align="center"><strong>Strong-model decisions. Cost-conscious execution. Independent verification. One controlling conversation.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.4"><img alt="Release v1.3.4" src="https://img.shields.io/badge/release-v1.3.4-2f6f4e"></a>
+  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.5"><img alt="Release v1.3.5" src="https://img.shields.io/badge/release-v1.3.5-2f6f4e"></a>
   <a href="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab"></a>
   <a href="#requirements"><img alt="Runtime: standard library only" src="https://img.shields.io/badge/runtime-stdlib%20only-4b5563"></a>
@@ -155,7 +155,7 @@ permissions. It never launches inference.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.3.4   # latest tagged release
+git checkout v1.3.5   # latest tagged release
 python3 scripts/install_wsl.py --register-codex
 ```
 
@@ -405,18 +405,26 @@ Full threat model: [docs/security-model.md](docs/security-model.md). Reporting:
 
 ## Project status
 
-The `1.3.4` release includes the v1.3.3 worker-concurrency changes and fixes the
-confirmed Claude setup and isolation defects: connection health is reported
-separately from endpoint configuration, user-owned MCP environment survives
-repair, one explicit `ABDULLAH_CLAUDE_BIN` executable is shared by
-setup/preflight/dispatch, Claude Architect launches use a strict
-supervisor-generated MCP configuration, and marked dispatched workers cannot
-mutate runs over MCP. The v1.3.3 supervisor-owned read-only analysis helpers
-remain. Claude Code CLI in WSL has repository fixture coverage; interactive
-Claude CLI and Desktop Code trials were skipped at the operator's request.
+The `1.3.5` release simplifies ordinary development. Planned project commands
+are admitted by default (package managers, test runners, repository scripts,
+shell wrappers and local development tools) while malformed argv and
+unconditional push/deploy/publish/network/destructive/production categories
+still fail closed. The Implementer may install dependencies, manage local
+Docker services, build or pull development images and read or edit a scoped
+project `.env`; helpers and the independent Reviewer remain read-only, and
+secret contents are excluded from copied review evidence. Operating-system
+package management and unrelated checkout changes remain outside project work. `docker compose run
+--rm` is adapted to a foreground launch that preserves the approved argv and
+records what actually ran. Preflight runs again before implementation, checks
+executable/PATH and Docker prerequisites together, and the same run can verify
+an existing candidate without a zero-edit Implementer model call. A compatible
+in-place OpenCode upgrade at the same executable location is accepted
+automatically when the validated profile and exact
+provider/model/effort/billing/account bindings still match; material route
+changes still refuse.
 
 > [!IMPORTANT]
-> **Public release v1.3.4.**
+> **Public release v1.3.5.**
 > Codex + OpenCode V2 is the primary route; end-to-end
 > execution and interrupted-run recovery are demonstrated. OpenCode V1 remains
 > experimental. Claude Code CLI in WSL has repository fixture coverage for
@@ -426,7 +434,7 @@ Claude CLI and Desktop Code trials were skipped at the operator's request.
 >
 > Internal versions remain supervisor `3.1.0`, state/config schema `3`, worker
 > report contract `2` and verification evidence `2`. The public product version is
-> `1.3.4`. The coordinator is tested in Codex CLI with
+> `1.3.5`. The coordinator is tested in Codex CLI with
 > disposable workers. Windows Codex Desktop acceptance remains **NOT_ASSESSED**
 > for this release; live multi-hour workers, Docker and authenticated
 > Antigravity also remain unverified.

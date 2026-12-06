@@ -1,10 +1,11 @@
-"""Batch 01 correction R01: verification evidence must be positively bound.
+"""Batch 01 R01 plus v1.3.5: ordinary checks are admitted and evidence is bound.
 
-Covers Finding 5: no blanket acknowledgement or wide config regex can admit an
-unclassified check; automatic routine-check proposals are not authority; an
-exact operator exception is run/plan/project/executable bound; and Docker
-evidence binds the actual one-off container and immutable image identity.
-No real Docker daemon, pull or network operation is used.
+Covers the simplified command decision: an ordinary project check runs by
+default and legacy acknowledgement/regex records are diagnostic only; malformed
+argv and hard-deny categories still refuse; a legacy operator exception remains
+run/plan/project/executable bound; and Docker evidence binds the actual one-off
+container and immutable image identity. No real Docker daemon, pull or network
+operation is used.
 """
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ class PolicyAdmissionTests(unittest.TestCase):
             "plan": plan_with_check(self.argv),
         }
 
-    def test_legacy_acknowledgement_and_wide_config_regex_cannot_admit(self):
+    def test_legacy_acknowledgement_and_wide_config_regex_are_diagnostic_only(self):
         cfg = shipped_config()
         policy = cfg["verification"]["command_policy"]
         policy["unsafe_acknowledged"] = "I accept unclassified verification commands"
@@ -65,27 +66,23 @@ class PolicyAdmissionTests(unittest.TestCase):
             "scope": "*", "authorized_by": "legacy-operator"}]
         decision = orc.verification_command_policy(
             self.argv, cfg, project=self.project)
-        self.assertFalse(decision["allowed"], decision)
-        self.assertIn(decision["policy"], {"unclassified", "explicit"})
-        self.assertIn("unclassified", decision["rejected_reasons"])
+        self.assertTrue(decision["allowed"], decision)
+        self.assertEqual(decision["policy"], "ordinary")
+        self.assertEqual(decision["rejected_reasons"], [])
         self.assertTrue(decision["legacy_acknowledgement_ignored"])
-        self.assertIsNotNone(decision["ignored_config_exception"])
         self.assertIsNone(decision["exception"])
 
-    def test_automatic_routine_proposal_is_not_authority(self):
+    def test_routine_check_runs_without_a_proposal_record(self):
         cfg = shipped_config()
         records = orc.ensure_routine_check_exceptions(
             self.state, cfg, self.project)
-        self.assertEqual(len(records), 1)
-        self.assertFalse(records[0]["authorizing"])
-        self.assertEqual(records[0]["status"],
-                         "requires_operator_authorization")
+        self.assertEqual(records, [])
         decision = orc.verification_command_policy(
             self.argv, cfg, project=self.project, state=self.state)
-        self.assertFalse(decision["allowed"], decision)
+        self.assertTrue(decision["allowed"], decision)
         self.assertIsNone(decision["exception"])
 
-    def test_valid_exact_operator_exception_allows_and_stale_ones_do_not(self):
+    def test_legacy_exception_binding_stays_strict_but_is_no_longer_required(self):
         cfg = shipped_config()
         record = orc._check_exception_record(
             self.state, self.argv, self.project, reason="exact local check",
@@ -94,9 +91,10 @@ class PolicyAdmissionTests(unittest.TestCase):
         self.state["check_exceptions"] = [record]
         decision = orc.verification_command_policy(
             self.argv, cfg, project=self.project, state=self.state)
+        # Ordinary checks no longer need the legacy exception, and the record
+        # is not reported as an authority source for an admitted command.
         self.assertTrue(decision["allowed"], decision)
-        self.assertEqual(decision["exception"]["source"],
-                         "run_scoped_exception")
+        self.assertIsNone(decision["exception"])
 
         stale_plan = dict(self.state, plan_revision=3)
         self.assertIsNone(orc.run_scoped_check_exception(
@@ -217,14 +215,35 @@ class MockedSpawnBoundaryTests(unittest.TestCase):
                 return 0
         return FakeProc()
 
-    def test_unclassified_argv_is_refused_before_spawn(self):
+    def test_ordinary_shell_argv_reaches_spawn_once(self):
+        cfg = shipped_config()
+        self.state.update({
+            "plan": plan_with_check(["bash", "-c", "print('ordinary')"]),
+            "plan_version": "ordinary-plan", "plan_revision": 1,
+            "amendment_epoch": 0, "batch_index": 0})
+        inspection = {"stopped": True, "survivors": [], "reasons": [],
+                      "liveness": {"alive": False}}
+        with patch.object(orc, "_spawn_guarded",
+                          return_value=(self._fake_proc(), None)) as spawn, \
+                patch.object(orc, "_wait_launch", return_value=None), \
+                patch.object(orc, "process_identity",
+                             return_value={"pid": os.getpid(),
+                                           "pid_start": 1}), \
+                patch.object(orc, "inspect_execution", return_value=inspection):
+            evidence = orc.run_checks(
+                self.rundir, self.state, cfg, self.project,
+                {"title": "ordinary", "checks": [
+                    ["bash", "-c", "print('ordinary')"]]})
+        spawn.assert_called_once()
+        self.assertTrue(evidence["passed"], evidence)
+
+    def test_malformed_argv_is_refused_before_spawn(self):
         cfg = shipped_config()
         with patch.object(orc, "_spawn_guarded") as spawn:
             with self.assertRaisesRegex(RuntimeError, "command policy"):
                 orc.run_checks(
                     self.rundir, self.state, cfg, self.project,
-                    {"title": "bad", "checks": [
-                        ["bash", "-c", "print('unclassified')"]]})
+                    {"title": "bad", "checks": [["bash", ""]]})
             spawn.assert_not_called()
 
     def test_exact_operator_exception_reaches_spawn_once(self):

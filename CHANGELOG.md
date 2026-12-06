@@ -4,6 +4,55 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.5] — 2026-12-06
+
+**Release tag `v1.3.5`.** The public product version is `1.3.5`. Internal
+identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. Existing `1.3.4` runs
+remain readable.
+
+### Changed
+
+- Ordinary development commands are admitted by default. Planned package
+  manager, test runner, repository script, shell wrapper and local development
+  tool argv no longer depend on a positive recipe list to run. Malformed argv is
+  refused with an actionable reason, and the actual executable/argv plus its
+  classification are still recorded. Unconditional push, deploy,
+  publish/release, network-CLI, broad-destructive and production operations still
+  fail closed.
+- The Implementer may read and edit a scoped project `.env`, install project
+  dependencies, and manage local Docker/Compose services, builds and pulls.
+  Operating-system package managers and `sudo` remain denied: project work does
+  not authorize OS or unrelated checkout changes. Helpers and the independent
+  Reviewer remain read-only; `.env` and other secret contents stay out of copied
+  review evidence and user-facing status.
+- `docker compose run --rm` is adapted to a foreground launch that keeps the
+  one-off container long enough to attest it. The approved argv is recorded
+  unchanged, the executed argv is recorded with the adaptation, and the same
+  test semantics run.
+- Plan preflight is reused immediately before implementation and reports
+  executable/PATH and Docker prerequisites together. Local prerequisites are
+  checked again at the point of use.
+- A `verification_only` batch can attest an existing candidate and reach
+  supervisor verification without dispatching an Implementer whose only job is a
+  zero-edit report. The normal repair path still runs if verification fails.
+- A compatible in-place OpenCode upgrade is accepted automatically when the
+  executable location is unchanged, the adapter/profile still validates, and the
+  exact provider/model/effort/billing/account bindings still match. Old and new
+  executable evidence is recorded on the route. Material route or account changes
+  still refuse. A same-selection route refresh may proceed when the standalone
+  model catalogue is empty; authoritative unsupported metadata still refuses.
+
+### Verified / unverified
+
+- Disposable fixtures cover ordinary JavaScript/Python/repository checks, local
+  Docker admission and adaptation, scoped `.env` access and projection secrecy,
+  grouped preflight prerequisites, verification-only batches, compatible
+  OpenCode upgrades, material route drift, failed effective permissions, stale
+  evidence and competing-owner boundaries.
+- Live Ikhtarli runs, installed copies, actual client settings and interactive
+  host trials remain out of this batch.
+
 ## [1.3.4] — 2026-12-05
 
 **Release tag `v1.3.4`.** The public product version is `1.3.4`. Internal
@@ -1276,7 +1325,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.4...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.5...main
+[1.3.5]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.5
 [1.3.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.4
 [1.3.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.2
 [1.3.1]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.1

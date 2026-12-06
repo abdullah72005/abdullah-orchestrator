@@ -16,7 +16,7 @@ from unittest.mock import patch
 import test_orchestrator as baseline
 
 orc = baseline.orc
-FIXTURE = Path(__file__).parent / "fixtures" / "opencode-v2.2.7-normalized-permissions.json"
+FIXTURE = Path(__file__).parent / "fixtures" / "opencode-v2.4.5-normalized-permissions.json"
 ROLES = ("explorer", "implementer", "reviewer")
 
 
@@ -30,7 +30,7 @@ def appended(role, action, resource, effect="allow"):
     return rules
 
 
-def genuine_v227(role):
+def genuine_normalized(role):
     with FIXTURE.open(encoding="utf-8") as handle:
         return copy.deepcopy(json.load(handle)["roles"][role])
 
@@ -41,13 +41,20 @@ class OverlapRejectionTests(unittest.TestCase):
             orc.validate_v2_effective_permissions(role, rules)
 
     def test_appended_allow_or_ask_that_defeats_a_deny_is_rejected(self):
-        cases = (
+        read_cases = (
             ("*", "*", "allow"),
             ("read", "*.env", "ask"),
             ("read", "*.env.*", "ask"),
             ("read", ".env.production", "ask"),
         )
+        implementer_cases = (
+            ("*", "*", "allow"),
+            ("shell", "git push *", "allow"),
+            ("shell", "git clean *", "ask"),
+            ("read", "*.env", "deny"),
+        )
         for role in ROLES:
+            cases = implementer_cases if role == "implementer" else read_cases
             for action, resource, effect in cases:
                 with self.subTest(role=role, action=action,
                                   resource=resource, effect=effect):
@@ -61,7 +68,9 @@ class OverlapRejectionTests(unittest.TestCase):
             ("private/*", "private/.env"),
             ("deep/unenumerated/tree/*", "deep/unenumerated/tree/.env.production"),
         )
-        for role in ROLES:
+        # The Implementer is deliberately allowed to read/edit a scoped .env,
+        # so this read-secret boundary applies to the read-only workers.
+        for role in ("explorer", "reviewer"):
             for resource, probe in cases:
                 with self.subTest(role=role, resource=resource):
                     rules = appended(role, "read", resource)
@@ -76,7 +85,7 @@ class OverlapRejectionTests(unittest.TestCase):
             "[a-z]*.env", "src/.*",
         )
         for resource in resources:
-            for role in ROLES:
+            for role in ("explorer", "reviewer"):
                 with self.subTest(role=role, resource=resource):
                     self.assert_rejected(role, appended(role, "read", resource))
         oversized = "a" * 900 + "*"
@@ -113,7 +122,6 @@ class OverlapRejectionTests(unittest.TestCase):
 
     def test_dangerous_shell_overlap_is_rejected_without_sample_commands(self):
         cases = (("git push --force*", "git push --force origin main"),
-                 ("docker * down *", "docker compose down -v"),
                  ("git reset*", "git reset --hard HEAD"))
         for resource, command in cases:
             with self.subTest(resource=resource):
@@ -139,9 +147,9 @@ class OverlapRejectionTests(unittest.TestCase):
 class CompatibilityTests(unittest.TestCase):
     def test_known_generated_and_hardened_profiles_are_accepted(self):
         for role in ROLES:
-            with self.subTest(role=role, case="v2.2.7"):
+            with self.subTest(role=role, case="2.4.5"):
                 self.assertTrue(orc.validate_v2_effective_permissions(
-                    role, genuine_v227(role)))
+                    role, genuine_normalized(role)))
             with self.subTest(role=role, case="generated"):
                 self.assertTrue(orc.validate_v2_effective_permissions(
                     role, profile(role)))
@@ -166,19 +174,26 @@ class DoctorProbeTests(unittest.TestCase):
             return orc.probe_opencode_config(Path("/tmp"), role, "v2")
 
     def test_doctor_accepts_only_safe_normalized_output(self):
-        unsafe_rules = (
+        read_unsafe = (
             {"action": "read", "resource": "src/*", "effect": "allow"},
             {"action": "read", "resource": "*.env", "effect": "ask"},
             {"action": "*", "resource": "*", "effect": "allow"},
         )
+        implementer_unsafe = (
+            {"action": "read", "resource": "*.env", "effect": "deny"},
+            {"action": "shell", "resource": "git push *", "effect": "allow"},
+            {"action": "*", "resource": "*", "effect": "allow"},
+        )
         for role in ROLES:
-            with self.subTest(role=role, case="v2.2.7"):
-                self.assertIs(self.probe(role, genuine_v227(role)), True)
+            with self.subTest(role=role, case="2.4.5"):
+                self.assertIs(self.probe(role, genuine_normalized(role)), True)
             with self.subTest(role=role, case="generated"):
                 self.assertIs(self.probe(role, profile(role)), True)
+            unsafe_rules = (implementer_unsafe if role == "implementer"
+                            else read_unsafe)
             for rule in unsafe_rules:
                 with self.subTest(role=role, rule=rule):
-                    unsafe = copy.deepcopy(genuine_v227(role))
+                    unsafe = copy.deepcopy(genuine_normalized(role))
                     unsafe.append(rule)
                     self.assertIs(self.probe(role, unsafe), False)
 
@@ -189,10 +204,10 @@ class DoctorProbeTests(unittest.TestCase):
                 ("empty", []),
                 ("bad-effect", [{"action": "read", "resource": "*",
                                  "effect": "maybe"}]),
-                ("unknown-action", genuine_v227(role) + [
+                ("unknown-action", genuine_normalized(role) + [
                     {"action": "future_tool", "resource": "*",
                      "effect": "allow"}]),
-                ("oversized", genuine_v227(role) + [
+                ("oversized", genuine_normalized(role) + [
                     {"action": "read", "resource": "a" * 900 + "*",
                      "effect": "allow"}]),
             )
@@ -202,7 +217,7 @@ class DoctorProbeTests(unittest.TestCase):
 
     def test_doctor_rejects_ambiguous_payloads_and_wrong_identity(self):
         role = "explorer"
-        good = genuine_v227(role)
+        good = genuine_normalized(role)
         duplicate = {
             "id": f"abdullah-{role}", "mode": "primary",
             "system": orc.role_text(role),

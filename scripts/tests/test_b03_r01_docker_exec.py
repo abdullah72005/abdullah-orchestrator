@@ -341,10 +341,14 @@ class RunAndReuseTests(b02.FakeDockerCase):
         self.assertIn("differs", orc._docker_evidence_problem(
             dict(unbound_execution, source_proof=finished), self.project))
 
-    def test_compose_run_rm_is_still_refused_before_spawn(self):
+    def test_compose_run_rm_is_adapted_before_spawn(self):
         self.write_state([])
-        with self.assertRaisesRegex(RuntimeError, "rm"):
-            self.prepare(["docker", "compose", "run", "--rm", "web", "pytest"])
+        proof, executed = self.prepare(
+            ["docker", "compose", "run", "--rm", "web", "pytest"])
+        self.assertNotIn("--rm", executed)
+        self.assertEqual(proof["launch_adaptation"]["removed"], ["--rm"])
+        self.assertEqual(proof["argv"],
+                         ["docker", "compose", "run", "--rm", "web", "pytest"])
 
 
 class GuardedSpawnBoundaryTests(unittest.TestCase):

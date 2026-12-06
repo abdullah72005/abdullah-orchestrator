@@ -286,8 +286,7 @@ class ComposeRunBindingTests(FakeDockerCase):
 
     def test_unattestable_run_options_are_refused_before_any_docker_probe(self):
         self.write_state([])
-        for option, pattern in (("--rm", "--rm"), ("--detach", "--detach"),
-                                ("-d", "--detach")):
+        for option, pattern in (("--detach", "--detach"), ("-d", "--detach")):
             with self.subTest(option=option):
                 self.log_path.unlink(missing_ok=True)
                 with self.assertRaisesRegex(RuntimeError, pattern):
@@ -296,6 +295,16 @@ class ComposeRunBindingTests(FakeDockerCase):
                 self.assertEqual(
                     self.probes(), [],
                     "the unverifiable recipe must stop before probing")
+
+    def test_rm_is_adapted_to_a_foreground_attestable_launch(self):
+        self.write_state([])
+        proof, executed = self.prepare(
+            ["docker", "compose", "run", "--rm", "web", "pytest"])
+        self.assertNotIn("--rm", executed)
+        self.assertEqual(proof["launch_adaptation"]["removed"], ["--rm"])
+        self.assertEqual(proof["execution"]["plan_argv"],
+                         ["docker", "compose", "run", "--rm", "web", "pytest"])
+        self.assertTrue(self.probes())
 
     def test_observation_uses_execution_binary_not_ambient_docker(self):
         self.write_state([])
@@ -470,13 +479,15 @@ class DockerAcceptanceBindingTests(FakeDockerCase):
 
 
 class RunChecksBeforeSpawnTests(unittest.TestCase):
-    """The live path refuses an unattestable recipe before the guarded spawn."""
+    """The live path passes the adapted, attestable argv to the guarded spawn."""
 
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
 
-    def test_compose_run_rm_is_refused_before_the_check_is_started(self):
+    def test_compose_run_rm_is_adapted_before_the_check_is_started(self):
         argv = ["docker", "compose", "run", "--rm", "web", "pytest"]
+        adapted = ["docker", "compose", "run", "--label",
+                   "abdullah.attempt=test", "web", "pytest"]
         self.state.update({
             "plan": {"contract_version": 2, "status": "complete",
                      "summary": "plan", "invariants": ["no edits"],
@@ -489,15 +500,42 @@ class RunChecksBeforeSpawnTests(unittest.TestCase):
             "plan_version": "plan-b02", "plan_revision": 1,
             "amendment_epoch": 0, "batch_index": 0})
         orc.save(self.rundir, self.state)
-        with patch.object(orc, "_spawn_guarded") as spawn:
-            with self.assertRaisesRegex(RuntimeError, "rm"):
-                orc.run_checks(self.rundir, self.state, shipped_config(),
-                               self.project,
-                               {"title": "docker", "checks": [argv]})
-            spawn.assert_not_called()
+
+        class FakeProc:
+            pid = os.getpid()
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        inspection = {"stopped": True, "survivors": [], "reasons": [],
+                      "liveness": {"alive": False}}
+        with patch.object(orc, "prepare_docker_check",
+                          return_value=({"kind": "compose-run",
+                                         "attested": True},
+                                        adapted)) as prepare, \
+                patch.object(orc, "_spawn_guarded",
+                             return_value=(FakeProc(), None)) as spawn, \
+                patch.object(orc, "_wait_launch", return_value=None), \
+                patch.object(orc, "process_identity",
+                             return_value={"pid": os.getpid(),
+                                           "pid_start": 1}), \
+                patch.object(orc, "finalize_docker_source",
+                             side_effect=lambda proof, project, **kwargs: {
+                                 **proof, "attested": True}), \
+                patch.object(orc, "inspect_execution", return_value=inspection):
+            evidence = orc.run_checks(self.rundir, self.state,
+                                      shipped_config(), self.project,
+                                      {"title": "docker", "checks": [argv]})
+        prepare.assert_called_once()
+        self.assertIn("--rm", prepare.call_args.args[1])
+        spawn.assert_called_once()
+        self.assertNotIn("--rm", spawn.call_args.args[0])
+        self.assertTrue(evidence["passed"], evidence)
         self.assertIsNone(self.state.get("active_check"))
-        self.assertFalse((self.rundir / "jobs").exists()
-                         and any((self.rundir / "jobs").glob("check-*")))
 
 
 if __name__ == "__main__":

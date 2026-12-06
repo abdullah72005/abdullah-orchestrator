@@ -1,6 +1,6 @@
 # Installation
 
-This guide installs the public `v1.3.4` release from a fresh clone. It verifies
+This guide installs the public `v1.3.5` release from a fresh clone. It verifies
 the installation without spending a model call, and shows how to upgrade, roll
 back and uninstall.
 
@@ -65,12 +65,12 @@ would move work to unexpected API billing.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.3.4          # the latest tagged release
+git checkout v1.3.5          # the latest tagged release
 python3 scripts/install_wsl.py --register-codex
 ```
 
-> **`v1.3.4` is the latest tagged release.**
-> Check out `v1.3.4` for a reproducible tagged install, or `main` for the latest
+> **`v1.3.5` is the latest tagged release.**
+> Check out `v1.3.5` for a reproducible tagged install, or `main` for the latest
 > state. Windows Codex Desktop acceptance is pending. Install the older
 > `v1.3.2`, `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0` tag only when you
 > specifically need that tagged release.
@@ -472,13 +472,13 @@ followed by a preflight. Your config and run state are separate and untouched.
 cd /path/to/abdullah-orchestrator
 git fetch --tags origin
 git status --short                 # stop if you have local changes you care about
-git checkout v1.3.4                # latest tagged release
+git checkout v1.3.5                # latest tagged release
 python3 -m unittest discover -s scripts/tests
 python3 scripts/orchestrator.py doctor --project /absolute/path/to/dev/repo
 ```
 
 Release tags are `v1.0.0`, `v1.2.2`, `v1.2.3`, `v1.2.4`, `v1.3`, `v1.3.1`,
-`v1.3.2` and `v1.3.4`. The [changelog](../CHANGELOG.md#134--2026-12-05) records
+`v1.3.2`, `v1.3.4` and `v1.3.5`. The [changelog](../CHANGELOG.md#135--2026-12-06) records
 the current release, its verification limits and earlier releases. `main` may be
 ahead of the latest tag as later documentation or fixes land.
 

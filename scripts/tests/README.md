@@ -7,9 +7,11 @@ and pull request with:
 python3 -m unittest discover -s scripts/tests -v
 ```
 
-The suite is hermetic: no live model, provider CLI or user state is touched.
+The suite is hermetic: no live model, authentication or user state is touched.
 Fixtures build temporary repositories and fake CLIs, so it can run on any
-Linux/WSL host. For the focused files here, run them directly with:
+Linux/WSL host. One optional v1.3.5 regression additionally runs the installed
+OpenCode binary's no-model `debug agents --standalone` probe in an isolated
+temporary HOME; it skips when the binary or the 2.4.5 version is absent. For the focused files here, run them directly with:
 
 ```bash
 PYTHONPATH=scripts:scripts/tests python3 -m unittest \
@@ -67,6 +69,7 @@ identity recovery and the combined-candidate lifecycle).
 
 | Module | Behavior asserted | Gate |
 |---|---|---|
+| `scripts/tests/test_v135_development_workflow.py` | ordinary command admission and malformed/hard-deny boundaries, Implementer `.env`/Docker capability, Docker `--rm` evidence adaptation, grouped executable/Docker preflight, verification-only batches, compatible OpenCode upgrades and empty-catalogue refresh, scoped `.env` staleness and serial fallback, and a local 2.4.5 no-model profile probe | deterministic |
 | `scripts/tests/test_v121_parallel_writers.py` (25 tests) | parallel writer preparation, exact integration, cancellation/resume, blocked or escalated lanes, integration identity, combined-candidate review/acceptance | deterministic |
 | `scripts/tests/test_parallel_test_runner.py` (34 tests) | discovery/selection, module boundaries, exact-once coverage, two-worker bounds, CPU/nice clamping, affinity probes, memory fallback, skip scoping, descendant containment, interrupt classification, fingerprinting and aggregation | deterministic |
 | `scripts/tests/test_structured_output_schemas.py` (21 tests) | every report/decision schema field, generated-schema agreement, fail-closed validation and legacy-shape refusal | deterministic |
