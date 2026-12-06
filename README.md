@@ -412,14 +412,17 @@ unconditional push/deploy/publish/network/destructive/production categories
 still fail closed. The Implementer may install dependencies, manage local
 Docker services, build or pull development images and read or edit a scoped
 project `.env`; helpers and the independent Reviewer remain read-only, and
-secret contents are excluded from copied review evidence. Operating-system
-package management and unrelated checkout changes remain outside project work. `docker compose run
---rm` is adapted to a foreground launch that preserves the approved argv and
-records what actually ran. Preflight runs again before implementation, checks
-executable/PATH and Docker prerequisites together, and the same run can verify
-an existing candidate without a zero-edit Implementer model call. A compatible
-in-place OpenCode upgrade at the same executable location is accepted
-automatically when the validated profile and exact
+secret contents are excluded from copied review evidence. Dotenv-derived values
+are redacted from exported logs/argv while raw artifacts stay restricted.
+Operating-system package management and unrelated checkout changes remain
+outside project work. `docker compose run --rm` is adapted to a foreground
+launch that preserves the approved argv, records what actually ran, and removes
+only the attested attempt container. Preflight runs again before implementation,
+checks executable/PATH and Docker prerequisites together, and the same run can
+verify an existing candidate without a zero-edit Implementer model call; its
+attestation is revalidated before checks. A compatible in-place OpenCode upgrade
+at the same executable location is accepted automatically only after a live
+effective-profile probe of the changed binary and when the exact
 provider/model/effort/billing/account bindings still match; material route
 changes still refuse.
 

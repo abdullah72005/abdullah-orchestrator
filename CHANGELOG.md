@@ -27,9 +27,24 @@ remain readable.
   Reviewer remain read-only; `.env` and other secret contents stay out of copied
   review evidence and user-facing status.
 - `docker compose run --rm` is adapted to a foreground launch that keeps the
-  one-off container long enough to attest it. The approved argv is recorded
-  unchanged, the executed argv is recorded with the adaptation, and the same
-  test semantics run.
+  one-off container long enough to attest it. Compose options are parsed
+  separately from the inner argv, so an inner `-d` is preserved while an actual
+  Compose detach request is refused before probing. After attestation the exact
+  supervisor-labelled one-off container is removed; interrupted checks clean up
+  by the unique attempt label, unrelated containers survive, and cleanup errors
+  are recorded precisely.
+- A `verification_only` attestation is revalidated immediately before checks.
+  A changed but still attestable candidate is reattested and recorded with its
+  previous hash; a different plan boundary or incomplete runtime manifest stops
+  with the actual drift. An ordinary correction clears the stale attestation.
+- Dotenv-derived values are redacted from exported review/status logs, argv and
+  projection JSON while raw logs and digests remain in restricted supervisor
+  evidence. Redacted projection logs carry their own hash, an explicit
+  limitation and preserved exit-code/execution binding.
+- Automatic OpenCode rebinding now requires a bounded live effective-profile
+  probe of the exact changed binary, bound to the role, dialect and project.
+  Failed or unavailable probes leave the old pin intact; unchanged executables
+  do not run an extra probe.
 - Plan preflight is reused immediately before implementation and reports
   executable/PATH and Docker prerequisites together. Local prerequisites are
   checked again at the point of use.

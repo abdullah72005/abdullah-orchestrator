@@ -513,10 +513,10 @@ class RunChecksBeforeSpawnTests(unittest.TestCase):
 
         inspection = {"stopped": True, "survivors": [], "reasons": [],
                       "liveness": {"alive": False}}
+        proof = {"kind": "compose-run", "attested": True,
+                 "launch_adaptation": {"removed": ["--rm"]}}
         with patch.object(orc, "prepare_docker_check",
-                          return_value=({"kind": "compose-run",
-                                         "attested": True},
-                                        adapted)) as prepare, \
+                          return_value=(proof, adapted)) as prepare, \
                 patch.object(orc, "_spawn_guarded",
                              return_value=(FakeProc(), None)) as spawn, \
                 patch.object(orc, "_wait_launch", return_value=None), \
@@ -526,6 +526,9 @@ class RunChecksBeforeSpawnTests(unittest.TestCase):
                 patch.object(orc, "finalize_docker_source",
                              side_effect=lambda proof, project, **kwargs: {
                                  **proof, "attested": True}), \
+                patch.object(orc, "cleanup_docker_check",
+                             return_value={"removed": True,
+                                           "error": None}) as cleanup, \
                 patch.object(orc, "inspect_execution", return_value=inspection):
             evidence = orc.run_checks(self.rundir, self.state,
                                       shipped_config(), self.project,
@@ -534,8 +537,102 @@ class RunChecksBeforeSpawnTests(unittest.TestCase):
         self.assertIn("--rm", prepare.call_args.args[1])
         spawn.assert_called_once()
         self.assertNotIn("--rm", spawn.call_args.args[0])
+        cleanup.assert_called_once()
+        self.assertTrue(evidence["cleanup"][0]["removed"])
         self.assertTrue(evidence["passed"], evidence)
         self.assertIsNone(self.state.get("active_check"))
+
+    def test_unsuccessful_check_still_cleans_up_the_attempt_container(self):
+        argv = ["docker", "compose", "run", "--rm", "web", "pytest"]
+        adapted = ["docker", "compose", "run", "--label",
+                   "abdullah.attempt=test", "web", "pytest"]
+        proof = {"kind": "compose-run", "attested": True,
+                 "launch_adaptation": {"removed": ["--rm"]}}
+        self.state.update({
+            "plan": {"contract_version": 2, "status": "complete",
+                     "summary": "plan", "invariants": ["no edits"],
+                     "batches": [{"title": "docker", "goal": "verify",
+                                  "acceptance": ["works"], "checks": [argv],
+                                  "risk": "ordinary"}],
+                     "blocker": "",
+                     "required_exploration": {"job_id": "",
+                                              "scope_satisfied": True}},
+            "plan_version": "plan-b02-failed", "plan_revision": 1,
+            "amendment_epoch": 0, "batch_index": 0})
+        orc.save(self.rundir, self.state)
+
+        class FakeProc:
+            pid = os.getpid()
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+        inspection = {"stopped": True, "survivors": [], "reasons": [],
+                      "liveness": {"alive": False}}
+        with patch.object(orc, "prepare_docker_check",
+                          return_value=(proof, adapted)), \
+                patch.object(orc, "_spawn_guarded",
+                             return_value=(FakeProc(), None)), \
+                patch.object(orc, "_wait_launch", return_value=None), \
+                patch.object(orc, "process_identity",
+                             return_value={"pid": os.getpid(),
+                                           "pid_start": 1}), \
+                patch.object(orc, "finalize_docker_source",
+                             side_effect=lambda proof, project, **kwargs: {
+                                 **proof, "attested": True}), \
+                patch.object(orc, "cleanup_docker_check",
+                             return_value={"removed": True,
+                                           "error": None}) as cleanup, \
+                patch.object(orc, "inspect_execution", return_value=inspection):
+            evidence = orc.run_checks(self.rundir, self.state,
+                                      shipped_config(), self.project,
+                                      {"title": "docker", "checks": [argv]})
+        cleanup.assert_called_once()
+        self.assertFalse(evidence["passed"])
+        self.assertEqual(evidence["commands"][0]["returncode"], 1)
+        self.assertTrue(evidence["cleanup"][0]["removed"])
+
+    def test_interrupted_check_cleans_up_its_attempt_container(self):
+        argv = ["docker", "compose", "run", "--rm", "web", "pytest"]
+        proof = {"kind": "compose-run", "attested": False,
+                 "attempt_id": "attempt-interrupted",
+                 "attempt_label": "abdullah.attempt=attempt-interrupted",
+                 "service": "web", "docker_bin": "docker", "docker_env": {},
+                 "probe_prefix": [],
+                 "launch_adaptation": {"removed": ["--rm"]},
+                 "execution_context": {
+                     "operation": "run", "attempt_id": "attempt-interrupted",
+                     "attempt_label": "abdullah.attempt=attempt-interrupted"}}
+        self.state.update({
+            "plan": {"contract_version": 2, "status": "complete",
+                     "summary": "plan", "invariants": ["no edits"],
+                     "batches": [{"title": "docker", "goal": "verify",
+                                  "acceptance": ["works"], "checks": [argv],
+                                  "risk": "ordinary"}],
+                     "blocker": "",
+                     "required_exploration": {"job_id": "",
+                                              "scope_satisfied": True}},
+            "plan_version": "plan-b02-interrupted", "plan_revision": 1,
+            "amendment_epoch": 0, "batch_index": 0})
+        orc.save(self.rundir, self.state)
+        with patch.object(orc, "prepare_docker_check",
+                          return_value=(proof, argv)), \
+                patch.object(orc, "_spawn_guarded",
+                             side_effect=RuntimeError("spawn interrupted")), \
+                patch.object(orc, "cleanup_docker_attempt",
+                             return_value={"attempted": True, "removed": True,
+                                           "error": None}) as cleanup:
+            with self.assertRaisesRegex(RuntimeError, "spawn interrupted"):
+                orc.run_checks(self.rundir, self.state, shipped_config(),
+                               self.project, {"title": "docker",
+                                              "checks": [argv]})
+        cleanup.assert_called_once()
+        saved = orc.read_json(self.rundir / "state.json")
+        self.assertTrue(saved["active_check"]["cleanup"]["removed"])
 
 
 if __name__ == "__main__":

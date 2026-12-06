@@ -236,13 +236,18 @@ development tools are admitted by default; malformed argv and unconditional
 push/deploy/publish/network/destructive/production categories still refuse. The
 Implementer may read/edit a scoped `.env` and manage local Docker/Compose
 services, while helpers and the independent Reviewer remain read-only and `.env`
-contents stay out of copied review evidence. `docker compose run --rm` is
-adapted to a foreground launch that records the approved and executed argv.
-Preflight runs again before implementation and reports executable/PATH and
-Docker prerequisites together; `verification_only` batches attest an existing
-candidate without a zero-edit Implementer call; and a compatible in-place
-OpenCode upgrade at the same executable location is accepted when the validated
-profile and exact provider/model/effort/billing/account bindings still match.
+contents stay out of copied review evidence and dotenv-derived values are
+redacted from exported logs/argv. `docker compose run --rm` is adapted to a
+foreground launch that records the approved and executed argv, preserves an
+inner `-d`, refuses a real Compose detach before probing, and removes only the
+exact attested attempt container; interrupted checks clean up by the unique
+attempt label. Preflight runs again before implementation and reports
+executable/PATH and Docker prerequisites together; `verification_only` batches
+reattest the candidate before checks and clear the attestation when an ordinary
+correction takes over; and a compatible in-place OpenCode upgrade at the same
+executable location is accepted only after a live effective-profile probe of the
+changed binary and when the exact provider/model/effort/billing/account bindings
+still match.
 
 Disposable fixtures in `test_v135_development_workflow.py` cover those paths,
 material route/account drift, empty-catalogue refresh, stale runtime inputs and
