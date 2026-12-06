@@ -148,8 +148,13 @@ tokens; a missing CLI or unsupported model/effort is a blocker, not a fallback.
   then non-hidden JSON alphabetically, including when the base file is absent).
   It rejects provider-managed host control
   (`CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`), endpoint/token/helper overrides,
-  model/fallback routing keys, malformed/non-object fragments and unreadable
-  files or directories before spawn. A local setting that explicitly sets
+  fallback and model-picker/available-model routing keys, malformed/non-object
+  fragments and unreadable files or directories before spawn. A user, project
+  or local `model`, `advisorModel` or `modelSettings` is only a warning: the
+  dispatched command passes explicit `--model`/`--effort`, which outranks those
+  scopes. The same keys remain refusals in managed settings and
+  `managed-settings.d` fragments, because managed policy outranks CLI
+  arguments. A local setting that explicitly sets
   `permissions.disableBypassPermissionsMode: "disable"` blocks an
   Architect/Implementer route before the stage because those roles request
   `bypassPermissions`; the refusal is typed and the supervisor never switches

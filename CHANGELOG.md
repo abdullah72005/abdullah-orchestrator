@@ -52,6 +52,11 @@ remain readable.
   and is journaled `helper_evidence_truncated`.
 - `doctor` adds a non-blocking advisory when the effective OpenCode config does
   not set `"autoupdate": false`; it never refuses a run.
+- Claude user, project and local `model`, `advisorModel` and `modelSettings`
+  preferences no longer refuse a `host: claude` Architect stage. Preflight
+  reports them as warnings because the explicit `--model`/`--effort` arguments
+  outrank those scopes; managed settings keep refusing them, and every other
+  billing/routing hazard is unchanged.
 - Architect diagnose/accept guidance tells the model not to re-verify checkout,
   candidate hashes and command-log digests the supervisor already verified, and
   planner guidance asks for one coherent observable behaviour per batch.

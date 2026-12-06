@@ -2178,11 +2178,15 @@ INERT_CLOUD_ENV = (
 CLAUDE_MANAGED_SETTINGS_FILES = (
     Path("/etc/claude-code/managed-settings.json"),
 )
+# Preferences only choose defaults for interactive/session use.  The dispatched
+# argv passes explicit --model/--effort, which outranks user/project/local
+# settings, so these keys warn there instead of refusing.  Managed policy
+# outranks CLI arguments, so the same keys remain hazards in managed scopes.
+CLAUDE_SETTINGS_PREFERENCE_KEYS = ("model", "advisorModel", "modelSettings")
 CLAUDE_SETTINGS_HAZARD_KEYS = (
     "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh",
-    "forceLoginMethod", "forceLoginOrgUUID", "model", "fallbackModel",
-    "modelOverrides", "modelPicker", "availableModels", "advisorModel",
-    "modelSettings",
+    "forceLoginMethod", "forceLoginOrgUUID", "fallbackModel",
+    "modelOverrides", "modelPicker", "availableModels",
 )
 CLAUDE_BIN_ENV = "ABDULLAH_CLAUDE_BIN"
 CLAUDE_BYPASS_DISABLE_KEY = "disableBypassPermissionsMode"
@@ -2344,10 +2348,14 @@ def _inspect_json_settings(path: Path):
         return None, f"unreadable settings ({exc.__class__.__name__})"
     if not isinstance(data, dict):
         return None, "settings must be a JSON object"
-    observed = {"hazards": [], "env_names": []}
+    observed = {"hazards": [], "preference_keys": [], "env_names": []}
     for key in CLAUDE_SETTINGS_HAZARD_KEYS:
         if key in data:
             observed["hazards"].append(key)
+    for key in CLAUDE_SETTINGS_PREFERENCE_KEYS:
+        if key in data:
+            observed["preference_keys"].append(key)
+    observed["preference_keys"].sort()
     env = data.get("env")
     if env is not None and not isinstance(env, dict):
         return None, "settings env must be an object"
@@ -2411,7 +2419,15 @@ def claude_billing_hazards(project=None):
             continue
         data, error = _inspect_json_settings(path)
         observed_entry["error"] = error
+        if data is not None and scope.startswith("managed"):
+            # Managed policy outranks the explicit CLI arguments, so model
+            # preferences are routing hazards there, not benign warnings.
+            data["hazards"] = sorted(set(data["hazards"]
+                                         + data["preference_keys"]))
+            data["preference_keys"] = []
         observed_entry["influential"] = data
+        observed_entry["preference_keys"] = (
+            list(data["preference_keys"]) if data else [])
         if error:
             reasons.append(f"{scope} Claude settings {error}: {path}")
         elif data and (data["hazards"] or data["env_names"]):
@@ -5925,6 +5941,16 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
                     claude_billing_hazards(project) if provider == "claude"
                     else codex_billing_hazards())
             result["observed"] = observed
+            if provider == "claude":
+                for entry in observed.get("settings", []):
+                    preferences = entry.get("preference_keys") or []
+                    if preferences:
+                        result["warnings"].append(
+                            f"{entry['scope']} Claude settings set model "
+                            "preferences ("
+                            + ", ".join(sorted(preferences))
+                            + "); the dispatched command passes explicit "
+                            "--model/--effort, so they do not change the route")
             if hazards:
                 result["reasons"].extend(hazards)
                 result["classification"] = "unprovable_subscription"
