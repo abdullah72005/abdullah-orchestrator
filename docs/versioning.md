@@ -68,8 +68,8 @@ schema ordering.
 | **`v1.3`** | **QA remediation: consent, retry budgets, custody, verification proof, transport and reporting** | Release tag and GitHub Release published |
 | `v1.3.1` | Migration route proof, controlling-turn continuity and long-running activity evidence | Public patch release |
 | `v1.3.2` | Reviewer-reset recovery, pre-dispatch evidence admission and identity-bound progress | Public patch release; Desktop acceptance pending |
-| `v1.3.5` | Ordinary-development command admission, Implementer `.env`/Docker workflows, grouped preflight, verification-only batches and compatible OpenCode upgrades | Public release; focused fixtures only, live host trials separate |
 | `v1.3.4` | v1.3.3 worker concurrency plus Claude setup health, isolation and recovery fixes | Public release; Claude CLI fixtures cover setup/isolation, interactive Claude and Desktop Code trials skipped |
+| `v1.3.5` | Ordinary-development command admission, Implementer `.env`/Docker workflows, grouped preflight, verification-only batches and compatible OpenCode upgrades | Public release; focused fixtures and fake Docker only, live host gates separate |
 | `v1.2.4` | Controlling-chat turn continuity and one current status projection | Previous release tag and GitHub Release published |
 | `v1.2.5` | Attempt-bound refusal recovery, continuation and saved route/fallback recovery | Published on `main`; not tagged |
 | `v1.2.3` | Bounded Reviewer handoffs and quiet-Implementer observation | Previous release tag and GitHub Release published |
@@ -96,6 +96,9 @@ provider/model/effort/billing/account bindings still match. Material route or
 account changes still require a reviewed refresh or migration. Batch reports now
 carry `verification_only`; when true, the supervisor attests the existing
 candidate and proceeds to verification without a zero-edit Implementer call.
+Only focused fixtures and fake Docker were used for this release. The live gates
+were not run: the Ikhtarli saved-run rebind (`20261205T203356-775e4a5a`), a real
+Docker daemon, and the installed copy and client settings.
 
 ## Migrating to 1.3.4
 

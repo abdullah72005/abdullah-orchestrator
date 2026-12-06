@@ -69,8 +69,15 @@ remain readable.
   grouped preflight prerequisites, verification-only batches, compatible
   OpenCode upgrades, material route drift, failed effective permissions, stale
   evidence and competing-owner boundaries.
-- Live Ikhtarli runs, installed copies, actual client settings and interactive
-  host trials remain out of this batch.
+- Known limitations (non-blocking): on the incomplete-dotenv-collection path,
+  `requirements.json` and non-check `batch.json` prose are exported without
+  redaction because only command surfaces fail closed; a single-dash Compose
+  option cluster with an attached value (for example `-wdev`) is conservatively
+  refused as detach, so use the separate form (`-w dev`); and the full default
+  discovery suite was not run to completion on the `/mnt/c` checkout.
+- Live gates not run: the Ikhtarli saved-run rebind
+  (`20261205T203356-775e4a5a`), a real Docker daemon, and the installed copy and
+  client settings. Only focused fixtures and fake Docker were used.
 
 ## [1.3.4] — 2026-12-05
 

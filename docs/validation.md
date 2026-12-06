@@ -251,10 +251,18 @@ still match.
 
 Disposable fixtures in `test_v135_development_workflow.py` cover those paths,
 material route/account drift, empty-catalogue refresh, stale runtime inputs and
-the serial-writer fallback. A local no-model probe checks the generated V2 rules
-against OpenCode 2.4.5 when that binary is installed. Live Ikhtarli runs,
-installed copies, actual client settings and interactive host trials remain out
-of this batch.
+the serial-writer fallback. Only focused fixtures and fake Docker were used; a
+local no-model probe checks the generated V2 rules against OpenCode 2.4.5 when
+that binary is installed. The live gates were not run: the Ikhtarli saved-run
+rebind (`20261205T203356-775e4a5a`), a real Docker daemon, and the installed copy
+and client settings.
+
+Known limitations from the final batch review remain non-blocking: the
+incomplete-dotenv-collection path exports `requirements.json` and non-check
+`batch.json` prose without redaction because only command surfaces fail closed; a
+single-dash Compose option cluster with an attached value (for example `-wdev`)
+is conservatively refused as detach; and the full default discovery suite was
+not run to completion on the `/mnt/c` checkout.
 
 ## 1d. v1.3.4 release
 

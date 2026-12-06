@@ -72,8 +72,8 @@ python3 scripts/install_wsl.py --register-codex
 > **`v1.3.5` is the latest tagged release.**
 > Check out `v1.3.5` for a reproducible tagged install, or `main` for the latest
 > state. Windows Codex Desktop acceptance is pending. Install the older
-> `v1.3.2`, `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0` tag only when you
-> specifically need that tagged release.
+> `v1.3.4`, `v1.3.2`, `v1.3`, `v1.2.4`, `v1.2.3`, `v1.2.2` or `v1.0.0` tag only
+> when you specifically need that tagged release.
 
 What the installer does, and does not do:
 
