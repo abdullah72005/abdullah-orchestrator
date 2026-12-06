@@ -29666,8 +29666,10 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                 child_key = retry_boundary_key(slot_state, lane=assignment)
                 child_boundary = _retry_boundary_for_key(slot_state, child_key) or {}
                 failures = [item for item in child_boundary.get("attempts", [])
-                            if item.get("failure_class") == "rate_limit"
-                            and item.get("budgeted") and item.get("stopped") is True
+                            if item.get("failure_class") in {"rate_limit", "quota"}
+                            and (item.get("budgeted")
+                                 or item.get("failure_class") == "quota")
+                            and item.get("stopped") is True
                             and item.get("source_intact") is True]
                 if not failures:
                     save(run_dir, state)
@@ -36793,8 +36795,9 @@ def _last_retry_failure(state, *, phase=None, batch_index=None, lane=None):
         state, phase=phase, batch_index=batch_index, lane=lane)
     if boundary is None:
         return None
-    failures = [item for item in boundary.get("attempts") or []
-                if item.get("budgeted")]
+    failures = [item for item in _streak_attempts(boundary)
+                if item.get("budgeted")
+                or item.get("failure_class") in {"quota", "network"}]
     return failures[-1] if failures else None
 
 

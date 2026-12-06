@@ -408,7 +408,10 @@ class RetryRecoveryTests(unittest.TestCase):
     def test_existing_correction_budget_is_not_reset(self):
         maximum = self.cfg["limits"]["max_corrections_per_batch"]
         self.state.update({"phase": "implement", "status": "running",
-                           "corrections": maximum})
+                           "corrections": maximum,
+                           # A prior automatic replan for this batch is spent;
+                           # the next exhaustion is the terminal one.
+                           "budget_replan_used": {"0": {"at": orc.now()}}})
         orc.save(self.rundir, self.state)
         state = self.reload()
         with patch.object(orc, "save"):
