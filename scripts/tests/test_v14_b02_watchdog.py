@@ -167,6 +167,24 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn("restarted owners will not be able to dispatch; "
                       "re-run install_wsl.py", output.getvalue())
 
+    def test_expected_cli_list_warns_for_each_missing_name(self):
+        def which(name, path=None):
+            return "/x/opencode" if name == "opencode" else None
+
+        output = io.StringIO()
+        with patch.dict(orc.os.environ,
+                        {"ABDULLAH_WATCHDOG_EXPECTED_CLIS":
+                         "opencode claude"}), \
+                patch.object(orc.shutil, "which", side_effect=which), \
+                patch.object(orc.sys, "stdout", output):
+            result = orc.watchdog(once=True)
+        self.assertEqual(result, 0)
+        lines = output.getvalue().splitlines()
+        warnings = [line for line in lines if line.startswith("watchdog: warning:")]
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("claude", warnings[0])
+        self.assertNotIn("opencode", warnings[0])
+
 
 if __name__ == "__main__":
     unittest.main()

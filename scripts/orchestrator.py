@@ -31892,13 +31892,18 @@ def watchdog(*, once=False, interval=WATCHDOG_DEFAULT_INTERVAL_SECONDS):
     loop only calls the existing ``_ensure_continuation_owner``; it never resets
     retry boundaries, approves anything or changes a run beyond ``attach``.
     """
-    missing = []
-    if shutil.which("opencode") is None:
-        missing.append("opencode")
-    if shutil.which("claude") is None and shutil.which("codex") is None:
-        missing.append("claude/codex")
-    if missing:
-        print("watchdog: warning: " + ", ".join(missing) + " not on PATH; "
+    expected = os.environ.get("ABDULLAH_WATCHDOG_EXPECTED_CLIS")
+    if expected is None:
+        missing = []
+        if shutil.which("opencode") is None:
+            missing.append("opencode")
+        if shutil.which("claude") is None and shutil.which("codex") is None:
+            missing.append("claude/codex")
+    else:
+        missing = [name for name in expected.split()
+                   if shutil.which(name) is None]
+    for name in missing:
+        print("watchdog: warning: " + name + " not on PATH; "
               "restarted owners will not be able to dispatch; re-run "
               "install_wsl.py", flush=True)
     DEFAULT_STATE.mkdir(parents=True, exist_ok=True)
