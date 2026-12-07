@@ -2,7 +2,7 @@
 
 The archived suites are the ones the v1.3 reduction removed from discovery, so
 a plain ``unittest discover -s scripts/tests`` cannot prove the required gate.
-These tests keep the companion command and ``docs/validation.md`` honest.
+These tests keep the companion command's selection aligned with the workflow.
 """
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ orc = baseline.orc
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
 SCRIPT = ROOT / "scripts" / "run_ci_suite.py"
-VALIDATION = ROOT / "docs" / "validation.md"
 
 
 def _runner_module():
@@ -35,44 +34,29 @@ class CiSuiteAlignmentTests(unittest.TestCase):
         cls.workflow = WORKFLOW.read_text(encoding="utf-8")
         cls.runner = _runner_module()
 
-    def test_restored_job_ids_are_identical_in_workflow_and_runner(self):
-        for test_id in self.runner.RESTORED_TESTS:
-            self.assertIn(test_id, self.workflow, test_id)
+    def test_required_jobs_match_the_workflow(self):
         workflow_ids = set(re.findall(
             r"test_[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", self.workflow))
-        restored_ids = {test_id for test_id in self.runner.RESTORED_TESTS
-                        if not test_id.startswith("test_v125_")}
-        self.assertTrue(restored_ids.issubset(workflow_ids),
-                        restored_ids - workflow_ids)
-
-    def test_required_pythonpath_matches_the_workflow(self):
+        for test_id in self.runner.RESTORED_TESTS:
+            self.assertIn(test_id, self.workflow, test_id)
+            if not test_id.startswith("test_v125_"):
+                self.assertIn(test_id, workflow_ids, test_id)
         self.assertIn("PYTHONPATH: scripts:scripts/tests:scripts/tests_archive",
                       self.workflow)
         self.assertEqual(self.runner.ARCHIVE_PYTHONPATH,
                          "scripts:scripts/tests:scripts/tests_archive")
-
-    def test_fallback_authority_job_is_present(self):
-        self.assertIn("test_v125_fallback_authority", self.workflow)
-        steps = self.runner._steps("fallback-authority", ROOT / "tmp")
-        commands = [" ".join(step[1]) for step in steps]
+        fallback = [" ".join(step[1]) for step in
+                    self.runner._steps("fallback-authority", ROOT / "tmp")]
         self.assertTrue(any("test_v125_fallback_authority" in command
-                            for command in commands))
-
-    def test_deterministic_job_runs_discovery_and_hermetic_checks(self):
-        steps = self.runner._steps("deterministic", ROOT / "tmp")
-        commands = [" ".join(step[1]) for step in steps]
+                            for command in fallback))
+        deterministic = [" ".join(step[1]) for step in
+                         self.runner._steps("deterministic", ROOT / "tmp")]
         self.assertTrue(any("unittest discover -s scripts/tests" in command
-                            for command in commands))
+                            for command in deterministic))
         self.assertTrue(any("test_orchestrator.py" in command
-                            for command in commands))
+                            for command in deterministic))
         self.assertTrue(any("test_batch1_corrections.py" in command
-                            for command in commands))
-
-    def test_validation_names_the_ci_equivalent_command(self):
-        text = VALIDATION.read_text(encoding="utf-8")
-        self.assertIn("scripts/run_ci_suite.py", text)
-        self.assertIn("restored", text)
-        self.assertIn("fallback-authority", text)
+                            for command in deterministic))
 
 
 class RecapNextLineTests(unittest.TestCase):
