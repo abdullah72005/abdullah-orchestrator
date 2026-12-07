@@ -549,7 +549,7 @@ python3 scripts/orchestrator.py doctor --project /absolute/path/to/dev/repo
 ```
 
 Release tags are `v1.0.0`, `v1.2.2`, `v1.2.3`, `v1.2.4`, `v1.3`, `v1.3.1`,
-`v1.3.2`, `v1.3.4`, `v1.3.5` and `v1.4.0`. The [changelog](../CHANGELOG.md#140--2026-12-06) records
+`v1.3.2`, `v1.3.4`, `v1.3.5` and `v1.4.0`. The [changelog](../CHANGELOG.md#140--2026-12-07) records
 the current release, its verification limits and earlier releases. `main` may be
 ahead of the latest tag as later documentation or fixes land.
 

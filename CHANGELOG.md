@@ -4,7 +4,7 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [1.4.0] — 2026-12-06
+## [1.4.0] — 2026-12-07
 
 **Release tag `v1.4.0`.** The public product version is `1.4.0`. Internal
 identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema `3`,
@@ -78,7 +78,7 @@ remain readable.
   probe were used. Live gates still open: the soak run on `host: claude`, the
   watchdog after `wsl --shutdown`, and real provider limit strings.
 
-
+## [1.3.5] — 2026-12-06
 
 **Release tag `v1.3.5`.** The public product version is `1.3.5`. Internal
 identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema `3`,
