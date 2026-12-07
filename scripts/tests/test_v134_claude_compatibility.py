@@ -460,6 +460,11 @@ class ClaudeLaunchAndPreflightTests(unittest.TestCase):
         self.claude_home.mkdir()
         self.store = self.claude_home / ".claude.json"
         self.settings = self.claude_home / "settings.json"
+        # Preflight must judge this fixture, not the operator's Claude session:
+        # drop ambient ANTHROPIC_*/CLAUDE_* keys for the duration of the test.
+        ambient = {key: os.environ.pop(key) for key in list(os.environ)
+                   if key.startswith(("ANTHROPIC_", "CLAUDE_"))}
+        self.addCleanup(os.environ.update, ambient)
         self.env = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.claude_home)}
         self.env.pop(orc.CLAUDE_BIN_ENV, None)
 
