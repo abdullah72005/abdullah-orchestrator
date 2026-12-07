@@ -42269,8 +42269,8 @@ def recap_run(run_id, detail="quick"):
         # first; the state warning and the action are never dropped.
         next_line = lines[-1]
         body = lines[:-1]
-        for prefix in ("Usage: ", "Writers: ", "Completed: ", "Decisions: ",
-                       "Permissions: ", "Last stage: "):
+        for prefix in ("Writers: ", "Completed: ", "Last stage: ",
+                       "Decisions: ", "Permissions: ", "Usage: "):
             if len(body) + 1 <= 12:
                 break
             for index, line in enumerate(body):

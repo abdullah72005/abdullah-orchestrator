@@ -80,6 +80,7 @@ class RecapNextLineTests(unittest.TestCase):
         recap = orc.recap_run("test-run00", detail="quick")
         self.assertIn("\nNext: ", "\n" + recap["text"])
         self.assertIn("\nRecovery: ", "\n" + recap["text"])
+        self.assertIn("\nUsage: ", "\n" + recap["text"])
         self.assertLessEqual(len(recap["text"].splitlines()), 12)
 
     def test_uncertain_quick_recap_keeps_next_and_recovery(self):
@@ -94,6 +95,7 @@ class RecapNextLineTests(unittest.TestCase):
         self.assertIn("\nNext: ", "\n" + recap["text"])
         self.assertIn("\nRecovery: ", "\n" + recap["text"])
         self.assertIn("State is uncertain", recap["text"])
+        self.assertIn("\nUsage: ", "\n" + recap["text"])
         self.assertLessEqual(len(recap["text"].splitlines()), 12)
 
 
