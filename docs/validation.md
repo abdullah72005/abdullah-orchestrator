@@ -45,11 +45,13 @@ the current interpreter, not the other matrix entries.
   The main opt-in module is the real-OpenCode introspection suite, which runs
   only when `ABDULLAH_OPENCODE_V2_BIN` is set; the remaining skip is
   platform-gated. `pytest` may show a different skip distribution.
-- **At `31d8a1c`** (2026-12-07, Python 3.10.12): 617 deterministic tests in
-  566.9 s plus one 0.3 s hermetic re-check, 14 restored-job test executions
-  (163 s plus a 9 s hermetic representative) and 5 fallback-authority test
-  executions (68 s plus a 9 s hermetic representative). The serial
-  CI-equivalent gate passed in 817.6 s (13.6 min) with 0 failures and 0 errors.
+- **At `3cbd040`** (2026-12-07, Python 3.10.12, `ANTHROPIC_BASE_URL` exported):
+  621 deterministic tests in 672.9 s (including the four restored
+  parallel-writer lifecycle tests) plus one 0.5 s hermetic re-check, 14
+  restored-job test executions (171 s plus an 11 s hermetic representative) and
+  5 fallback-authority test executions (75 s plus an 18 s hermetic
+  representative). The serial CI-equivalent gate passed in 951.1 s (15.9 min)
+  with 0 failures and 0 errors.
 - No model calls. A guard replaces `codex`, `claude`, and `opencode` with fakes
   and raises if a test tries to launch a real model CLI.
 - Tests are hermetic: exported `ABDULLAH_CONFIG`, `ABDULLAH_STATE_DIR`, and
@@ -294,11 +296,12 @@ Deterministic fixtures in `test_v14_b02_transport.py`,
 scenarios plus the owner-exception boundary), `test_v14_b04_ci_suite.py` (gate
 alignment and recap) plus the
 updated v1.2.2 reviewer-packet, v1.3.3 helper and v3.1 Antigravity fixtures
-cover the batch. The required gate was run at `31d8a1c` in a fresh clone on the
-Linux filesystem with `python3 scripts/run_ci_suite.py`: deterministic 568 s
-(617 discovery tests plus one representative hermetic re-check), restored 172 s
-(14 test executions) and fallback-authority 78 s (5 test executions), with
-0 failures and 0 errors in 818 s total.
+cover the batch. The required gate was run at `3cbd040` in a fresh clone on the
+Linux filesystem with `python3 scripts/run_ci_suite.py` and an ambient
+`ANTHROPIC_BASE_URL`: deterministic 673 s (621 discovery tests including the four
+restored parallel-writer lifecycle tests, plus one representative hermetic
+re-check), restored 182 s (14 test executions) and fallback-authority 94 s
+(5 test executions), with 0 failures and 0 errors in 951 s total.
 
 Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
 probe (234,320-byte prompt, sentinel returned) were used. The live gates still

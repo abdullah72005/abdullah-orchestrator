@@ -99,10 +99,12 @@ remain readable.
   Implementer, verification, inspection window, Reviewer and Architect decision,
   plus the owner-exception boundaries) drive the real owner and recover through
   `watchdog_tick()` or leave a visible stop. The CI-equivalent gate
-  (`python3 scripts/run_ci_suite.py`) passed at `31d8a1c` in a fresh
-  Linux-filesystem clone: 617 deterministic tests plus one representative
-  hermetic re-check, 14 restored-job test executions and 5 fallback-authority
-  test executions, with 0 failures and 0 errors in 818 s.
+  (`python3 scripts/run_ci_suite.py`) passed at `3cbd040` in a fresh
+  Linux-filesystem clone with an ambient `ANTHROPIC_BASE_URL` exported:
+  621 discovered tests (including the four restored parallel-writer lifecycle
+  tests) plus one representative hermetic re-check, 14 restored-job test
+  executions and 5 fallback-authority test executions, with 0 failures and
+  0 errors in 951 s.
 - Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
   probe were used. Live gates still open: the soak run on `host: claude`, the
   watchdog after `wsl --shutdown`, and real provider limit strings.
