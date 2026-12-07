@@ -7,9 +7,9 @@ These tests keep the companion command and ``docs/validation.md`` honest.
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 import re
 import unittest
+from pathlib import Path
 
 import test_orchestrator as baseline
 
