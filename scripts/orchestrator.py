@@ -24850,6 +24850,189 @@ def _source_observation(project):
             "source": _source_identity_view(snapshot)}
 
 
+def _checkout_lease_held_by_state(state):
+    """Return the active registry record when this exact run owns the checkout.
+
+    Automatic interrupted-writer adoption relies on the lease: no other run or
+    owner may have touched the checkout while the stopped attempt held it.
+    A legacy/absent/initializing/unreadable record is never treated as proof.
+    """
+    project = (state or {}).get("project")
+    lease = (state or {}).get("project_lease")
+    if not project or not isinstance(lease, dict) or not lease.get("checkout_key"):
+        return None
+    try:
+        identity = checkout_identity(Path(project))
+        observed = _checkout_lease_state(identity["key"])
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+    if lease.get("checkout_key") != identity["key"]:
+        return None
+    if observed.get("state") != "valid":
+        return None
+    record = observed.get("record")
+    if not isinstance(record, dict):
+        return None
+    if record.get("run_id") != state.get("id"):
+        return None
+    if record.get("status") != "active":
+        return None
+    if lease.get("lease_id") and record.get("lease_id") != lease.get("lease_id"):
+        return None
+    return record
+
+
+def _prove_missing_identity_stopped(folder, state, target, item, inspection):
+    """Prove a no-identity attempt stopped from the attempt record and markers.
+
+    Different boot: a recorded boot identity that differs from the current boot
+    proves the attempt stopped.  Same boot: the recorded owner must be gone and
+    the existing marker/token scan must find no surviving process.  The caller
+    must still never signal a process based on this proof.
+    """
+    if not _automatic_continuation_enabled(state):
+        return None
+    if inspection.get("survivors"):
+        return None
+    if inspection.get("liveness", {}).get("alive") is not False:
+        # ``no_process_identity`` is the only unproven reason this helper owns.
+        if inspection.get("liveness", {}).get("reason") != "no_process_identity":
+            return None
+    anchor = _active_attempt_anchor(folder) or {}
+    recorded_boot = (anchor.get("boot_id")
+                     or (item or {}).get("boot_id")
+                     or (inspection.get("identity") or {}).get("boot_id"))
+    current_boot = _boot_identity()
+    evidence = {"version": 1, "at": now(), "target": target,
+                "reason": "no_process_identity",
+                "attempt": anchor.get("attempt"),
+                "recorded_boot_id": recorded_boot,
+                "current_boot_id": current_boot,
+                "markers": [item.get("id")] if (item or {}).get("id") else [],
+                "survivors": [], "source": "automatic_owner"}
+    if recorded_boot and current_boot and recorded_boot != current_boot:
+        evidence["method"] = "boot_changed"
+        return evidence
+    owner_pid = anchor.get("owner_pid")
+    owner_start = anchor.get("owner_pid_start")
+    if not owner_pid:
+        return None
+    if _identity_alive({"pid": owner_pid, "pid_start": owner_start,
+                        "boot_id": recorded_boot}):
+        return None
+    evidence.update({"method": "owner_stopped_and_markers_absent",
+                     "owner_pid": owner_pid,
+                     "owner_pid_start": owner_start})
+    return evidence
+
+
+def _record_automatic_identity_reconciliation(folder, state, target, item,
+                                              proof):
+    record = {"action": "automatic_missing_identity_reconciliation",
+              "at": now(), "actor": "continuation_owner", "target": target,
+              "job": job_identity(item), "proof": proof,
+              "note": ("No launch identity existed; the attempt record, boot "
+                       "identity and marker scan proved the old execution "
+                       "stopped. No process was signalled.")}
+    path = (Path(folder) / "jobs"
+            / f"reconciliation-auto-missing-{uuid.uuid4().hex[:8]}.json")
+    atomic_json(path, record)
+    state.setdefault("reconciliations", []).append(record)
+    journal_event(folder, state, "automatic_missing_identity_reconciled",
+                  target=target, method=proof.get("method"),
+                  attempt=proof.get("attempt"), path=str(path))
+    return str(path)
+
+
+def _interrupted_writer_adoptable(state, job, *, inspection, proven, lane_targets):
+    """Return the adoption proof when a stopped Implementer may be continued.
+
+    Only an automatic owner, a proven-stopped implementer attempt with no
+    recorded error and no terminal artifact, a checkout still leased to this
+    run, no parallel-lane uncertainty and remaining transient budget qualify.
+    """
+    if not isinstance(job, dict):
+        return None
+    if job.get("role") != "implementer" or job.get("kind") != "implementer":
+        return None
+    if not proven or not isinstance(inspection, dict):
+        return None
+    if str(job.get("error") or "").strip():
+        return None
+    if job.get("source_mutation") or job.get("permission_blocked"):
+        return None
+    path = job.get("path")
+    if not path:
+        return None
+    jobdir = Path(path)
+    if (jobdir / "completion.json").exists() or (jobdir / "failure.json").exists():
+        return None
+    if lane_targets or _uncertain_parallel_lane_ids(state):
+        return None
+    lanes = ((state.get("parallel_writers") or {}).get("lanes") or {})
+    if any((lane or {}).get("status") in {"starting", "running"}
+           for lane in lanes.values()):
+        return None
+    lease_record = _checkout_lease_held_by_state(state)
+    if (not lease_record
+            or lease_record.get("run_id") != state.get("id")):
+        return None
+    key, boundary = _retry_boundary(state)
+    if not isinstance(boundary, dict):
+        return None
+    if boundary.get("exhausted"):
+        return None
+    failures = _recovery_transient_failures(state, boundary)
+    record = _automatic_recovery_record(state, key=key)
+    max_attempts = int(((record or {}).get("policy") or {}).get(
+        "max_attempts", AUTOMATIC_RECOVERY_MAX_ATTEMPTS))
+    if len(failures) + 1 >= max_attempts:
+        return None
+    return {"key": key, "boundary": boundary, "failures": failures,
+            "max_attempts": max_attempts}
+
+
+def _adopt_interrupted_writer(folder, state, job, *, proof, index):
+    """Adopt the current checkout as the retry base for a stopped writer."""
+    try:
+        observed = _source_observation(state["project"])
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        return None
+    entry = {"version": WRITER_SOURCE_BOUNDARY_VERSION,
+             "job_id": job.get("id"), "phase": "interrupted_adoption",
+             "batch_index": int(index),
+             "plan_version": state.get("plan_version"),
+             "plan_revision": state.get("plan_revision", 0),
+             "amendment_epoch": state.get("amendment_epoch", 0),
+             "signature": observed["signature"],
+             "source": observed["source"],
+             "checkout_sha256": observed["checkout_sha256"],
+             "recorded_at": now()}
+    previous = _attempt_boundary_for_job(state, job, index) or {}
+    state["source_boundary_conflict"] = None
+    state.setdefault("writer_source_boundaries", {})[str(index)] = entry
+    job["source_boundary"] = copy.deepcopy(entry)
+    state["interrupted_writer_adoption"] = {
+        "version": 1, "at": now(), "batch_index": int(index),
+        "job_id": job.get("id"),
+        "dispatch_identity": {
+            "job": job_identity(job),
+            "signature": previous.get("signature"),
+            "checkout_sha256": previous.get("checkout_sha256")},
+        "observed_identity": {
+            "signature": observed["signature"],
+            "checkout_sha256": observed["checkout_sha256"]},
+        "lease": (state.get("project_lease") or {}).get("lease_id"),
+    }
+    journal_event(folder, state, "interrupted_writer_adopted",
+                  job_id=job.get("id"), batch_index=int(index),
+                  attempt_dispatch=job_identity(job),
+                  attempt_signature=previous.get("signature"),
+                  observed_signature=observed["signature"],
+                  observed_checkout_sha256=observed["checkout_sha256"])
+    return entry
+
+
 def _record_source_boundary_conflict(state, job, index, boundary, observed,
                                      reason):
     """Keep an already-attested source authoritative; show both versions."""
@@ -30695,6 +30878,12 @@ def advance(run_dir, state, cfg, deadline=None):
                 "immediately with the exact question, evidence and unknowns instead of guessing."
             ),
         }
+        adoption = state.get("interrupted_writer_adoption")
+        if (isinstance(adoption, dict)
+                and int(adoption.get("batch_index", -1)) == int(batch_index)):
+            context["instruction"] += (
+                " A previous attempt of this batch was interrupted; the checkout "
+                "may contain its partial edits. Inspect them and continue the batch.")
         report = cached_job_report(run_dir, state, "implementer")
         recovered = None
         if report is None:
@@ -30726,6 +30915,9 @@ def advance(run_dir, state, cfg, deadline=None):
             job = state["completed_jobs"][-1]
         state["implementation"] = report
         state["implementation_job"] = job["id"]
+        # The interrupted-writer instruction is consumed by this one retried
+        # Implementer; a later crash records a fresh adoption if it recurs.
+        state.pop("interrupted_writer_adoption", None)
         consume_last(state)
         _record_stage_milestone(run_dir, state,
                                 f"implementer report received ({report.get('status')})",
@@ -30756,6 +30948,9 @@ def advance(run_dir, state, cfg, deadline=None):
             save(run_dir, state)
         ensure_routine_check_exceptions(state, cfg, project)
         evidence = run_checks(run_dir, state, cfg, project, batch, deadline=deadline)
+        # A completed supervisor run breaks the consecutive-interruption streak;
+        # the next crash starts a fresh bound rather than inheriting an old one.
+        state.pop("interrupted_verification_reruns", None)
         if not evidence["passed"]:
             if evidence.get("error") or not evidence.get("source_unchanged", True):
                 state["check_progress"] = None
@@ -32037,6 +32232,15 @@ def _automatic_owner_step(folder, state):
         return {"action": "stop"}
     if state.get("status") == "uncertain":
         return {"action": "reconcile"}
+    automatic_resume = state.get("automatic_resume")
+    if (isinstance(automatic_resume, dict)
+            and automatic_resume.get("batch_index") == state.get(
+                "batch_index", 0)):
+        # A proven-stopped pre-dispatch inspection or supervisor verification
+        # check did not consume a model budget.  Resume through the ordinary
+        # gated resume path so preflight, control and source checks still run.
+        return {"action": "resume", "reason": automatic_resume.get("reason"),
+                "resume": automatic_resume}
     wait_view = _automatic_recovery_view(state)
     if wait_view.get("state") in {"quota_exhausted", "network_exhausted"}:
         return {"action": "exhaust", "recovery": wait_view}
@@ -32081,6 +32285,42 @@ def serve(run_id):
                             "started.")}, ensure_ascii=False))
             return
         return _serve_owned(run_id)
+
+
+def _stop_owner_after_unexpected_error(run_dir, run_id, state, exc):
+    """Leave a visible blocked run when the continuation owner dies.
+
+    The run lock may be held by an observer or an operator action.  When it
+    cannot be acquired, the owner record and a best-effort journal row are still
+    written before the process exits; the watchdog's rule that a failed owner is
+    never restarted stays unchanged.
+    """
+    error = _safe_progress_text(str(exc), 400) or exc.__class__.__name__
+    reason = "Continuation owner stopped on an unexpected error: " + error
+    parked = False
+    try:
+        with exclusive(run_dir):
+            folder, current = load(run_id)
+            if current.get("status") not in FINAL_STATES:
+                pause_with(folder, current, reason, "blocked")
+                journal_event(folder, current, "owner_failed",
+                              error=error, source="owner")
+                state = current
+                parked = True
+    except RunLockContended:
+        pass
+    except (OSError, ValueError, RuntimeError):
+        pass
+    if not parked:
+        try:
+            journal_event(run_dir, state, "owner_failed", error=error,
+                          source="owner_lock_unavailable")
+        except (OSError, ValueError, RuntimeError):
+            pass
+    try:
+        _write_continuation_owner(run_dir, state, status="failed", error=error)
+    except (OSError, ValueError):
+        pass
 
 
 def _serve_owned(run_id):
@@ -32184,8 +32424,7 @@ def _serve_owned(run_id):
             except RunLockContended:
                 _owner_sleep(run_dir, state, 0.5)
             except Exception as exc:  # noqa: BLE001 - durable failure boundary
-                _write_continuation_owner(run_dir, state, status="failed",
-                                          error=str(exc))
+                _stop_owner_after_unexpected_error(run_dir, run_id, state, exc)
                 raise
             continue
         try:
@@ -32196,7 +32435,8 @@ def _serve_owned(run_id):
                 if _run_cancel_action(run_dir) in {"pause", "cancel"}:
                     continue
                 if step == "reconcile":
-                    modify_locked(run_dir, state, run_id, "reconcile")
+                    modify_locked(run_dir, state, run_id, "reconcile",
+                                  automatic=True)
                     continue
                 if step == "resume":
                     outcome = modify_locked(run_dir, state, run_id, "resume")
@@ -32270,8 +32510,7 @@ def _serve_owned(run_id):
             # Never duplicate the workflow: retry the same saved state shortly.
             _owner_sleep(run_dir, state, 0.5)
         except Exception as exc:  # noqa: BLE001 - durable failure boundary
-            _write_continuation_owner(run_dir, state, status="failed",
-                                      error=str(exc))
+            _stop_owner_after_unexpected_error(run_dir, run_id, state, exc)
             raise
 
 
@@ -35268,7 +35507,7 @@ def _approve_plan_transition_locked(folder, state, run_id, *,
 
 def modify_locked(folder, state, run_id, action, role=None, retry_verification=False,
                   launch_missing=False, evidence=None, authorization=None,
-                  consult_id=None, expected_confirmation=None):
+                  consult_id=None, expected_confirmation=None, automatic=False):
     if action == "approve-plan":
         return _approve_plan_transition_locked(
             folder, state, run_id, authorization=authorization,
@@ -35434,6 +35673,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                 "prerequisites": [], "boundary": control_binding}
         state["status"] = "running"
         state["pause_reason"] = None
+        state.pop("automatic_resume", None)
         save(folder, state)
         _resume_key, resume_attempt = _pending_retry_attempt(state)
         resume_session = state.get("retry_session") or {}
@@ -35460,6 +35700,10 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         # the action that the read-only status reports for a proven-stopped
         # target.  A live or unproven identity still fails closed.
         reconcile_target = (state.get("active_job") or state.get("active_check"))
+        reconcile_phase = state.get("phase")
+        reconciled_check = copy.deepcopy(state.get("active_check") or {})
+        inspections = {}
+        proven_by_attempt = {}
         if state["status"] != "uncertain" and not (
                 state["status"] == "running"
                 and (retry_verification or reconcile_target)):
@@ -35510,6 +35754,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             if not item:
                 continue
             inspection = inspect_execution(item, run_id=state.get("id"), include_run=True)
+            inspections[target] = inspection
             if inspection["survivors"]:
                 raise RuntimeError(
                     f"{target} has surviving marked process(es) "
@@ -35523,6 +35768,22 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                 if launch_missing and reason == "no_process_identity":
                     _record_launch_missing(folder, state, target, item, evidence,
                                            run_id=state.get("id"), include_run=True)
+                elif automatic and reason == "no_process_identity":
+                    proof = _prove_missing_identity_stopped(
+                        folder, state, target, item, inspection)
+                    if proof is None:
+                        raise RuntimeError(
+                            f"{target} execution identity is unproven ({_containment_detail(inspection)}); "
+                            "inspect it before reconciliation. If no launch record identity exists, use "
+                            "`orchestrator.py reconcile <run> --launch-missing --evidence '<inspection>'`.")
+                    _record_launch_missing(
+                        folder, state, target, item,
+                        "automatic proof: " + json.dumps(
+                            proof, sort_keys=True, ensure_ascii=False),
+                        run_id=state.get("id"), include_run=True)
+                    _record_automatic_identity_reconciliation(
+                        folder, state, target, item, proof)
+                    proven_by_attempt[target] = proof
                 elif reason == "pid_reused":
                     # A start-time mismatch proves the recorded process exited.
                     # The replacement is a different process and stays untouched;
@@ -35532,6 +35793,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                         reason="pid_reused",
                         evidence="recorded PID start time no longer matches; "
                                  "the replacement process is not owned and was not signalled")
+                    proven_by_attempt[target] = {"method": "pid_reused"}
                 else:
                     raise RuntimeError(
                         f"{target} execution identity is unproven ({_containment_detail(inspection)}); "
@@ -35586,11 +35848,28 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             # attested stopped source.  Preserve the attempt's exact boundary and
             # surface any later edit as a durable conflict with both versions.
             index = _attempt_batch_index(state, reconciled_job)
-            boundary = _attempt_boundary_for_job(state, reconciled_job, index)
-            if boundary is None:
-                boundary = _attempt_boundary_from_evidence(
-                    state, reconciled_job, index)
-            if boundary is None:
+            job_inspection = inspections.get("active_job") or {}
+            proven = bool(job_inspection.get("stopped")
+                          or proven_by_attempt.get("active_job"))
+            adoption = (_interrupted_writer_adoptable(
+                state, reconciled_job, inspection=job_inspection,
+                proven=proven, lane_targets=lane_targets)
+                if automatic else None)
+            if adoption is not None:
+                # The Implementer was killed mid-edit and its partial edits are
+                # the only continuation base.  The checkout lease still proves
+                # no other run/owner touched it, so adopt the observed checkout.
+                if _adopt_interrupted_writer(folder, state, reconciled_job,
+                                             proof=adoption,
+                                             index=index) is None:
+                    adoption = None
+            boundary = None
+            if adoption is None:
+                boundary = _attempt_boundary_for_job(state, reconciled_job, index)
+                if boundary is None:
+                    boundary = _attempt_boundary_from_evidence(
+                        state, reconciled_job, index)
+            if adoption is None and boundary is None:
                 try:
                     observed = _source_observation(state["project"])
                 except (OSError, RuntimeError, subprocess.SubprocessError,
@@ -35603,7 +35882,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                 journal_event(folder, state, "writer_source_boundary_conflict",
                               job_id=reconciled_job.get("id"),
                               batch_index=index, attested=False)
-            else:
+            elif adoption is None:
                 try:
                     observed = _source_observation(state["project"])
                 except (OSError, RuntimeError, subprocess.SubprocessError,
@@ -35724,6 +36003,50 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             state["check_progress"] = None
             state["corrections"] = max(0, state.get("corrections", 0) - 1)
             state["correction"] = ""
+        verification_bound_exhausted = False
+        if automatic and reconciled_check:
+            check_phase = reconcile_phase or state.get("phase")
+            candidate = reconciled_check.get("candidate_hash")
+            if reconciled_check.get("kind") == "opencode_inspection":
+                state["automatic_resume"] = {
+                    "version": 1, "at": now(), "batch_index": state.get(
+                        "batch_index", 0),
+                    "reason": "interrupted_inspection",
+                    "check_id": reconciled_check.get("id")}
+                journal_event(folder, state, "interrupted_inspection_resumable",
+                              check_id=reconciled_check.get("id"),
+                              batch_index=state.get("batch_index", 0))
+            elif check_phase == "verify":
+                reruns = state.get("interrupted_verification_reruns")
+                if (isinstance(reruns, dict)
+                        and reruns.get("batch_index") == state.get(
+                            "batch_index", 0)
+                        and reruns.get("candidate_hash") == candidate):
+                    count = int(reruns.get("count") or 0) + 1
+                else:
+                    count = 1
+                state["interrupted_verification_reruns"] = {
+                    "version": 1, "batch_index": state.get("batch_index", 0),
+                    "candidate_hash": candidate, "count": count,
+                    "updated_at": now()}
+                if count > 3:
+                    verification_bound_exhausted = True
+                    state["pause_reason"] = (
+                        "Supervisor verification was interrupted three times for "
+                        "this batch candidate; the run is blocked instead of "
+                        "restarting the same checks again.")
+                else:
+                    state["automatic_resume"] = {
+                        "version": 1, "at": now(),
+                        "batch_index": state.get("batch_index", 0),
+                        "reason": "interrupted_verification",
+                        "check_id": reconciled_check.get("id"),
+                        "candidate_hash": candidate, "count": count}
+                    journal_event(
+                        folder, state, "interrupted_verification_resumable",
+                        check_id=reconciled_check.get("id"),
+                        batch_index=state.get("batch_index", 0), count=count,
+                        bound=3)
         pending = state.get("permission_blocked") or state.get("parallel_blocked")
         # Derive the copy from the typed disposition and its real
         # prerequisites.  A proven-stopped transient Reviewer reset is an
@@ -35739,7 +36062,11 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                      or reconciled_job.get("permission_blocked")))
         disposition = decision_view(state)
         reason_code = disposition.get("reason_code")
-        if isinstance(pending, dict):
+        if verification_bound_exhausted:
+            # Keep the bound-specific reason written above; a generic
+            # reconcile message would hide why the run stopped.
+            pass
+        elif isinstance(pending, dict):
             state["pause_reason"] = (
                 "Reconciled the proven-stopped attempt; the pending scoped "
                 "authorization requirement is retained")
@@ -35764,7 +36091,10 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             state["pause_reason"] += (
                 "; proven-stopped lane(s) " + ", ".join(sorted(lane_targets))
                 + " will resume only unfinished work")
-        save(folder, state)
+        if verification_bound_exhausted:
+            pause_with(folder, state, state.get("pause_reason"), "blocked")
+        else:
+            save(folder, state)
         journal_event(folder, state, "reconciled", job=reconciled_job.get("id"),
                       retry_session=state.get("retry_session"),
                       lanes=lane_targets)
@@ -41934,7 +42264,7 @@ def recap_run(run_id, detail="quick"):
         if uncertain:
             lines.insert(1, "State is uncertain; this recap reflects persisted evidence only, not live worker state.")
         return {"ok": True, "run_id": run_id, "detail": detail, "current": not uncertain,
-                "text": "\n".join(lines[:12]), "next_action": current_action,
+                "text": "\n".join(lines), "next_action": current_action,
                 "artifacts": artifacts,
                 "facts": {"files": facts["files"], "verification": verification_text,
                           "remaining_batches": facts["remaining_batches"],
