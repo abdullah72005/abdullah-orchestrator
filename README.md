@@ -341,13 +341,20 @@ Detailed stage semantics are in [references/operation.md](references/operation.m
 
 ```bash
 python3 -m compileall -q scripts
-python3 -m unittest discover -s scripts/tests -v
+python3 scripts/run_ci_suite.py                  # the same three required jobs as CI
+python3 -m unittest discover -s scripts/tests -v # deterministic discovery only
 ```
 
-The deterministic suite is offline and makes no model calls: real host CLIs are
-replaced with fakes. It currently contains **600 tests** and runs on Python 3.10,
-3.12 and 3.13 in CI. Focused suites cover consent and retry budgets, process and
-checkout custody, positive verification recipes, source identity, bounded
+The suite is offline and makes no model calls: real host CLIs are replaced with
+fakes. `scripts/run_ci_suite.py` runs CI's three required jobs locally, which take
+about 15 minutes serially:
+- `deterministic`: about **620 tests**, on Python 3.10, 3.12 and 3.13 in CI
+- `restored`: the required archived integration cases
+- `fallback-authority`
+
+Crash fixtures kill the real continuation owner and its workers with `SIGKILL` at
+each stage, then recover through the watchdog. Focused suites cover consent and
+retry budgets, process and checkout custody, positive verification recipes, source identity, bounded
 transport, route semantics and MCP framing. A synthetic-provider fixture drives
 plan → implement → verify → review → correction → fresh review → acceptance.
 
@@ -415,7 +422,13 @@ and referenced brief files are copied into the run so the Architect reads the
 real document. Large OpenCode V2 prompts now travel on stdin instead of a
 single argv string, paid helper reports are truncated into labelled untrusted
 evidence instead of discarded, and a Windows Task Scheduler watchdog restarts
-dead continuation owners after sleep, reboot or `wsl --shutdown`. The dead
+dead continuation owners after sleep, reboot or `wsl --shutdown`.
+
+A crash at any stage (review, decision, supervisor verification, the
+pre-dispatch inspection, or an Implementer mid-edit) is reconciled and
+continued without a human step. An Implementer's partial edits are adopted only
+while the run still holds the checkout lease. An owner that cannot continue
+always leaves a visible `blocked` or `uncertain` stop with its reason. The dead
 `reject_shell_wrappers` option is removed, and `doctor` advises when OpenCode
 autoupdate is still enabled.
 
