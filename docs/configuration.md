@@ -18,16 +18,17 @@ final candidate or review, and supervisor checks run on the integrated candidate
 The Reviewer must provide coverage evidence for any missing helper slice before
 its review can advance.
 
-The `1.3.5` release keeps ordinary project commands and local development tools
-admitted by default. `verification.command_policy` still documents the legacy
-rejection flags and operator exceptions, but they are diagnostics rather than
-the permission gate: only malformed argv and unconditional
-push/deploy/publish/network/destructive/production categories refuse.
-Operating-system package managers and `sudo` remain outside ordinary project
-work. Interactive host trials for this batch were not run; the `1.3.4` and
-`1.3.3` host evidence
-remains historical and is not evidence of a new Desktop or Claude Code
-acceptance run.
+The `1.4.0` release makes ordinary project commands and local development tools
+admitted by default. `verification.command_policy` still accepts the legacy
+rejection flags for diagnostics and operator exceptions, but they are not the
+permission gate: only malformed argv and unconditional
+push/deploy/publish/network/destructive/production categories refuse. The dead
+`reject_shell_wrappers` option is removed from the shipped defaults; an older
+config that still contains it loads and ignores it. Operating-system package
+managers and `sudo` remain outside ordinary project
+work. Long unattended runs use the watchdog described in
+[installation](installation.md#keep-unattended-runs-alive-watchdog); it is a
+separate Windows scheduled task, not another approval or workflow layer.
 
 All model choices, limits, permissions, and verification policy live in one
 JSON file. This page documents every field, what is actually configurable, and
@@ -101,7 +102,8 @@ show individual keys to merge into your config, not standalone files.
     "require_per_run_consent": true
   },
   "limits": {
-    "max_corrections_per_batch": 10,
+    "max_corrections_per_batch": 7,
+    "max_quota_wait_hours": 48,
     "max_batches": 12,
     "max_worker_seconds": 14400,
     "max_architect_seconds": 14400,
@@ -146,8 +148,13 @@ tokens; a missing CLI or unsupported model/effort is a blocker, not a fallback.
   then non-hidden JSON alphabetically, including when the base file is absent).
   It rejects provider-managed host control
   (`CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`), endpoint/token/helper overrides,
-  model/fallback routing keys, malformed/non-object fragments and unreadable
-  files or directories before spawn. A local setting that explicitly sets
+  fallback and model-picker/available-model routing keys, malformed/non-object
+  fragments and unreadable files or directories before spawn. A user, project
+  or local `model`, `advisorModel` or `modelSettings` is only a warning: the
+  dispatched command passes explicit `--model`/`--effort`, which outranks those
+  scopes. The same keys remain refusals in managed settings and
+  `managed-settings.d` fragments, because managed policy outranks CLI
+  arguments. A local setting that explicitly sets
   `permissions.disableBypassPermissionsMode: "disable"` blocks an
   Architect/Implementer route before the stage because those roles request
   `bypassPermissions`; the refusal is typed and the supervisor never switches
@@ -657,7 +664,8 @@ tool.
 
 | Key | Meaning |
 |---|---|
-| `max_corrections_per_batch` | Bounded correction waves before escalation (shipped default `10`; the eleventh correction cannot start unless the limit is deliberately overridden) |
+| `max_corrections_per_batch` | Bounded correction waves before escalation (shipped default `7`; the eighth request triggers one automatic replan, and a second exhaustion pauses) |
+| `max_quota_wait_hours` | Cumulative provider usage/rate-limit waiting allowed in one recovery streak (optional, default `48`; after this the run pauses with a quota reason) |
 | `max_batches` | Maximum planned batches |
 | `max_worker_seconds` | Hard cap for one worker stage |
 | `max_architect_seconds` | Hard cap for one Architect call |
@@ -676,7 +684,7 @@ race the supervisor at the boundary.
 
 ### Carrying forward an existing correction limit
 
-The shipped example now defaults to ten correction waves. An existing
+The shipped example now defaults to seven correction waves. An existing
 configuration file is never rewritten in place. When the operator approves the
 candidate for installation, merge the candidate's `scripts/config.example.json`
 into the installed `~/.config/abdullah-orchestrator/config.json` or set only the
@@ -684,15 +692,31 @@ desired value explicitly:
 
 ```json
 "limits": {
-  "max_corrections_per_batch": 10
+  "max_corrections_per_batch": 7,
+  "max_quota_wait_hours": 48
 }
 ```
 
 Deliberate lower/higher overrides remain authoritative. The counter counts
 correction waves per batch; provider transport retries use their own ledger and
-never consume this limit. The eleventh correction request is refused before a
-new correction begins. This document describes the candidate only; installing
-it does not edit the live operator configuration.
+never consume this limit. Seven correction rounds may start. The eighth request
+runs one automatic diagnose → recovery replan (recorded as `budget_replan_used`,
+once per batch) with a fresh correction count; a second exhaustion pauses with
+the existing redesign/human-direction reason. Human plan approval, when
+configured, still gates the replanned plan.
+
+## Automatic recovery waits
+
+Automatic runs classify a dispatch failure before deciding what to do. `quota`
+(provider usage or rate limits) and fast `network` failures never consume the
+five-attempt transient budget. A quota wait honours a parsed reset time (an
+epoch suffix, `resets 5pm` / `resets 5pm (Area/City)`, `try again in …` or
+`retry-after`) and otherwise re-probes every 30 minutes. Cumulative quota waiting
+is capped by `max_quota_wait_hours`. Fast network failures back off from 30
+seconds to 15 minutes with a 24-hour cumulative cap. Every wait is stored as an
+absolute UTC `resume_not_before`, so a restart, `attach`, laptop suspend or
+reboot continues the same deadline. `status` and `recap` show the class, local
+deadline, reason and cumulative wait against the cap.
 
 ## Parallel writer permission and explicit skills
 

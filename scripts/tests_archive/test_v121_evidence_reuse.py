@@ -4,6 +4,13 @@ Real supervisor verification records are produced by ``run_checks``.  The
 reuse decision never trusts worker prose, a path outside the run directory or a
 record without a supervisor log digest.  Invocation counts come from a real
 check executable, so a skipped execution is observable rather than asserted.
+
+The v1.2.1 tamper cases originally expected an automatic rewind or fresh
+execution.  v3.1's AOR-01 acceptance-integrity invariant deliberately treats
+replaced record bytes or changed/missing run-local logs as a classified custody
+stop: the run cannot complete, and automatic final checks must not replace the
+evidence.  Those expectations are updated to the stronger current behavior in
+``test_v31_acceptance_integrity`` and ``test_v132_coordinator``.
 """
 from __future__ import annotations
 
@@ -121,7 +128,9 @@ class EvidenceReuseTests(unittest.TestCase):
         self.assertIsNone(self.state["verification"])
         self.assertEqual(self.invocations(counter), 1)
 
-    def test_tampered_command_log_forces_a_fresh_execution(self):
+    def test_tampered_command_log_blocks_before_a_fresh_execution(self):
+        # v3.1 AOR-01 deliberately treats a changed run-local log as a custody
+        # stop instead of auto-replacing it (see test_v31_acceptance_integrity).
         check, counter = self.counting_check("tampered-log")
         plan = self.plan([batch("one", [check])])
         self.prepare(plan)
@@ -130,14 +139,13 @@ class EvidenceReuseTests(unittest.TestCase):
         log.write_text(log.read_text() + "tampered\n")
         with self.accept_with() as strong:
             orc.advance(self.rundir, self.state, self.cfg)
-        strong.assert_called_once()
-        self.assertEqual(self.invocations(counter), 2)
-        self.assertEqual(self.state["final_acceptance"]["mode"], "executed")
-        # The formal batch record is also part of the Architect decision. Its
-        # changed log cannot be laundered by the fresh final repeat.
-        self.assertNotEqual(self.state["status"], "complete")
-        self.assertEqual(self.state["phase"], "verify")
-        self.assertIsNone(self.state["verification"])
+        strong.assert_not_called()
+        self.assertEqual(self.invocations(counter), 1)
+        self.assertEqual(self.state["status"], "blocked")
+        self.assertEqual(self.state["phase"], "accept")
+        self.assertIsNotNone(self.state["verification"])
+        self.assertEqual(self.state["verification_rejection"]["code"],
+                         "log_bytes_changed")
         self.assertIn("changed", self.state["pause_reason"])
 
     def test_repeat_requirement_forces_another_execution(self):
@@ -152,7 +160,9 @@ class EvidenceReuseTests(unittest.TestCase):
         self.assertTrue(any("repeat" in reason
                             for reason in self.state["final_acceptance"]["reasons"]))
 
-    def test_tampered_record_bytes_rewinds_to_verification(self):
+    def test_tampered_record_bytes_blocks_acceptance(self):
+        # v3.1 AOR-01 deliberately treats replaced record bytes as a custody
+        # stop instead of auto-replacing them (see test_v31_acceptance_integrity).
         check, counter = self.counting_check("record")
         plan = self.plan([batch("one", [check])])
         self.prepare(plan)
@@ -162,8 +172,11 @@ class EvidenceReuseTests(unittest.TestCase):
         with patch.object(orc, "strong_call") as strong:
             orc.advance(self.rundir, self.state, self.cfg)
         strong.assert_not_called()
-        self.assertEqual(self.state["phase"], "verify")
-        self.assertIsNone(self.state["verification"])
+        self.assertEqual(self.state["status"], "blocked")
+        self.assertEqual(self.state["phase"], "accept")
+        self.assertIsNotNone(self.state["verification"])
+        self.assertEqual(self.state["verification_rejection"]["code"],
+                         "record_bytes_changed")
         self.assertEqual(self.invocations(counter), 1)
 
     def test_correction_cycle_reuses_the_latest_verified_record(self):
@@ -247,15 +260,22 @@ class EvidenceReuseTests(unittest.TestCase):
 
         with patch.object(orc, "strong_call", side_effect=approve):
             orc.advance(self.rundir, self.state, self.cfg)
-        self.assertEqual(self.state["status"], "running")
-        self.assertEqual(self.state["phase"], "verify")
-        self.assertIsNone(self.state["verification"])
+        # v3.1 AOR-01 deliberately treats a log changed during the decision as
+        # a custody stop, not an automatic rewind (see
+        # test_v31_acceptance_integrity / test_v132_coordinator).
+        self.assertEqual(self.state["status"], "blocked")
+        self.assertEqual(self.state["phase"], "accept")
+        self.assertIsNotNone(self.state["verification"])
+        self.assertEqual(self.state["verification_rejection"]["code"],
+                         "log_bytes_changed")
         self.assertIn("changed", self.state["pause_reason"])
         self.assertEqual(self.invocations(counter), 1,
-                         "stale evidence was executed instead of rewound")
+                         "stale evidence was not executed")
         self.assertEqual(self.state["accepted_batches"], [])
 
-    def test_removed_log_is_detected_and_forces_one_fresh_execution(self):
+    def test_removed_log_blocks_before_a_fresh_execution(self):
+        # v3.1 AOR-01 deliberately treats a missing run-local log as a custody
+        # stop instead of auto-replacing it (see test_v31_acceptance_integrity).
         check, counter = self.counting_check("removed-log")
         plan = self.plan([batch("one", [check])])
         self.prepare(plan)
@@ -263,11 +283,12 @@ class EvidenceReuseTests(unittest.TestCase):
         Path(evidence["commands"][0]["log"]).unlink()
         with self.accept_with() as strong:
             orc.advance(self.rundir, self.state, self.cfg)
-        strong.assert_called_once()
-        self.assertEqual(self.invocations(counter), 2)
-        self.assertEqual(self.state["final_acceptance"]["mode"], "executed")
-        self.assertNotEqual(self.state["status"], "complete")
-        self.assertEqual(self.state["phase"], "verify")
+        strong.assert_not_called()
+        self.assertEqual(self.invocations(counter), 1)
+        self.assertEqual(self.state["status"], "blocked")
+        self.assertEqual(self.state["phase"], "accept")
+        self.assertEqual(self.state["verification_rejection"]["code"],
+                         "log_missing")
         self.assertIn("missing", self.state["pause_reason"])
 
     def test_changed_formal_log_is_refused_before_reviewer_admission(self):
@@ -304,10 +325,16 @@ class EvidenceReuseTests(unittest.TestCase):
 
         with patch.object(orc, "strong_call", side_effect=approve):
             orc.advance(self.rundir, self.state, self.cfg)
+        # v3.1 AOR-01 deliberately blocks on the tampered formal record after
+        # the repeat execution instead of rewinding (see
+        # test_v31_acceptance_integrity / test_v132_coordinator).
         self.assertEqual(self.invocations(counter), 2)
         self.assertEqual(self.state["final_acceptance"]["mode"], "executed")
         self.assertNotEqual(self.state["status"], "complete")
-        self.assertEqual(self.state["phase"], "verify")
+        self.assertEqual(self.state["status"], "blocked")
+        self.assertEqual(self.state["phase"], "accept")
+        self.assertEqual(self.state["verification_rejection"]["code"],
+                         "log_bytes_changed")
         self.assertIn("changed", self.state["pause_reason"])
 
     def test_derived_reuse_record_revalidates_its_original_records(self):

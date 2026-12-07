@@ -9,7 +9,9 @@ ABDULLAH_CONFIG; no real user file is read or written.
 from __future__ import annotations
 
 import json
+import io
 import os
+from contextlib import redirect_stdout
 from pathlib import Path
 import stat
 import subprocess
@@ -602,6 +604,32 @@ class InstallerBoundaryTests(_InstallerCase):
         self.assertIn("tool_timeout_sec = 18000", host)
         self.assertIn(str(self.abdullah_config), host)
         self.assertIn("Codex host settings:", result.stdout)
+        self.assertIn("Watchdog install command", result.stdout)
+        self.assertIn("install-watchdog.ps1", result.stdout)
+
+    def test_boundary_writes_a_minimal_watchdog_launcher(self):
+        for name in ("opencode", "agy", "docker", "git", "node"):
+            _write_executable(self.bin / name,
+                              "#!{python}\nraise SystemExit(0)\n")
+        result = self.run_install(
+            "--no-claude", env={"WSL_DISTRO_NAME": "Ubuntu-Test"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        launcher = self.abdullah_config.parent / "watchdog-launch.sh"
+        self.assertTrue(launcher.is_file())
+        self.assertEqual(_mode(launcher), 0o700)
+        text = launcher.read_text()
+        path_line = next(line for line in text.splitlines()
+                         if line.startswith("export PATH="))
+        self.assertIn(str(self.bin), path_line)
+        self.assertNotIn("/mnt/c", path_line)
+        self.assertIn("export ABDULLAH_CONFIG=", text)
+        self.assertIn(str(self.abdullah_config), text)
+        self.assertIn("export ABDULLAH_STATE_DIR=", text)
+        self.assertIn("exec " + str(Path(sys.executable).resolve()), text)
+        self.assertIn("watchdog --interval 600", text)
+        self.assertIn("watchdog.log", text)
+        self.assertIn('-Distro "Ubuntu-Test"', result.stdout)
+        self.assertIn('-LauncherPath "' + str(launcher) + '"', result.stdout)
 
     def test_boundary_rejects_short_timeout_before_any_registration(self):
         result = self.run_install("--register-codex", "--no-claude",
@@ -660,6 +688,91 @@ class InstallerBoundaryTests(_InstallerCase):
         self.assertEqual(
             settings["env"]["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"], "0")
         self.assertIn("Claude user MCP store:", result.stdout)
+
+
+class WatchdogLauncherPathTests(unittest.TestCase):
+    """R01/R02: pin the PATH hit, not a symlink target or a base directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.nvm_bin = self.root / "nvm" / "bin"
+        self.decoy = self.root / "decoy"
+        self.bin.mkdir(parents=True)
+        self.nvm_bin.mkdir(parents=True)
+        self.decoy.mkdir()
+
+        claude_target = self.root / "versions" / "2.1.337"
+        claude_target.parent.mkdir(parents=True)
+        self._exe(claude_target)
+        (self.bin / "claude").symlink_to(claude_target)
+
+        codex_target = (self.root / "nvm" / "lib" / "node_modules" / "@openai"
+                        / "codex" / "bin" / "codex.js")
+        codex_target.parent.mkdir(parents=True)
+        self._exe(codex_target)
+        (self.nvm_bin / "codex").symlink_to(
+            Path("../lib/node_modules/@openai/codex/bin/codex.js"))
+
+        self._exe(self.nvm_bin / "node")
+        self._exe(self.decoy / "node")
+        for name in ("opencode", "git"):
+            self._exe(self.bin / name)
+
+        self.env = {"PATH": os.pathsep.join([
+            str(self.bin), str(self.nvm_bin), str(self.decoy),
+            "/usr/bin", "/bin"])}
+        self.config = self.root / "config" / "config.json"
+        self.state = self.root / "state" / "runs"
+
+    def _exe(self, path):
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+
+    def _path_value(self, text):
+        line = next(item for item in text.splitlines()
+                    if item.startswith("export PATH="))
+        return line.split("=", 1)[1].strip("'")
+
+    def test_symlinks_and_user_node_resolve_through_the_generated_path(self):
+        launcher = install_wsl.write_watchdog_launcher(
+            config_path=self.config, state_dir=self.state, env=self.env)
+        text = launcher.read_text()
+        path_value = self._path_value(text)
+        parts = path_value.split(":")
+        self.assertEqual(parts[:2], [str(self.bin), str(self.nvm_bin)])
+        self.assertEqual(parts[-3:], ["/usr/local/bin", "/usr/bin", "/bin"])
+        self.assertNotIn(str(self.decoy), parts)
+        self.assertIn("ABDULLAH_WATCHDOG_EXPECTED_CLIS='opencode claude codex'",
+                      text)
+        for name in ("opencode", "claude", "codex", "node", "git"):
+            with self.subTest(name=name):
+                found = install_wsl.shutil.which(name, path=self.env["PATH"])
+                generated = install_wsl.shutil.which(name, path=path_value)
+                self.assertIsNotNone(generated, name)
+                self.assertEqual(os.path.realpath(generated),
+                                 os.path.realpath(found), name)
+
+    def test_self_check_warns_on_mismatch_and_still_writes(self):
+        launcher = install_wsl.watchdog_launcher_path(self.config)
+        real_which = install_wsl.shutil.which
+
+        def mismatched(name, path=None):
+            if path is not None and path != self.env["PATH"]:
+                return str(self.decoy / name)
+            return real_which(name, path=path)
+
+        output = io.StringIO()
+        with patch.object(install_wsl.shutil, "which",
+                          side_effect=mismatched), redirect_stdout(output):
+            written = install_wsl.write_watchdog_launcher(
+                config_path=self.config, state_dir=self.state, env=self.env)
+        self.assertEqual(written, launcher)
+        self.assertTrue(launcher.is_file())
+        self.assertIn("watchdog launcher warning:", output.getvalue())
+        self.assertIn("claude", output.getvalue())
 
 
 if __name__ == "__main__":

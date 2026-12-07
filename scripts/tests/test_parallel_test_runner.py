@@ -157,7 +157,9 @@ class LimitsAndCommandTests(unittest.TestCase):
         too_few = runner.resolve_limits(workers=2, cpu_budget=1)
         self.assertEqual(too_few["workers"], 1)
         self.assertTrue(too_few["serial_fallback"])
-        with patch.object(runner.shutil, "which", return_value=None):
+        with patch.object(runner.shutil, "which", return_value=None), \
+                patch.object(runner, "_available_memory_mb",
+                             return_value=8192):
             missing = runner.resolve_limits(workers=2, require_taskset=True)
         self.assertEqual(missing["workers"], 1)
         self.assertIn("taskset", missing["fallback_reason"])

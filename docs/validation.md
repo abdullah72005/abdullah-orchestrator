@@ -4,17 +4,54 @@ This page records what was actually exercised, what was found, and what remains
 unverified. It is intentionally specific so an independent reviewer can
 reproduce or challenge the claims.
 
-## 1. Deterministic test suite
+## 1. Deterministic test suite and the required gate
+
+A plain discovery run is only the first of CI's required jobs:
 
 ```bash
 python3 -m unittest discover -s scripts/tests
 ```
 
-- **870 tests**, 461–471 s per CI job (Python 3.10, 3.12 and 3.13), with
+The complete local equivalent of `.github/workflows/tests.yml` is:
+
+```bash
+python3 scripts/run_ci_suite.py
+```
+
+That command runs all **three required jobs**, not only discovery:
+
+- **`deterministic`** — `python3 -m unittest discover -s scripts/tests`, then
+  one representative hermetic re-check with exported `ABDULLAH_STATE_DIR`,
+  `ABDULLAH_CHECKOUT_REGISTRY` and `ABDULLAH_CONFIG` overrides.
+- **`restored`** — the archived module/class/method ids the v1.3 reduction
+  removed from discovery: `test_v121_combined_lifecycle.CombinedLifecycleTests`,
+  five representative `test_v121_evidence_reuse.EvidenceReuseTests` methods,
+  one `test_v124_controlling_chat.ControllingChatLifecycleTests` case, and the
+  named `test_interactive_recovery.InteractiveWorkflowTests` quiet/interrupted
+  cases, with `PYTHONPATH=scripts:scripts/tests:scripts/tests_archive`. One
+  representative case runs again under the exported overrides.
+- **`fallback-authority`** — four core
+  `test_v125_fallback_authority.FallbackAuthorityTests` cases, with one
+  representative case again under the exported overrides.
+
+The manual `archive` workflow job is not part of the required gate. The local
+companion command runs the jobs serially by default; `--parallel-jobs 3` mirrors
+CI's independent runners. It uses the current interpreter. CI still runs the
+matrix (Python 3.10, 3.12 and 3.13); a local gate proves the test selection and
+the current interpreter, not the other matrix entries.
+
+- **870 tests at base `7c050ee`**, 461–471 s per CI job (Python 3.10, 3.12 and 3.13), with
   opt-in/platform-gated skips: 7 on the maintainer host and 8 on GitHub runners.
   The main opt-in module is the real-OpenCode introspection suite, which runs
   only when `ABDULLAH_OPENCODE_V2_BIN` is set; the remaining skip is
   platform-gated. `pytest` may show a different skip distribution.
+- **At `3cbd040`** (2026-12-07, Python 3.10.12, `ANTHROPIC_BASE_URL` exported):
+  621 deterministic tests in 672.9 s (including the four restored
+  parallel-writer lifecycle tests) plus one 0.5 s hermetic re-check, 14
+  restored-job test executions (171 s plus an 11 s hermetic representative) and
+  5 fallback-authority test executions (75 s plus an 18 s hermetic
+  representative). The serial CI-equivalent gate passed in 951.1 s (15.9 min)
+  with 0 failures and 0 errors.
 - No model calls. A guard replaces `codex`, `claude`, and `opencode` with fakes
   and raises if a test tries to launch a real model CLI.
 - Tests are hermetic: exported `ABDULLAH_CONFIG`, `ABDULLAH_STATE_DIR`, and
@@ -89,7 +126,9 @@ required without making every pull request pay that cost. The module-by-module
 coverage map is
 [scripts/tests/README.md](../scripts/tests/README.md). The restored job is a
 serial runner in CI; the opt-in parallel helper is a developer diagnostic, not
-the gate.
+the gate. `python3 scripts/run_ci_suite.py` is the documented local gate and
+runs the three required jobs above; `test_v14_b04_ci_suite.py` keeps that
+command's restored ids and `PYTHONPATH` aligned with the workflow.
 
 On the tested revision `f26ce2c` (tree `991590311199020bbd361186a33915f7b1927a61`),
 Python 3.10.12 with a scrubbed PATH (no host `pytest`) ran the deterministic
@@ -228,7 +267,53 @@ foreground call, so **Windows desktop, in-app Stop and desktop fresh-thread
 recovery were not exercised and remain an open acceptance gate.** Supervisor
 verification success is reported separately from Desktop acceptance.
 
-## 1c. v1.3.5 release
+## 1c. v1.4.0 release
+
+The v1.4.0 release is the AFK-readiness batch. It adds typed recovery classes
+for quota, network, `worker_lost`, report ingestion and deterministic failures;
+quota waits honour parsed reset times up to `limits.max_quota_wait_hours` and
+network failures back off; the recovery budget is streak-scoped and durable
+waits survive suspend/reboot; a malformed report is repaired and re-asked once;
+the correction budget is 7 with one automatic diagnose → replan; referenced
+briefs are copied into the run; OpenCode V2 prompts travel on stdin; a Windows
+watchdog restarts dead owners; paid helper reports are truncated into labelled
+untrusted evidence; and the dead `reject_shell_wrappers` option is removed.
+
+The AFK-readiness closure adds crash survival at every stage. A proven-stopped
+pre-dispatch inspection or supervisor verification check resumes automatically
+(the verification re-run is bounded at three consecutive interruptions per
+candidate), an Implementer killed mid-edit continues on its partial edits when
+the checkout lease still proves no other run touched it, a missing process
+identity is proven stopped from the attempt record plus the marker scan, and an
+owner that dies before it can continue leaves a visible `blocked` (or
+`uncertain`, when an active attempt must still be reconciled) stop with an
+`owner_failed` journal row. The quick recap always keeps its `Next:` and
+`Recovery:` lines.
+
+Deterministic fixtures in `test_v14_b02_transport.py`,
+`test_v14_b02_watchdog.py`, `test_v14_b02_watchdog_scripts.py`,
+`test_v14_b02_config.py`, `test_v14_b04_crash_survival.py` (five SIGKILL crash
+scenarios plus the owner-exception boundary), `test_v14_b04_ci_suite.py` (gate
+alignment and recap) plus the
+updated v1.2.2 reviewer-packet, v1.3.3 helper and v3.1 Antigravity fixtures
+cover the batch. The required gate was run at `3cbd040` in a fresh clone on the
+Linux filesystem with `python3 scripts/run_ci_suite.py` and an ambient
+`ANTHROPIC_BASE_URL`: deterministic 673 s (621 discovery tests including the four
+restored parallel-writer lifecycle tests, plus one representative hermetic
+re-check), restored 182 s (14 test executions) and fallback-authority 94 s
+(5 test executions), with 0 failures and 0 errors in 951 s total.
+
+Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
+probe (234,320-byte prompt, sentinel returned) were used. The live gates still
+open are:
+
+- the soak run on `host: claude`;
+- the watchdog after `wsl --shutdown`, including that an active run's owner
+  restarts within 10 minutes;
+- real provider limit strings (quota reset text and exit codes);
+- a real Docker daemon and an installed-copy Task Scheduler registration.
+
+## 1d. v1.3.5 release
 
 The v1.3.5 release simplifies ordinary development: planned project commands,
 package managers, test runners, repository scripts, shell wrappers and local
@@ -264,7 +349,7 @@ single-dash Compose option cluster with an attached value (for example `-wdev`)
 is conservatively refused as detach; and the full default discovery suite was
 not run to completion on the `/mnt/c` checkout.
 
-## 1d. v1.3.4 release
+## 1e. v1.3.4 release
 
 The v1.3.4 release includes the v1.3.3 worker-concurrency changes and the
 Claude setup, health, executable-discovery, strict-MCP isolation and
@@ -276,7 +361,7 @@ Interactive Claude CLI and Desktop Code trials were skipped at the operator's
 request, so no live host compatibility, desktop progress/observer, cancellation
 or reattach claim is made from this release.
 
-## 1e. v1.3.2 coordinator candidate
+## 1f. v1.3.2 coordinator candidate
 
 The v1.3.2 candidate continues the interactive foreground workflow and keeps the
 supervisor protocol, state/config schema, report contract and evidence schema
@@ -880,7 +965,10 @@ Be explicit with reviewers and users:
 ## 7. Reproducing the checks
 
 ```bash
-# deterministic suite (offline)
+# CI-equivalent required gate (deterministic + restored + fallback, offline)
+python3 scripts/run_ci_suite.py
+
+# deterministic discovery only (offline)
 python3 -m unittest discover -s scripts/tests
 
 # compile check

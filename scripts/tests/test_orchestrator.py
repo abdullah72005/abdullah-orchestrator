@@ -460,12 +460,14 @@ class ControlTests(unittest.TestCase):
 
     def test_correction_escapes_after_bound(self):
         self.state["corrections"] = self.cfg["limits"]["max_corrections_per_batch"]
+        # The one automatic replan for this batch has already been used.
+        self.state["budget_replan_used"] = {"0": {"at": orc.now()}}
         orc.handle_repair(self.rundir, self.state, self.cfg, "still failing")
         self.assertEqual(self.state["status"], "blocked")
 
-    def test_ten_correction_waves_proceed_and_the_eleventh_does_not(self):
+    def test_seven_correction_waves_proceed_and_the_eighth_replans_once(self):
         maximum = self.cfg["limits"]["max_corrections_per_batch"]
-        self.assertEqual(maximum, 10)
+        self.assertEqual(maximum, 7)
         for wave in range(1, maximum + 1):
             state = self.state
             state.update({"corrections": wave - 1, "status": "running",
@@ -476,12 +478,22 @@ class ControlTests(unittest.TestCase):
             self.assertNotIn("exhausted", (state.get("pause_reason") or "").casefold())
             self.assertEqual(state["phase"],
                              "implement" if wave == 1 else "diagnose")
-        # The eleventh request reaches the bound and starts no correction.
+        # The eighth request exhausts the budget and starts one automatic replan.
         state = self.state
         state.update({"corrections": maximum, "status": "running",
                       "pause_reason": None, "phase": "accept"})
         with patch.object(orc, "save"):
-            orc.handle_repair(self.rundir, state, self.cfg, "fix eleven")
+            orc.handle_repair(self.rundir, state, self.cfg, "fix eight")
+        self.assertEqual(state["corrections"], 0)
+        self.assertEqual(state["phase"], "diagnose")
+        self.assertTrue(state["correction_replan"])
+        self.assertIn("0", state["budget_replan_used"])
+        self.assertNotEqual(state["status"], "blocked")
+        # A second exhaustion pauses with the existing terminal reason.
+        state.update({"corrections": maximum, "status": "running",
+                      "pause_reason": None, "phase": "accept"})
+        with patch.object(orc, "save"):
+            orc.handle_repair(self.rundir, state, self.cfg, "fix nine")
         self.assertEqual(state["corrections"], maximum + 1)
         self.assertEqual(state["status"], "blocked")
         self.assertIn("Correction budget exhausted", state["pause_reason"])

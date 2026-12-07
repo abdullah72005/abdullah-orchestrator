@@ -4,6 +4,111 @@ All notable changes to Abdullah Orchestrator are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] — 2026-12-07
+
+**Release tag `v1.4.0`.** The public product version is `1.4.0`. Internal
+identifiers are unchanged: supervisor protocol `3.1.0`, state/config schema `3`,
+worker report contract `2` and verification evidence `2`. Existing `1.3.5` runs
+remain readable.
+
+### Added
+
+- Typed recovery classes for quota, network, lost workers, report ingestion and
+  deterministic failures. Quota waits honour a parsed reset time (Claude
+  `resets …`/epoch text, Codex "try again in …") and otherwise re-probe on a
+  bounded interval, up to `limits.max_quota_wait_hours` (default 48). Fast
+  connection/DNS failures use a longer network backoff. Neither consumes the
+  transient attempt budget.
+- A streak-scoped recovery budget that resets after a successful attempt instead
+  of expiring six hours after the first hiccup, and durable waits that survive
+  laptop suspend and reboot.
+- `worker_lost`: an attempt proven stopped with no recorded error is classified
+  transient. A crash during a review, a decision, a supervisor verification
+  check, the pre-dispatch inspection, or an Implementer whose partial edits can
+  be adopted continues without an operator step. Anything else stops visibly.
+- Automatic report repair, then one same-session re-ask, before a malformed
+  report becomes a deterministic stop.
+- A correction budget of 7 with one automatic diagnose → replan before the
+  second exhaustion; the same candidate is never re-reviewed with an already
+  exhausted verdict.
+- Referenced brief files are copied into the run directory so the Architect
+  reads the real document instead of a paraphrase.
+- Crash survival at every stage of an automatic run. A proven-stopped
+  pre-dispatch inspection or supervisor verification check resumes without a
+  human step; interrupted verification re-runs are bounded at three consecutive
+  attempts per batch candidate and then stop `blocked` with the reason. An
+  Implementer killed mid-edit continues on top of its partial edits only when
+  the attempt is a proven-stopped `worker_lost` with no completion/failure
+  artifact and the run still holds the checkout lease; any other source
+  mismatch keeps the existing conflict and refusal. The journal records
+  `interrupted_writer_adopted`, the attempt and observed identities, and the
+  retried Implementer is told to inspect and continue the partial work.
+- A continuation owner that dies on an unexpected error now leaves a visible
+  `blocked` (or `uncertain`, when an active attempt must still be reconciled)
+  stop with the bounded reason and an `owner_failed` journal row instead of a
+  run that stays `running` forever.
+- `scripts/run_ci_suite.py`, a documented local command that runs the same
+  three required jobs as `.github/workflows/tests.yml` (deterministic
+  discovery, the required archived `scripts/tests_archive` modules and
+  fallback authority), including the hermetic re-checks and the workflow's
+  `PYTHONPATH`.
+- `orchestrator.py watchdog [--once] [--interval SECONDS]`, a long-running
+  process that restarts dead continuation owners of automatic, non-final runs.
+  It holds a single instance lock, journals each restart as
+  `owner_restarted_by_watchdog`, and never touches paused, blocked, final,
+  cancelled or manual runs. `scripts/windows/install-watchdog.ps1` and
+  `uninstall-watchdog.ps1` register or remove the per-user
+  `AbdullahOrchestratorWatchdog` task (logon plus every 10 minutes; no time
+  limit; run on battery; single instance).
+- OpenCode V2 prompts travel on **stdin**, so large briefs are no longer capped
+  by the 128 KiB single-argv limit. The context budget and its compaction still
+  apply; V1 keeps its verified positional transport.
+
+### Changed
+
+- The quick recap no longer truncates its final `Next: <action>` line (or the
+  preceding `Recovery:` line) in normal or uncertain states. This restores the
+  four `test_v125_fallback_authority` cases and the recap's single next step.
+- Helper dispatch instructions state a 6,000-character JSON report limit. A
+  helper report that still exceeds the bounded handoff is kept as a clearly
+  marked truncated projection of untrusted evidence instead of being discarded,
+  and is journaled `helper_evidence_truncated`.
+- `doctor` adds a non-blocking advisory when the effective OpenCode config does
+  not set `"autoupdate": false`; it never refuses a run.
+- Claude user, project and local `model`, `advisorModel` and `modelSettings`
+  preferences no longer refuse a `host: claude` Architect stage. Preflight
+  reports them as warnings because the explicit `--model`/`--effort` arguments
+  outrank those scopes; managed settings keep refusing them, and every other
+  billing/routing hazard is unchanged.
+- Architect diagnose/accept guidance tells the model not to re-verify checkout,
+  candidate hashes and command-log digests the supervisor already verified, and
+  planner guidance asks for one coherent observable behaviour per batch.
+
+### Removed
+
+- `verification.command_policy.reject_shell_wrappers`. It had no effect after
+  v1.3.5 admitted `bash -lc` regardless. Older configs that still contain it
+  load and ignore it.
+
+### Verified / unverified
+
+- Fixtures cover stdin byte-exact delivery above 200 KB, resume and report
+  re-ask on stdin, watchdog selection/journaling/single-instance behaviour, the
+  Windows task definition, truncated helper evidence, the removed option and
+  the doctor advisory. Crash fixtures (five SIGKILL scenarios for the
+  Implementer, verification, inspection window, Reviewer and Architect decision,
+  plus the owner-exception boundaries) drive the real owner and recover through
+  `watchdog_tick()` or leave a visible stop. The CI-equivalent gate
+  (`python3 scripts/run_ci_suite.py`) passed at `3cbd040` in a fresh
+  Linux-filesystem clone with an ambient `ANTHROPIC_BASE_URL` exported:
+  621 discovered tests (including the four restored parallel-writer lifecycle
+  tests) plus one representative hermetic re-check, 14 restored-job test
+  executions and 5 fallback-authority test executions, with 0 failures and
+  0 errors in 951 s.
+- Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
+  probe were used. Live gates still open: the soak run on `host: claude`, the
+  watchdog after `wsl --shutdown`, and real provider limit strings.
+
 ## [1.3.5] — 2026-12-06
 
 **Release tag `v1.3.5`.** The public product version is `1.3.5`. Internal
@@ -1351,7 +1456,8 @@ state schema `2`, config schema `2`, verification evidence `2`.
 - Added MIT license, contribution guide, security policy, changelog, CI, and
   issue/PR templates.
 
-[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.3.5...main
+[Unreleased]: https://github.com/abdullah72005/abdullah-orchestrator/compare/v1.4.0...main
+[1.4.0]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.4.0
 [1.3.5]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.5
 [1.3.4]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.4
 [1.3.2]: https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.2

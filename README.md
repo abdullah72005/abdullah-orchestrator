@@ -7,7 +7,7 @@
 <p align="center"><strong>Strong-model decisions. Cost-conscious execution. Independent verification. One controlling conversation.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.3.5"><img alt="Release v1.3.5" src="https://img.shields.io/badge/release-v1.3.5-2f6f4e"></a>
+  <a href="https://github.com/abdullah72005/abdullah-orchestrator/releases/tag/v1.4.0"><img alt="Release v1.4.0" src="https://img.shields.io/badge/release-v1.4.0-2f6f4e"></a>
   <a href="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/abdullah72005/abdullah-orchestrator/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab"></a>
   <a href="#requirements"><img alt="Runtime: standard library only" src="https://img.shields.io/badge/runtime-stdlib%20only-4b5563"></a>
@@ -155,7 +155,7 @@ permissions. It never launches inference.
 ```bash
 git clone https://github.com/abdullah72005/abdullah-orchestrator.git
 cd abdullah-orchestrator
-git checkout v1.3.5   # latest tagged release
+git checkout v1.4.0   # latest tagged release
 python3 scripts/install_wsl.py --register-codex
 ```
 
@@ -341,13 +341,20 @@ Detailed stage semantics are in [references/operation.md](references/operation.m
 
 ```bash
 python3 -m compileall -q scripts
-python3 -m unittest discover -s scripts/tests -v
+python3 scripts/run_ci_suite.py                  # the same three required jobs as CI
+python3 -m unittest discover -s scripts/tests -v # deterministic discovery only
 ```
 
-The deterministic suite is offline and makes no model calls: real host CLIs are
-replaced with fakes. It currently contains **600 tests** and runs on Python 3.10,
-3.12 and 3.13 in CI. Focused suites cover consent and retry budgets, process and
-checkout custody, positive verification recipes, source identity, bounded
+The suite is offline and makes no model calls: real host CLIs are replaced with
+fakes. `scripts/run_ci_suite.py` runs CI's three required jobs locally, which take
+about 15 minutes serially:
+- `deterministic`: about **620 tests**, on Python 3.10, 3.12 and 3.13 in CI
+- `restored`: the required archived integration cases
+- `fallback-authority`
+
+Crash fixtures kill the real continuation owner and its workers with `SIGKILL` at
+each stage, then recover through the watchdog. Focused suites cover consent and
+retry budgets, process and checkout custody, positive verification recipes, source identity, bounded
 transport, route semantics and MCP framing. A synthetic-provider fixture drives
 plan → implement → verify → review → correction → fresh review → acceptance.
 
@@ -405,31 +412,28 @@ Full threat model: [docs/security-model.md](docs/security-model.md). Reporting:
 
 ## Project status
 
-The `1.3.5` release simplifies ordinary development. Planned project commands
-are admitted by default (package managers, test runners, repository scripts,
-shell wrappers and local development tools) while malformed argv and
-unconditional push/deploy/publish/network/destructive/production categories
-still fail closed. The Implementer may install dependencies, manage local
-Docker services, build or pull development images and read or edit a scoped
-project `.env`; helpers and the independent Reviewer remain read-only, and
-secret contents are excluded from copied review evidence. Dotenv-derived values
-are redacted from exported logs/argv while raw artifacts stay restricted; when
-the bounded dotenv collection cannot be proven complete, exported logs, argv and
-the raw verification record are omitted with an explicit limitation.
-Operating-system package management and unrelated checkout changes remain
-outside project work. `docker compose run --rm` is adapted to a foreground
-launch that preserves the approved argv, records what actually ran, and removes
-only the attested attempt container. Preflight runs again before implementation,
-checks executable/PATH and Docker prerequisites together, and the same run can
-verify an existing candidate without a zero-edit Implementer model call; its
-attestation is revalidated before checks. A compatible in-place OpenCode upgrade
-at the same executable location is accepted automatically only after a live
-effective-profile probe of the changed binary and when the exact
-provider/model/effort/billing/account bindings still match; material route
-changes still refuse.
+The `1.4.0` release makes unattended runs practical. Recoverable provider,
+quota, network and lost-worker failures use typed recovery classes; quota waits
+honour parsed reset times up to a configurable bound, network drops back off,
+and a streak-scoped budget resets on success instead of expiring six hours after
+the first hiccup. A malformed worker report is repaired and re-asked once before
+it becomes deterministic, the correction budget is 7 with one automatic replan,
+and referenced brief files are copied into the run so the Architect reads the
+real document. Large OpenCode V2 prompts now travel on stdin instead of a
+single argv string, paid helper reports are truncated into labelled untrusted
+evidence instead of discarded, and a Windows Task Scheduler watchdog restarts
+dead continuation owners after sleep, reboot or `wsl --shutdown`.
+
+A crash at any stage (review, decision, supervisor verification, the
+pre-dispatch inspection, or an Implementer mid-edit) is reconciled and
+continued without a human step. An Implementer's partial edits are adopted only
+while the run still holds the checkout lease. An owner that cannot continue
+always leaves a visible `blocked` or `uncertain` stop with its reason. The dead
+`reject_shell_wrappers` option is removed, and `doctor` advises when OpenCode
+autoupdate is still enabled.
 
 > [!IMPORTANT]
-> **Public release v1.3.5.**
+> **Public release v1.4.0.**
 > Codex + OpenCode V2 is the primary route; end-to-end
 > execution and interrupted-run recovery are demonstrated. OpenCode V1 remains
 > experimental. Claude Code CLI in WSL has repository fixture coverage for
@@ -439,10 +443,12 @@ changes still refuse.
 >
 > Internal versions remain supervisor `3.1.0`, state/config schema `3`, worker
 > report contract `2` and verification evidence `2`. The public product version is
-> `1.3.5`. The coordinator is tested in Codex CLI with
+> `1.4.0`. The coordinator is tested in Codex CLI with
 > disposable workers. Windows Codex Desktop acceptance remains **NOT_ASSESSED**
 > for this release; live multi-hour workers, Docker and authenticated
-> Antigravity also remain unverified.
+> Antigravity also remain unverified. The live AFK gates are the soak run on
+> `host: claude`, the watchdog after `wsl --shutdown`, and real provider limit
+> strings; this release's tests used fixtures and one Architect transport probe.
 
 ## Contributing
 

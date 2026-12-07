@@ -815,6 +815,103 @@ def effective_config_path(config_path=None):
                 or Path.home() / ".config/abdullah-orchestrator/config.json")
 
 
+WATCHDOG_LAUNCHER_NAME = "watchdog-launch.sh"
+WATCHDOG_PATH_EXECUTABLES = ("opencode", "claude", "codex", "agy", "docker",
+                             "git", "node")
+WATCHDOG_BASE_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
+
+
+def watchdog_launcher_path(config_path=None):
+    """The generated launcher beside the effective user configuration."""
+    return (effective_config_path(config_path).expanduser().resolve().parent
+            / WATCHDOG_LAUNCHER_NAME)
+
+
+def _watchdog_executable(name, env):
+    """The exact PATH hit, without following a symlink to its target."""
+    return shutil.which(name, path=env.get("PATH"))
+
+
+def _watchdog_launcher_parts(python=None, skill=None, config_path=None,
+                             state_dir=None, env=None):
+    """Build launcher text plus the discovery/self-check plan."""
+    env = os.environ if env is None else env
+    python = str(Path(python or sys.executable).resolve())
+    skill = Path(skill or SKILL).resolve()
+    supervisor = str((skill / "scripts/orchestrator.py").resolve())
+    config_file = str(effective_config_path(config_path).expanduser().resolve())
+    state_root = str(Path(state_dir or os.environ.get(
+        "ABDULLAH_STATE_DIR",
+        Path.home() / ".local/state/abdullah-orchestrator/runs")).expanduser().resolve())
+    found = {}
+    tool_directories = []
+    for name in WATCHDOG_PATH_EXECUTABLES:
+        resolved = _watchdog_executable(name, env)
+        if not resolved:
+            continue
+        found[name] = resolved
+        directory = str(Path(resolved).parent)
+        # A base directory must stay last so a system node/claude/codex cannot
+        # shadow a user-installed one.
+        if directory in WATCHDOG_BASE_PATH or directory in tool_directories:
+            continue
+        tool_directories.append(directory)
+    directories = tool_directories + [
+        item for item in WATCHDOG_BASE_PATH if item not in tool_directories]
+    path_value = ":".join(dict.fromkeys(directories))
+    expected = [name for name in ("opencode", "claude", "codex")
+                if name in found]
+    log_file = str(Path(state_root).parent / "watchdog.log")
+    content = "\n".join([
+        "#!/bin/sh",
+        f"export PATH={shlex.quote(path_value)}",
+        f"export ABDULLAH_CONFIG={shlex.quote(config_file)}",
+        f"export ABDULLAH_STATE_DIR={shlex.quote(state_root)}",
+        "export ABDULLAH_WATCHDOG_EXPECTED_CLIS="
+        + shlex.quote(" ".join(expected)),
+        f"exec {shlex.quote(python)} {shlex.quote(supervisor)} "
+        f"watchdog --interval 600 >> {shlex.quote(log_file)} 2>&1",
+        "",
+    ])
+    return {"content": content, "path": path_value, "found": found,
+            "expected": expected}
+
+
+def watchdog_launcher_content(python=None, skill=None, config_path=None,
+                              state_dir=None, env=None):
+    """Build the minimal-environment launcher used by the Windows task.
+
+    Only the PATH directories in which the installer actually found each CLI
+    are pinned; symlinks are not followed to a target directory. Copying the
+    full login PATH would reintroduce /mnt/c Windows directories into a
+    non-interactive WSL shell, which is exactly what this bridge avoids.
+    """
+    return _watchdog_launcher_parts(
+        python=python, skill=skill, config_path=config_path,
+        state_dir=state_dir, env=env)["content"]
+
+
+def write_watchdog_launcher(python=None, skill=None, config_path=None,
+                            state_dir=None, env=None):
+    """Regenerate the launcher with private permissions and return its path."""
+    env = os.environ if env is None else env
+    parts = _watchdog_launcher_parts(
+        python=python, skill=skill, config_path=config_path,
+        state_dir=state_dir, env=env)
+    for name, found in parts["found"].items():
+        current = shutil.which(name, path=parts["path"])
+        if not current or (os.path.realpath(current)
+                           != os.path.realpath(found)):
+            print(f"watchdog launcher warning: {name} resolves to "
+                  f"{current or 'nothing'} under the generated PATH instead of "
+                  f"{found}; the launcher was still written.")
+    launcher = watchdog_launcher_path(config_path)
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(parts["content"], encoding="utf-8")
+    os.chmod(launcher, 0o700)
+    return launcher
+
+
 def configured_max_stage_seconds(config_path=None):
     """Largest whole-stage budget, from the user's config when it is readable.
 
@@ -2017,6 +2114,24 @@ def install(argv=None):
     print("  " + " ".join(shlex.quote(item) for item in manual_claude_command()))
     print("Next: check Go model and CLI with python3", SKILL / "scripts/orchestrator.py",
           "doctor --project /absolute/path/to/development/repo")
+    launcher = write_watchdog_launcher(config_path=cfg)
+    print("Watchdog launcher (regenerated on every install):", launcher)
+    distro = os.environ.get("WSL_DISTRO_NAME")
+    if distro:
+        windows_script = ("\\\\wsl.localhost\\" + distro
+                          + str(SKILL).replace("/", "\\")
+                          + "\\scripts\\windows\\install-watchdog.ps1")
+    else:
+        windows_script = str(SKILL / "scripts/windows/install-watchdog.ps1")
+    command = ('powershell.exe -ExecutionPolicy Bypass -File "'
+               + windows_script + '"')
+    if distro:
+        command += ' -Distro "' + distro + '"'
+    command += ' -LauncherPath "' + str(launcher) + '"'
+    print("Watchdog install command (run in Windows PowerShell; not run by this installer):")
+    print("  " + command)
+    print("Re-run this installer after a CLI moves (for example an nvm or Node "
+          "change) or after switching the checkout, so the launcher PATH is regenerated.")
     print("Open Codex with Luna medium, invoke $abdullah-orchestrator, and give it a goal.")
 
 

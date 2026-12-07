@@ -62,7 +62,7 @@ if role == "reviewer":
         if fd is not None:
             os.write(fd, b"one-shot provider reset\n")
             os.close(fd)
-            print("provider connection reset", flush=True)
+            print("provider exited unexpectedly", flush=True)
             sys.exit(1)
 
 if role == "implementer":

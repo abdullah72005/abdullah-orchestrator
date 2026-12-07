@@ -37,6 +37,7 @@ import threading
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent
@@ -141,7 +142,7 @@ CONFIG_SELECTION_PREFERENCE_PATHS = tuple(
 # Public product release.  Independent of the internal supervisor/protocol
 # version, state schema and worker report contract so that a public tag never
 # invalidates pinned configuration or saved runs.
-PRODUCT_VERSION = "1.3.5"
+PRODUCT_VERSION = "1.4.0"
 SUPERVISOR_VERSION = "3.1.0"
 STATE_SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 3
@@ -204,7 +205,6 @@ RUNTIME_INPUT_PATTERNS_HEURISTIC = (
 RUNTIME_INPUT_PATTERNS = RUNTIME_INPUT_PATTERNS_CORE + RUNTIME_INPUT_PATTERNS_HEURISTIC
 RUNTIME_DECLARATION = Path(".abdullah") / "runtime-inputs.json"
 COMMAND_POLICY_DEFAULTS = {
-    "reject_shell_wrappers": True,
     "reject_interpreter_strings": True,
     "reject_indirect_docker": True,
     "reject_arbitrary_scripts": True,
@@ -831,6 +831,16 @@ def _validated_config(cfg):
         raise ValueError("workers must be an object")
     if not isinstance(cfg.get("limits"), dict):
         raise ValueError("limits must be an object")
+    quota_wait = cfg["limits"].get("max_quota_wait_hours")
+    if quota_wait is not None:
+        if isinstance(quota_wait, bool) or not isinstance(quota_wait, numbers.Number):
+            raise ValueError("limits.max_quota_wait_hours must be a positive number")
+        try:
+            positive = math.isfinite(float(quota_wait)) and float(quota_wait) > 0
+        except (TypeError, ValueError, OverflowError):
+            positive = False
+        if not positive:
+            raise ValueError("limits.max_quota_wait_hours must be a positive number")
     grant_lock_wait_seconds(cfg)
     for role in ("explorer", "implementer", "reviewer"):
         if role not in workers:
@@ -2168,11 +2178,15 @@ INERT_CLOUD_ENV = (
 CLAUDE_MANAGED_SETTINGS_FILES = (
     Path("/etc/claude-code/managed-settings.json"),
 )
+# Preferences only choose defaults for interactive/session use.  The dispatched
+# argv passes explicit --model/--effort, which outranks user/project/local
+# settings, so these keys warn there instead of refusing.  Managed policy
+# outranks CLI arguments, so the same keys remain hazards in managed scopes.
+CLAUDE_SETTINGS_PREFERENCE_KEYS = ("model", "advisorModel", "modelSettings")
 CLAUDE_SETTINGS_HAZARD_KEYS = (
     "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh",
-    "forceLoginMethod", "forceLoginOrgUUID", "model", "fallbackModel",
-    "modelOverrides", "modelPicker", "availableModels", "advisorModel",
-    "modelSettings",
+    "forceLoginMethod", "forceLoginOrgUUID", "fallbackModel",
+    "modelOverrides", "modelPicker", "availableModels",
 )
 CLAUDE_BIN_ENV = "ABDULLAH_CLAUDE_BIN"
 CLAUDE_BYPASS_DISABLE_KEY = "disableBypassPermissionsMode"
@@ -2334,10 +2348,14 @@ def _inspect_json_settings(path: Path):
         return None, f"unreadable settings ({exc.__class__.__name__})"
     if not isinstance(data, dict):
         return None, "settings must be a JSON object"
-    observed = {"hazards": [], "env_names": []}
+    observed = {"hazards": [], "preference_keys": [], "env_names": []}
     for key in CLAUDE_SETTINGS_HAZARD_KEYS:
         if key in data:
             observed["hazards"].append(key)
+    for key in CLAUDE_SETTINGS_PREFERENCE_KEYS:
+        if key in data:
+            observed["preference_keys"].append(key)
+    observed["preference_keys"].sort()
     env = data.get("env")
     if env is not None and not isinstance(env, dict):
         return None, "settings env must be an object"
@@ -2401,7 +2419,15 @@ def claude_billing_hazards(project=None):
             continue
         data, error = _inspect_json_settings(path)
         observed_entry["error"] = error
+        if data is not None and scope.startswith("managed"):
+            # Managed policy outranks the explicit CLI arguments, so model
+            # preferences are routing hazards there, not benign warnings.
+            data["hazards"] = sorted(set(data["hazards"]
+                                         + data["preference_keys"]))
+            data["preference_keys"] = []
         observed_entry["influential"] = data
+        observed_entry["preference_keys"] = (
+            list(data["preference_keys"]) if data else [])
         if error:
             reasons.append(f"{scope} Claude settings {error}: {path}")
         elif data and (data["hazards"] or data["env_names"]):
@@ -5915,6 +5941,16 @@ def route_preflight(role, route, cfg=None, project=None, state=None, *,
                     claude_billing_hazards(project) if provider == "claude"
                     else codex_billing_hazards())
             result["observed"] = observed
+            if provider == "claude":
+                for entry in observed.get("settings", []):
+                    preferences = entry.get("preference_keys") or []
+                    if preferences:
+                        result["warnings"].append(
+                            f"{entry['scope']} Claude settings set model "
+                            "preferences ("
+                            + ", ".join(sorted(preferences))
+                            + "); the dispatched command passes explicit "
+                            "--model/--effort, so they do not change the route")
             if hazards:
                 result["reasons"].extend(hazards)
                 result["classification"] = "unprovable_subscription"
@@ -10099,6 +10135,359 @@ class ReportIngestionError(ValueError):
         super().__init__(f"{code}: {message}")
 
 
+# --- Typed dispatch failures -------------------------------------------------
+# The dispatch path raises one of these at the point a failure is recognized so
+# recovery never has to guess from message substrings.  Untyped exceptions keep
+# the narrow substring fallback in ``classify_dispatch_failure``.
+
+DISPATCH_FAILURE_CLASSES = frozenset({
+    "quota", "network", "transient", "worker_lost", "report_invalid",
+    "deterministic", "admission"})
+
+
+class DispatchFailure(RuntimeError):
+    """A dispatch failure that names its recovery class durably."""
+
+    failure_class = "transient"
+    reason_code = "dispatch_failure"
+    budgeted = True
+    outcome = "failed"
+
+    def __init__(self, message, *, failure_class=None, reason_code=None,
+                 budgeted=None, outcome=None, wait_until=None,
+                 wait_source=None, retry_after_seconds=None, session_id=None):
+        super().__init__(message)
+        if failure_class is not None:
+            self.failure_class = failure_class
+        if reason_code is not None:
+            self.reason_code = reason_code
+        if budgeted is not None:
+            self.budgeted = bool(budgeted)
+        if outcome is not None:
+            self.outcome = outcome
+        self.wait_until = wait_until
+        self.wait_source = wait_source
+        self.retry_after_seconds = retry_after_seconds
+        self.session_id = session_id
+
+
+class QuotaFailure(DispatchFailure):
+    failure_class = "quota"
+    reason_code = "provider_quota"
+    budgeted = False
+
+
+class NetworkFailure(DispatchFailure):
+    failure_class = "network"
+    reason_code = "network_error"
+    budgeted = False
+
+
+class TransientDispatchFailure(DispatchFailure):
+    failure_class = "transient"
+    reason_code = "transient_error"
+    budgeted = True
+
+
+class WorkerLostFailure(DispatchFailure):
+    failure_class = "worker_lost"
+    reason_code = "worker_lost"
+    budgeted = True
+
+
+class ReportInvalidFailure(DispatchFailure):
+    failure_class = "deterministic"
+    reason_code = "report_invalid"
+    budgeted = True
+
+
+class ContractVersionFailure(DispatchFailure):
+    """Retained for callers that raise the contract mismatch explicitly."""
+
+    failure_class = "deterministic"
+    reason_code = "contract_version_mismatch"
+    budgeted = True
+
+
+QUOTA_WAIT_MIN_SECONDS = 5 * 60
+QUOTA_WAIT_PROBE_SECONDS = 30 * 60
+QUOTA_WAIT_DEFAULT_MAX_HOURS = 48.0
+NETWORK_FAST_FAILURE_SECONDS = 120.0
+NETWORK_BACKOFF_BASE_SECONDS = 30.0
+NETWORK_BACKOFF_MAX_SECONDS = 15 * 60.0
+NETWORK_WAIT_MAX_SECONDS = 24 * 60 * 60.0
+QUOTA_EPOCH_SUFFIX_PAT = re.compile(r"\|\s*(\d{10,13})\b")
+QUOTA_RESET_CLOCK_PAT = re.compile(
+    r"\bresets?\s+(?:at\s+)?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*"
+    r"(?P<meridiem>am|pm)?(?:\s*\((?P<zone>[A-Za-z0-9_+\-/ ]+)\))?", re.I)
+RETRY_AFTER_PAT = re.compile(
+    r"\bretry[-_ ]?after[\"']?\s*[:=]?\s*(\d+(?:\.\d+)?)\b", re.I)
+TRY_AGAIN_IN_PAT = re.compile(
+    r"\btry again in\s+((?:\d+\s*(?:hours?|hrs?|minutes?|mins?|seconds?|secs?)\s*)+)",
+    re.I)
+DURATION_PART_PAT = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", re.I)
+QUOTA_LIMIT_WORDING_PAT = re.compile(
+    r"(?:hit\s+your\s+limit|usage[\s_-]?limit|rate[\s._-]?limit|"
+    r"quota[^\n]{0,24}(?:exceeded|exhausted)|try again in|"
+    r"insufficient[\s_-]?quota)", re.I)
+CLAUDE_LIMIT_HINT_PAT = re.compile(
+    r"\b(?:limit|quota|credit|credits|exhausted)\b", re.I)
+NETWORK_FAILURE_PAT = re.compile(
+    r"\b(?:ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ETIMEDOUT|"
+    r"EPIPE|EHOSTUNREACH|ENETUNREACH|Connection lost|connection reset|"
+    r"getaddrinfo|Temporary failure in name resolution|"
+    r"overloaded|service unavailable)\b", re.I)
+
+
+def _parse_duration_seconds(text):
+    total = 0.0
+    found = False
+    for amount, unit in DURATION_PART_PAT.findall(text or ""):
+        try:
+            value = float(amount)
+        except (TypeError, ValueError):
+            continue
+        normalized = unit.lower().rstrip("s")
+        if normalized in {"h", "hr", "hour"}:
+            value *= 3600
+        elif normalized in {"m", "min", "minute"}:
+            value *= 60
+        elif normalized in {"s", "sec", "second"}:
+            pass
+        else:
+            continue
+        total += value
+        found = True
+    return total if found else None
+
+
+def _quota_deadline_from_epoch(epoch, *, moment):
+    try:
+        value = float(epoch)
+    except (TypeError, ValueError):
+        return None
+    if value > 10 ** 12:
+        value /= 1000.0
+    try:
+        reset = dt.datetime.fromtimestamp(value, tz=dt.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return reset + dt.timedelta(seconds=60)
+
+
+def _quota_deadline_from_clock(text, *, moment, local_zone):
+    match = QUOTA_RESET_CLOCK_PAT.search(text or "")
+    if not match:
+        return None
+    try:
+        hour = int(match.group("hour"))
+        minute = int(match.group("minute") or 0)
+    except (TypeError, ValueError):
+        return None
+    meridiem = (match.group("meridiem") or "").lower()
+    if meridiem == "pm" and hour < 12:
+        hour += 12
+    elif meridiem == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    zone = local_zone
+    zone_name = (match.group("zone") or "").strip()
+    if zone_name:
+        try:
+            zone = ZoneInfo(zone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = local_zone
+    if zone is None:
+        return None
+    candidate = moment.astimezone(zone).replace(
+        hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate <= moment.astimezone(zone):
+        candidate += dt.timedelta(days=1)
+    return (candidate + dt.timedelta(seconds=60)).astimezone(dt.timezone.utc)
+
+
+def parse_provider_reset(text, *, now_moment=None, local_zone=None):
+    """Parse a provider reset expression into an absolute UTC deadline.
+
+    Returns ``(deadline_iso, source)`` or ``(None, None)``.  The exact wording is
+    never required: an unparseable limit still classifies as ``quota`` and uses
+    the 30-minute re-probe fallback in ``quota_wait_deadline``.
+    """
+    moment = _as_aware(now_moment or _clock_moment())
+    zone = local_zone
+    if zone is None:
+        zone = dt.datetime.now().astimezone().tzinfo
+    text = str(text or "")
+    match = QUOTA_EPOCH_SUFFIX_PAT.search(text)
+    if match:
+        deadline = _quota_deadline_from_epoch(match.group(1), moment=moment)
+        if deadline is not None:
+            return _timestamp_at(deadline), "epoch suffix"
+    seconds = None
+    match = RETRY_AFTER_PAT.search(text)
+    if match:
+        seconds = float(match.group(1))
+        source = "retry-after"
+    else:
+        match = TRY_AGAIN_IN_PAT.search(text)
+        if match:
+            seconds = _parse_duration_seconds(match.group(1))
+            source = "try again in"
+        else:
+            seconds = None
+    if seconds is not None:
+        deadline = moment + dt.timedelta(seconds=seconds + 60)
+        return _timestamp_at(deadline.astimezone(dt.timezone.utc)), source
+    deadline = _quota_deadline_from_clock(text, moment=moment, local_zone=zone)
+    if deadline is not None:
+        return _timestamp_at(deadline), "resets clock"
+    return None, None
+
+
+def quota_wait_deadline(text, *, cfg=None, now_moment=None):
+    """Absolute wait deadline for one quota failure, clamped to the cap."""
+    moment = _as_aware(now_moment or _clock_moment())
+    deadline, source = parse_provider_reset(text, now_moment=moment)
+    if deadline is None:
+        deadline = _timestamp_at(
+            moment + dt.timedelta(seconds=QUOTA_WAIT_PROBE_SECONDS))
+        source = "unparsed re-probe"
+    parsed = _as_aware(_clock_moment(deadline))
+    seconds = max(0.0, (parsed - moment).total_seconds())
+    cap = _quota_wait_cap_seconds(cfg)
+    seconds = max(QUOTA_WAIT_MIN_SECONDS, min(seconds, cap))
+    return _timestamp_at(
+        (moment + dt.timedelta(seconds=seconds)).astimezone(
+            dt.timezone.utc)), source
+
+
+def _quota_wait_cap_seconds(cfg=None):
+    limits = (cfg or {}).get("limits") if isinstance(cfg, dict) else None
+    value = (limits or {}).get("max_quota_wait_hours",
+                               QUOTA_WAIT_DEFAULT_MAX_HOURS)
+    try:
+        hours = float(value)
+    except (TypeError, ValueError):
+        hours = QUOTA_WAIT_DEFAULT_MAX_HOURS
+    if not math.isfinite(hours) or hours <= 0:
+        hours = QUOTA_WAIT_DEFAULT_MAX_HOURS
+    return hours * 3600.0
+
+
+def _claude_status_code(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, numbers.Number):
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(value, str):
+        match = re.search(r"\b(\d{3})\b", value)
+        if match:
+            try:
+                return int(match.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def claude_result_failure(data, *, cfg=None):
+    """Classify a Claude ``--output-format json`` result before extraction.
+
+    ``is_error``, ``api_error_status`` and the ``result`` text are read first:
+    a usage/rate limit must never become ``report_missing``, whatever the exit
+    code.  Returns a typed exception or ``None`` for a normal result.
+    """
+    if not isinstance(data, dict):
+        return None
+    status = _claude_status_code(data.get("api_error_status"))
+    result_text = data.get("result")
+    if isinstance(result_text, dict):
+        result_text = json.dumps(result_text, ensure_ascii=False)
+    elif not isinstance(result_text, str):
+        result_text = ""
+    error_text = "\n".join(str(data.get(key) or "") for key in
+                           ("subtype", "terminal_reason", "error", "errors"))
+    combined = "\n".join(part for part in (result_text, error_text) if part)
+    is_error = data.get("is_error") is True
+    # A successful result's prose is model output, not provider error text.  A
+    # report that merely discusses rate limiting or echoes a limit table must
+    # never be thrown away as a quota failure.
+    error_bearing = (is_error or status is not None
+                     or data.get("subtype") not in {None, "", "success"})
+    if status is not None and 500 <= status <= 599:
+        return NetworkFailure(
+            result_text or f"Claude reported HTTP {status}",
+            reason_code="provider_http_error",
+            session_id=data.get("session_id"))
+    limit = False
+    if error_bearing:
+        limit = bool(status == 429 or QUOTA_LIMIT_WORDING_PAT.search(combined)
+                     or RATE_LIMIT_PHRASE_PAT.search(combined)
+                     or QUOTA_EPOCH_SUFFIX_PAT.search(combined)
+                     or CLAUDE_LIMIT_HINT_PAT.search(combined))
+    if limit:
+        deadline, source = quota_wait_deadline(combined, cfg=cfg)
+        return QuotaFailure(
+            "rate_limited: " + (result_text or "Claude reported a usage/rate limit"),
+            wait_until=deadline, wait_source=source,
+            session_id=data.get("session_id"))
+    if error_bearing:
+        return TransientDispatchFailure(
+            result_text or "Claude reported an error result",
+            session_id=data.get("session_id"))
+    return None
+
+
+def classify_cli_failure(output, format_name=None, *, cfg=None,
+                         diagnostics=None):
+    """Typed quota/network classification for a nonzero provider exit.
+
+    Only the provider's own error channel is inspected.  Assistant text, model
+    prose and tool output are work product, not failure evidence: a report that
+    says "rate limit returns 429" must never be classified as a quota stop.
+    ``diagnostics`` is the separately captured stderr tail when available.
+    """
+    text = str(output or "")
+    diagnostic_text = str(diagnostics or "")
+    scoped = ""
+    if format_name == "claude":
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            failure = claude_result_failure(data, cfg=cfg)
+            if failure is not None:
+                return failure
+        scoped = "\n".join(_plain_diagnostic_lines(text))
+    elif format_name in {"jsonl", "opencode"}:
+        parts = []
+        collected = {}
+        for event in _opencode_events(text, collected):
+            error_event = _opencode_error_event([event])
+            if error_event:
+                parts.append(error_event["message"])
+        parts.extend(_plain_diagnostic_lines(text))
+        scoped = "\n".join(parts)
+    else:
+        scoped = "\n".join(_plain_diagnostic_lines(text))
+    scoped = "\n".join(part for part in (scoped, diagnostic_text) if part)
+    if not scoped:
+        return None
+    if QUOTA_LIMIT_WORDING_PAT.search(scoped) or RATE_LIMIT_PHRASE_PAT.search(scoped):
+        deadline, source = quota_wait_deadline(scoped, cfg=cfg)
+        return QuotaFailure(
+            "rate_limited: Provider reported a usage/rate limit",
+            wait_until=deadline, wait_source=source)
+    if NETWORK_FAILURE_PAT.search(scoped):
+        return NetworkFailure("Provider reported a network failure")
+    return None
+
+
 def _json_candidates(text):
     """Parsed JSON objects from one assistant message, with provenance.
 
@@ -12629,6 +13018,13 @@ def cli_command(host, role, route, prompt, path: Path, resume_session=None,
         else:
             env = opencode_env(
                 role, dialect, allow_free=bool(route.get("free_authorized")))
+        if dialect == "v2":
+            # The verified V2 headless contract reads the complete request from
+            # stdin (`opencode run --standalone ... < request`). Keeping the
+            # prompt out of argv removes the 128 KiB per-string exec ceiling.
+            return (cmd, env, "jsonl")
+        # V1 keeps the positional contract until stdin is proven on a V1
+        # executable; its argv prompt remains byte-bounded by the caller.
         return (cmd + [prompt], env, "jsonl")
     schema_kind = path.name.split("-")[0]
     if schema_kind in {"decision", "diagnose", "integration"}:
@@ -12672,11 +13068,15 @@ def cli_command(host, role, route, prompt, path: Path, resume_session=None,
         # Print mode reads the full UTF-8 request from stdin; the text is never
         # a positional argv element.  This is application-level isolation, not
         # an OS sandbox.
-        return (["claude", "-p", "--model", route["model"], "--effort", route["effort"],
-                 "--permission-mode", permission, "--output-format", "json",
-                 "--json-schema", json.dumps(schema(schema_kind)),
-                 "--mcp-config", str(mcp_config), "--strict-mcp-config"],
-                env, "claude")
+        command = ["claude", "-p", "--model", route["model"], "--effort", route["effort"],
+                   "--permission-mode", permission, "--output-format", "json",
+                   "--json-schema", json.dumps(schema(schema_kind)),
+                   "--mcp-config", str(mcp_config), "--strict-mcp-config"]
+        if resume_session:
+            # One report re-ask resumes the same model session (installed CLI
+            # supports --resume <session-id>).
+            command.extend(["--resume", resume_session])
+        return (command, env, "claude")
     if host == "antigravity":
         env = scrubbed_env()
         # Large prompts, including Arabic, travel as UTF-8 bytes on stdin.
@@ -12688,6 +13088,19 @@ def cli_command(host, role, route, prompt, path: Path, resume_session=None,
         command = antigravity_architect_command(route, resume_session=resume_session)
         return (command, env, "antigravity")
     raise ValueError("Unsupported strong host")
+
+
+def prompt_uses_stdin(output_format, cmd):
+    """True when the rendered request must be delivered on the child's stdin.
+
+    OpenCode V2 carries no prompt in argv; the empty or trailing-option command
+    is proof of the stdin transport. V1 keeps its positional prompt.
+    """
+    if output_format in {"codex", "claude", "antigravity"}:
+        return True
+    if output_format in {"jsonl", "opencode"}:
+        return "--standalone" in cmd
+    return False
 
 
 def _json_objects(raw):
@@ -13114,6 +13527,9 @@ def extract_opencode_report(raw, expected_session=None, kind=None,
             "the OpenCode stream contained no JSON event envelopes")
     provider_error = _opencode_error_event(events)
     if provider_error:
+        typed = classify_cli_failure(provider_error["message"], "jsonl")
+        if typed is not None:
+            raise typed
         raise ReportIngestionError(
             "provider_error", provider_error["message"],
             **{key: value for key, value in provider_error.items()
@@ -13361,22 +13777,69 @@ def extract_antigravity_report(raw, *, expected_session=None,
         "Antigravity returned no structured report matching the contract")
 
 
+def _resume_session_from_output(format_name, output):
+    """Best-effort session identity for one report re-ask."""
+    if format_name == "claude":
+        try:
+            data = json.loads(output or "")
+        except (TypeError, ValueError):
+            return None
+        if isinstance(data, dict) and isinstance(data.get("session_id"), str):
+            return data["session_id"]
+        return None
+    if format_name in {"jsonl", "opencode"}:
+        session = None
+        for line in str(output or "").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                found = _opencode_event_session(event)
+                if found:
+                    session = found
+        return session
+    return None
+
+
+def _report_reask_supported(format_name):
+    """Hosts whose installed CLI exposes a usable same-session resume."""
+    # Codex exposes ``exec resume <id>`` but the supervisor does not record a
+    # thread id for codex dispatches, so it has no usable resume here.
+    return format_name in {"jsonl", "opencode", "claude"}
+
+
 def extract_cli_report(format_name, out: str, path: Path, kind=None,
                        expected_session=None, require_terminal=False,
                        require_contract=False, diagnostics=None,
-                       repair_unescaped=False):
+                       repair_unescaped=False, cfg=None):
     if format_name == "codex":
         report_file = path / "last-message.json"
         if not report_file.exists():
+            typed = classify_cli_failure(out, "codex")
+            if typed is not None:
+                raise typed
             raise ReportIngestionError(
                 "missing_final_message", "Codex returned no final response")
-        return parse_json_object(report_file.read_text(encoding="utf-8")), None
+        text = report_file.read_text(encoding="utf-8")
+        try:
+            return parse_json_object(text), None
+        except ReportIngestionError:
+            # The final message is model output; only the CLI's own error
+            # diagnostics may supply a failure class here.
+            typed = classify_cli_failure(str(out or ""), "codex")
+            if typed is not None:
+                raise typed
+            raise
     if format_name == "antigravity":
         return extract_antigravity_report(
             out, expected_session=expected_session,
             require_terminal=require_terminal, diagnostics=diagnostics, kind=kind)
     if format_name == "claude":
         data = parse_json_object(out)
+        failure = claude_result_failure(data, cfg=cfg)
+        if failure is not None:
+            raise failure
         if isinstance(data.get("structured_output"), dict):
             return data["structured_output"], data.get("session_id")
         if isinstance(data.get("result"), str):
@@ -15100,7 +15563,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                skill_assignment=None, control_dir=None, assignment=None,
                grant_state_dir=None, grant_reservation_id=None,
                grant_attempt_id=None, expected_binding=None, access_mode=None,
-               grant_scope=None):
+               grant_scope=None, allow_report_reask=True,
+               prior_attempt=None, skip_retry_reservation=False):
     """Persist intent -> spawn -> observe; never replay a completed command.
 
     ``control_dir`` lets an isolated parallel-writer execution slot share the
@@ -15245,7 +15709,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         # A legacy saved run starts with one fresh, durable boundary rather than
         # escaping the budget entirely. Its historical attempts stay untouched.
         _retry_ledger(state)
-    if retry_enabled:
+    if retry_enabled and not skip_retry_reservation:
         retry_block = retry_boundary_exhausted(state)
         if retry_block:
             reason = retry_block.get("reason_code")
@@ -15582,9 +16046,14 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 request_context["skills"] = skill_payload
     # A positional argv transport is byte-limited, not character-limited. Bound
     # the rendered packet up front so a large-but-character-valid review cannot
-    # reach the exec boundary and be refused after preparation.
+    # reach the exec boundary and be refused after preparation. OpenCode V2
+    # reads the prompt from stdin, so only the context budget applies there.
+    opencode_stdin = (
+        route["provider"] == "opencode"
+        and (((launch or {}).get("context") or {}).get("dialect") == "v2"))
     transport_byte_limit = None
-    if request_context is not None and route["provider"] == "opencode":
+    if (request_context is not None and route["provider"] == "opencode"
+            and not opencode_stdin):
         transport_byte_limit = max(4096, _arg_string_limit() - 1024)
 
     def assemble_prompt(byte_limit):
@@ -15774,7 +16243,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             raise RuntimeError(
                 "Dispatch not attempted (review packet): " + packet_problem)
     transport_problem = transport_space_error(
-        cmd, env, prompt=(prompt if output_format == "jsonl" else None),
+        cmd, env, prompt=(prompt if output_format == "jsonl"
+                          and not prompt_uses_stdin(output_format, cmd) else None),
         lease_fds=2)
     compaction_error = None
     compaction_executable_problem = None
@@ -15812,7 +16282,9 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 env["ABDULLAH_PARENT_JOB"] = job_id
                 env["ABDULLAH_STAGE"] = kind
         transport_problem = transport_space_error(
-            cmd, env, prompt=(prompt if output_format == "jsonl" else None),
+            cmd, env, prompt=(prompt if output_format == "jsonl"
+                              and not prompt_uses_stdin(output_format, cmd)
+                              else None),
             lease_fds=2)
     if compaction_executable_problem:
         if reservation is not None:
@@ -15886,8 +16358,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         raise RuntimeError(
             "Dispatch not attempted: " + binding_problem
             + f" (diagnostic: {rejection_path})")
-    retry_attempt = None
-    if retry_enabled:
+    retry_attempt = prior_attempt if skip_retry_reservation else None
+    if retry_enabled and not skip_retry_reservation:
         # A Stop published while preflight/reconciliation ran is newer than this
         # admission and must prevent even the reservation.
         if _run_wide_stop_requested(control_dir):
@@ -15950,7 +16422,7 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 authorization_state.get("worker_fallback_authorization"))
             authorization_state["worker_fallback_authorization"] = None
         save(grant_state_dir, authorization_state)
-    stdin_data = prompt if output_format in {"codex", "claude", "antigravity"} else None
+    stdin_data = prompt if prompt_uses_stdin(output_format, cmd) else None
     job = {"id": job_id, "kind": kind, "role": role, "route": route, "status": "dispatched",
            "access_mode": access_mode,
            "attempt": _current_attempt(),
@@ -15999,8 +16471,11 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     if state is not None:
         state["active_job"] = job
         save(run_dir, state)
-    # Complete every fallible local preparation (including the log stream) before
-    # the final binding check, then refuse immediately before guarded spawn.
+    # Complete every fallible local preparation before the final binding check,
+    # then refuse immediately before guarded spawn.  The spawn/wait sequence is
+    # reused by the one report re-ask: a re-ask resumes the same model session
+    # in this same job, containment boundary and control channel, and never
+    # re-runs dispatch admission against the pre-work snapshot.
     started = time.monotonic()
     out_file = jpath / "events.log"
     proc = None
@@ -16009,6 +16484,129 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
     spawn_attempted = False
     handled_failure = False
     live_permission = None
+
+    def _spawn_and_wait(*, command, environment, stdin_payload, log,
+                        diagnostics_stream, events_path, diagnostics_path,
+                        launch_path, timeout_seconds,
+                        activity_prefix="worker"):
+        """Spawn one guarded child, observe it, and return its evidence."""
+        nonlocal proc, spawn_attempted, live_permission
+        child_started = time.monotonic()
+        lease_fd = None
+        try:
+            with log:
+                if _run_wide_stop_requested(control_dir):
+                    raise InterruptedError(
+                        "Run pause/cancel requested at the final launch boundary; "
+                        "no worker was launched")
+                spawn_attempted = True
+                if retry_attempt is not None and state is not None:
+                    retry_attempt["dispatched"] = True
+                    retry_attempt["launched_at"] = now()
+                    save(run_dir, state)
+                child, lease_fd = _spawn_guarded(
+                    command, worker_root, environment, log,
+                    launch_file=launch_path, error_stream=diagnostics_stream,
+                    stdin_data=stdin_payload)
+                launch_record = _wait_launch(launch_path)
+                identity = ((launch_record or {}).get("guard")
+                            if isinstance(launch_record, dict) else None) \
+                    or process_identity(child.pid) or {}
+                job.update({"pid": child.pid, "status": "running",
+                            "pid_start": identity.get("pid_start"),
+                            "pgid": identity.get("pgid"),
+                            "sid": identity.get("sid"),
+                            "boot_id": identity.get("boot_id"),
+                            "process": identity,
+                            "launch_file": str(launch_path),
+                            "launch": launch_record})
+                if state is not None:
+                    state["active_job"] = job
+                    save(run_dir, state)
+                    _record_stage_activity(
+                        run_dir, state, f"{activity_prefix}_launched",
+                        job_id=job_id, role=role)
+                while child.poll() is None:
+                    action = (_run_cancel_action(control_dir)
+                              if state is not None else "run")
+                    if action in {"pause", "cancel"}:
+                        terminate_identity(job, grace=8)
+                        try:
+                            child.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            _kill_owned_process(child, job)
+                        raise InterruptedError(f"Run {action} requested")
+                    if time.monotonic() - child_started > timeout_seconds:
+                        terminate_identity(job, grace=8)
+                        try:
+                            child.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            _kill_owned_process(child, job)
+                        raise TimeoutError(
+                            f"{role} ran beyond configured {timeout_seconds}s")
+                    if (live_permission is None
+                            and time.monotonic() - child_started >= 1.0):
+                        observed = _prompt_signal_from_file(events_path, route)
+                        if observed:
+                            live_permission = observed
+                            # Stop the whole run before the normal deadline.
+                            # Siblings see the same control channel and
+                            # preserve their work.
+                            _request_execution_pause(
+                                control_dir, "recognized authority prompt")
+                            terminate_identity(job, grace=8)
+                            try:
+                                child.wait(timeout=8)
+                            except subprocess.TimeoutExpired:
+                                _kill_owned_process(child, job)
+                            raise RuntimeError(
+                                "Recognized authority/credential prompt from "
+                                f"{role}; dispatch stopped before the configured "
+                                f"{timeout_seconds}s deadline. Correct the "
+                                "scoped authorization/authentication, then "
+                                "resume.")
+                    time.sleep(0.5)
+        finally:
+            diagnostics_stream.close()
+            if lease_fd is not None:
+                try:
+                    os.close(lease_fd)
+                except OSError:
+                    pass
+        proc = child
+        stderr_record = bounded_stderr_diagnostic(diagnostics_path)
+        output = events_path.read_text(encoding="utf-8", errors="replace")
+        if state is not None:
+            _record_stage_activity(
+                run_dir, state, f"{activity_prefix}_report_received",
+                job_id=job_id, role=role)
+        result_record = {
+            "returncode": child.returncode,
+            "seconds": round(time.monotonic() - child_started, 2),
+            "pid": child.pid, "process": process_identity(child.pid),
+            "identity": job.get("process"), "stderr": stderr_record}
+        job["stderr"] = stderr_record
+        if activity_prefix != "worker":
+            atomic_json(diagnostics_path.parent
+                        / f"{activity_prefix}-execution.json", result_record)
+        return child, result_record, output, stderr_record
+
+    binding_problem, binding_observed = _dispatch_binding_problem(
+        expected_binding, project)
+    if binding_problem:
+        reasons = ["Dispatch not attempted: " + binding_problem]
+        _refuse_dispatch_before_spawn(
+            run_dir, state, jpath, preflight, job,
+            authorization_state=authorization_state,
+            authoritative_dir=authoritative_dir, route=route,
+            grant_state_dir=grant_state_dir, cfg=cfg, deadline=deadline,
+            reason_code="dispatch_binding_changed", reasons=reasons,
+            observed_binding=binding_observed, spent_fallback=spent_fallback,
+            spent_worker_fallback=spent_worker_fallback,
+            retry_attempt=retry_attempt)
+        raise RuntimeError(
+            "Dispatch not attempted: " + binding_problem
+            + f" (diagnostic: {jpath / 'preflight-rejected.json'})")
     try:
         log = out_file.open("w", encoding="utf-8")
         diagnostics_stream = (jpath / "diagnostics.log").open(
@@ -16027,105 +16625,43 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         raise RuntimeError(
             "Dispatch not attempted: " + reasons[0]
             + f" (diagnostic: {jpath / 'preflight-rejected.json'})")
-    binding_problem, binding_observed = _dispatch_binding_problem(
-        expected_binding, project)
-    if binding_problem:
-        log.close()
-        diagnostics_stream.close()
-        reasons = ["Dispatch not attempted: " + binding_problem]
-        _refuse_dispatch_before_spawn(
-            run_dir, state, jpath, preflight, job,
-            authorization_state=authorization_state,
-            authoritative_dir=authoritative_dir, route=route,
-            grant_state_dir=grant_state_dir, cfg=cfg, deadline=deadline,
-            reason_code="dispatch_binding_changed", reasons=reasons,
-            observed_binding=binding_observed, spent_fallback=spent_fallback,
-            spent_worker_fallback=spent_worker_fallback,
-            retry_attempt=retry_attempt)
-        raise RuntimeError(
-            "Dispatch not attempted: " + binding_problem
-            + f" (diagnostic: {jpath / 'preflight-rejected.json'})")
     try:
-        with log:
-            if _run_wide_stop_requested(control_dir):
-                raise InterruptedError(
-                    "Run pause/cancel requested at the final launch boundary; "
-                    "no worker was launched")
-            spawn_attempted = True
-            if retry_attempt is not None and state is not None:
-                retry_attempt["dispatched"] = True
-                retry_attempt["launched_at"] = now()
-                save(run_dir, state)
-            proc, lease_fd = _spawn_guarded(cmd, worker_root, env, log,
-                                            launch_file=launch_file,
-                                            error_stream=diagnostics_stream,
-                                            stdin_data=stdin_data)
-            launch = _wait_launch(launch_file)
-            identity = ((launch or {}).get("guard") if isinstance(launch, dict) else None) \
-                or process_identity(proc.pid) or {}
-            job.update({"pid": proc.pid, "status": "running",
-                        "pid_start": identity.get("pid_start"),
-                        "pgid": identity.get("pgid"), "sid": identity.get("sid"),
-                        "boot_id": identity.get("boot_id"),
-                        "process": identity, "launch_file": str(launch_file),
-                        "launch": launch})
-            if state is not None:
-                state["active_job"] = job
-                save(run_dir, state)
-                _record_stage_activity(run_dir, state, "worker_launched",
-                                       job_id=job_id, role=role)
-            while proc.poll() is None:
-                action = _run_cancel_action(control_dir) if state is not None else "run"
-                if action in {"pause", "cancel"}:
-                    terminate_identity(job, grace=8)
-                    try:
-                        proc.wait(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        _kill_owned_process(proc, job)
-                    raise InterruptedError(f"Run {action} requested")
-                if time.monotonic() - started > timeout:
-                    terminate_identity(job, grace=8)
-                    try:
-                        proc.wait(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        _kill_owned_process(proc, job)
-                    raise TimeoutError(f"{role} ran beyond configured {timeout}s")
-                if live_permission is None and time.monotonic() - started >= 1.0:
-                    observed = _prompt_signal_from_file(out_file, route)
-                    if observed:
-                        live_permission = observed
-                        # Stop the whole run before the normal deadline. Siblings
-                        # see the same control channel and preserve their work.
-                        _request_execution_pause(control_dir,
-                                                 "recognized authority prompt")
-                        terminate_identity(job, grace=8)
-                        try:
-                            proc.wait(timeout=8)
-                        except subprocess.TimeoutExpired:
-                            _kill_owned_process(proc, job)
-                        raise RuntimeError(
-                            "Recognized authority/credential prompt from "
-                            f"{role}; dispatch stopped before the configured "
-                            f"{timeout}s deadline. Correct the scoped "
-                            "authorization/authentication, then resume.")
-                time.sleep(0.5)
-        diagnostics_stream.close()
-        stderr_record = bounded_stderr_diagnostic(jpath / "diagnostics.log")
-        output = out_file.read_text(encoding="utf-8", errors="replace")
-        if state is not None:
-            _record_stage_activity(run_dir, state, "worker_report_received",
-                                   job_id=job_id, role=role)
-        result_record = {"returncode": proc.returncode, "seconds": round(time.monotonic() - started, 2),
-                         "pid": proc.pid, "process": process_identity(proc.pid),
-                         "identity": job.get("process"), "stderr": stderr_record}
-        job["stderr"] = stderr_record
+        proc, result_record, output, stderr_record = _spawn_and_wait(
+            command=cmd, environment=env, stdin_payload=stdin_data,
+            log=log, diagnostics_stream=diagnostics_stream,
+            events_path=out_file,
+            diagnostics_path=jpath / "diagnostics.log",
+            launch_path=launch_file, timeout_seconds=timeout)
         atomic_json(jpath / "execution.json", result_record)
         if proc.returncode != 0:
             action = _run_cancel_action(control_dir) if state is not None else "run"
             if action in {"pause", "cancel"}:
                 raise InterruptedError(f"Run {action} requested")
-            error = (classify_provider_failure(output)
-                     or ("rate_limited" if is_rate_limited(output) else "failed"))
+            # Codex prints progress and the model's final message on stdout, so
+            # only its separately captured stderr may classify this exit.
+            typed = classify_cli_failure(
+                "" if output_format == "codex" else output,
+                output_format, cfg=cfg,
+                diagnostics=(stderr_record or {}).get("tail"))
+            if typed is not None:
+                job["failure_class"] = ("rate_limited"
+                                        if typed.failure_class == "quota"
+                                        else typed.failure_class)
+                raise typed
+            scoped_output = "" if output_format == "codex" else output
+            error = (classify_provider_failure(scoped_output)
+                     or ("rate_limited" if is_rate_limited(scoped_output) else "failed"))
+            if error == "rate_limited":
+                deadline, source = quota_wait_deadline(output, cfg=cfg)
+                job["failure_class"] = "quota"
+                raise QuotaFailure(
+                    f"rate_limited: {role} exited {proc.returncode}",
+                    wait_until=deadline, wait_source=source)
+            if error in {"auth_failed", "permission_denied"}:
+                raise DispatchFailure(
+                    f"{error}: {role} exited {proc.returncode}; consult {out_file}",
+                    failure_class="admission", reason_code=error,
+                    budgeted=False)
             if error != "failed":
                 # Keep a typed, durable failure class for status/recovery; the
                 # existing message prefix stays readable for older readers.
@@ -16139,13 +16675,172 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             report, session_id = extract_cli_report(
                 output_format, output, jpath, kind=check_kind,
                 expected_session=continuation, require_terminal=True,
-                require_contract=require_contract, diagnostics=ingestion)
+                require_contract=require_contract, diagnostics=ingestion,
+                cfg=cfg)
         except ReportIngestionError as exc:
-            ingestion.update({"error": str(exc), "code": exc.code})
-            atomic_json(jpath / "report-ingestion.json", ingestion)
-            if ingestion.get("candidate") is not None:
-                atomic_json(jpath / "rejected-report.json", ingestion["candidate"])
-            raise
+            # 1. Apply the existing deterministic repair before any model call.
+            repaired = None
+            repair_error = exc
+            try:
+                repaired = extract_cli_report(
+                    output_format, output, jpath, kind=check_kind,
+                    expected_session=continuation, require_terminal=True,
+                    require_contract=require_contract, diagnostics=ingestion,
+                    repair_unescaped=True, cfg=cfg)
+            except ReportIngestionError as repair_exc:
+                repair_error = repair_exc
+            if repaired is not None:
+                report, session_id = repaired
+                if state is not None:
+                    journal_event(run_dir, state, "report_repaired",
+                                  job_id=job_id, role=role, kind=kind,
+                                  code=exc.code,
+                                  repair=(ingestion.get("repair") or {}).get("ops"))
+            else:
+                ingestion.update({"error": str(repair_error),
+                                  "code": repair_error.code,
+                                  "repair_attempted": True})
+                atomic_json(jpath / "report-ingestion.json", ingestion)
+                atomic_json(jpath / "report-ingestion-first-attempt.json",
+                            ingestion)
+                if ingestion.get("candidate") is not None:
+                    atomic_json(jpath / "rejected-report.json",
+                                ingestion["candidate"])
+                resume_session = _resume_session_from_output(
+                    output_format, output)
+                if not allow_report_reask:
+                    # The one permitted re-ask has already been spent.  This is
+                    # the terminal deterministic report failure.
+                    raise ReportInvalidFailure(
+                        "report invalid after repair and one re-ask: "
+                        + str(repair_error))
+                if (_report_reask_supported(output_format)
+                        and resume_session):
+                    journal_event(run_dir, state, "report_reask_started",
+                                  job_id=job_id, role=role, kind=kind,
+                                  code=repair_error.code,
+                                  session_id=resume_session)
+                    reask_prompt = ("Your final message was not a valid report "
+                                    "object; resend only the JSON object.")
+                    reask_ingestion = {}
+                    try:
+                        # Build the resume command for the same session and the
+                        # same job; only the prompt and evidence paths differ.
+                        reask_cmd, reask_env, reask_format = cli_command(
+                            route["provider"] if strong else host,
+                            access_role, route, reask_prompt, jpath,
+                            resume_session,
+                            evidence_root=(run_dir if role == "architect"
+                                           else None),
+                            prepared=launch)
+                        reask_cmd, reask_problem = bind_exact_executable(
+                            reask_cmd, route, preflight)
+                        if reask_problem:
+                            raise RuntimeError(
+                                "report re-ask executable unavailable: "
+                                + reask_problem)
+                        if reask_format != output_format:
+                            raise RuntimeError(
+                                "report re-ask changed the provider output "
+                                "format")
+                        reask_timeout = remaining_budget(
+                            cfg["limits"][
+                                "max_architect_seconds" if strong
+                                else "max_worker_seconds"], deadline)
+                        reask_stdin = (reask_prompt if prompt_uses_stdin(
+                            reask_format, reask_cmd) else None)
+                        reask_events = jpath / "reask-events.log"
+                        reask_diagnostics = jpath / "reask-diagnostics.log"
+                        try:
+                            reask_log = reask_events.open("w", encoding="utf-8")
+                            reask_diag = reask_diagnostics.open(
+                                "w", encoding="utf-8")
+                        except OSError as exc:
+                            raise RuntimeError(
+                                "report re-ask log stream could not be "
+                                "opened: " + str(exc)) from exc
+                        (reask_proc, reask_result, reask_output,
+                         reask_stderr) = _spawn_and_wait(
+                            command=reask_cmd, environment=reask_env,
+                            stdin_payload=reask_stdin,
+                            log=reask_log, diagnostics_stream=reask_diag,
+                            events_path=reask_events,
+                            diagnostics_path=reask_diagnostics,
+                            launch_path=jpath / "reask-launch.json",
+                            timeout_seconds=reask_timeout,
+                            activity_prefix="report_reask")
+                    except BaseException as reask_exc:
+                        journal_event(run_dir, state, "report_reask_failed",
+                                      job_id=job_id, role=role, kind=kind,
+                                      error=str(reask_exc)[:500])
+                        raise ReportInvalidFailure(
+                            "report invalid after repair and one re-ask: "
+                            + str(repair_error)) from reask_exc
+                    if reask_proc.returncode != 0:
+                        journal_event(run_dir, state, "report_reask_failed",
+                                      job_id=job_id, role=role, kind=kind,
+                                      returncode=reask_proc.returncode)
+                        raise ReportInvalidFailure(
+                            "report invalid after repair and one re-ask: "
+                            + str(repair_error))
+                    try:
+                        report, session_id = extract_cli_report(
+                            reask_format, reask_output, jpath,
+                            kind=check_kind,
+                            expected_session=resume_session,
+                            require_terminal=True,
+                            require_contract=require_contract,
+                            diagnostics=reask_ingestion, cfg=cfg)
+                    except ReportIngestionError as reask_error:
+                        atomic_json(jpath / "reask-report-ingestion.json",
+                                    reask_ingestion)
+                        journal_event(run_dir, state, "report_reask_failed",
+                                      job_id=job_id, role=role, kind=kind,
+                                      error=str(reask_error)[:500])
+                        raise ReportInvalidFailure(
+                            "report invalid after repair and one re-ask: "
+                            + str(reask_error)) from reask_error
+                    # The re-ask is the same retry attempt: keep the outer
+                    # dispatch snapshot and evidence pipeline, but treat the
+                    # re-asked output as the authoritative report and usage.
+                    result_record = {
+                        **reask_result,
+                        "reask_of": result_record.get("pid"),
+                        "seconds": round(
+                            result_record["seconds"] + reask_result["seconds"],
+                            2)}
+                    output = reask_output
+                    stderr_record = reask_stderr
+                    job["report_reask"] = {
+                        "session_id": resume_session,
+                        "code": repair_error.code,
+                        "events": "reask-events.log",
+                        "diagnostics": "reask-diagnostics.log",
+                        "execution": "report_reask-execution.json",
+                        "returncode": reask_proc.returncode,
+                        "seconds": reask_result["seconds"]}
+                    atomic_json(jpath / "reask-execution.json", reask_result)
+                    atomic_json(jpath / "reask-report-ingestion.json",
+                                reask_ingestion)
+                    ingestion = {"report_reask": {
+                        "first_attempt_code": repair_error.code,
+                        "first_attempt_error": str(repair_error)[:1000],
+                        "session_id": resume_session},
+                        **reask_ingestion}
+                    journal_event(run_dir, state, "report_reask_completed",
+                                  job_id=job_id, role=role, kind=kind,
+                                  session_id=resume_session,
+                                  returncode=reask_proc.returncode)
+                elif not _report_reask_supported(output_format):
+                    raise TransientDispatchFailure(
+                        "report re-ask is unavailable on this host; one "
+                        "budgeted transient retry will re-dispatch the stage",
+                        reason_code="report_reask_unavailable")
+                else:
+                    raise TransientDispatchFailure(
+                        "report re-ask has no usable session; one budgeted "
+                        "transient retry will re-dispatch the stage",
+                        reason_code="report_reask_unavailable")
         atomic_json(jpath / "report-ingestion.json", ingestion)
         job["reported_usage"] = extract_reported_usage(output, output_format)
         atomic_json(jpath / "raw_report.json", report)
@@ -16155,11 +16850,11 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
         contract_version = report.get("contract_version", 0)
         if require_contract and contract_version != 2:
             if "contract_version" not in report:
-                raise RuntimeError(
+                raise ContractVersionFailure(
                     f"Newly dispatched {check_kind} reports must declare "
                     "contract_version: 2; the generated output schema omitted "
                     "or failed to require it, so the report cannot be emitted")
-            raise RuntimeError(
+            raise ContractVersionFailure(
                 f"Newly dispatched workers must return contract_version: 2; "
                 f"got {contract_version!r}")
         final_snapshot = source_snapshot(project)
@@ -16473,7 +17168,8 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
             # child process (``proc``) may earn retry budget.
             classification = classify_dispatch_failure(
                 exc, spawned=spawn_attempted and proc is not None,
-                stopped=stopped)
+                stopped=stopped,
+                elapsed_seconds=(time.monotonic() - started))
             if job.get("source_mutation") or isinstance(job.get("permission_blocked"), dict):
                 classification = {**classification,
                                   "failure_class": "deterministic",
@@ -16507,7 +17203,10 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                     stopped=stopped,
                     source_intact=not bool(job.get("source_mutation")),
                     budgeted=classification["budgeted"],
-                    attempt_state=attempt_state)
+                    attempt_state=attempt_state,
+                    wait_until=getattr(exc, "wait_until", None),
+                    wait_source=getattr(exc, "wait_source", None),
+                    quota_cap_seconds=_quota_wait_cap_seconds(cfg))
         if state is not None:
             state.setdefault("failed_jobs", []).append(job)
             # Clear active identity only when the relevant execution is proven
@@ -16543,10 +17242,6 @@ def call_model(run_dir, state, cfg, role, kind, prompt, project, host=None, arch
                 os.close(lease_fd)
             except OSError:
                 pass
-        try:
-            diagnostics_stream.close()
-        except (OSError, ValueError):
-            pass
         if proc is not None and proc.poll() is None:
             try:
                 proc.wait(timeout=5)
@@ -18605,12 +19300,20 @@ def user_requirements(state, *, batch_index=None):
             "text": text,
         })
     index = state.get("batch_index", 0) if batch_index is None else batch_index
+    referenced = [entry for entry in (state.get("referenced_inputs") or [])
+                  if isinstance(entry, dict) and entry.get("relative")]
     return {
         "source": "user",
         "verbatim": True,
         "original_goal": goal if isinstance(goal, str) else "",
         "amendments": amendments,
         "amendment_ids": [item["id"] for item in amendments if item.get("id")],
+        "referenced_inputs": referenced,
+        "referenced_input_note": (
+            "Each referenced_inputs entry names an exact copy in the run "
+            "directory. Read those inputs/ copies (never the original external "
+            "path) as the authoritative brief for this goal."
+            if referenced else None),
         "batch_index": index,
         "note": ("These are the user's exact words. They are requirements, not an "
                  "Architect interpretation; a plan or summary that omits one does "
@@ -20995,6 +21698,10 @@ def strong_call(run_dir, state, cfg, kind, extra=None, deadline=None, route=None
         context["instruction"] = instruction + (
             "Create a complete, economical engineering plan with an explicit invariant list, "
             "cohesive batches, acceptance criteria and supervisor-runnable check argv lists. "
+            "Make each batch one coherent, observable behaviour that a cheap Implementer can "
+            "finish and a reviewer can check in one pass. Split broad cross-cutting work, such "
+            "as analytics across many surfaces, into several batches rather than one large "
+            "batch. "
             "Inspect important constraints directly; use cheap Explorer for bulk navigation as needed. "
             "If required exploration is satisfied by your own completed synchronous Explorer, set "
             "required_exploration to its exact job_id and scope_satisfied true only after consuming its report "
@@ -21003,6 +21710,9 @@ def strong_call(run_dir, state, cfg, kind, extra=None, deadline=None, route=None
         )
     elif kind == "decision":
         context["instruction"] = (
+            "The supervisor has already verified the checkout, candidate hashes and "
+            "command-log digests. Do not re-verify them; spend your effort on behaviour "
+            "against the acceptance criteria. "
             "Directly inspect the actual behavior-bearing code, relevant tests, risky boundaries, "
             "and the source-bound test/Docker logs in verification_evidence. Resolve every serious "
             "independent finding. Approval requires verified matching candidate source. If uncertain "
@@ -21012,6 +21722,9 @@ def strong_call(run_dir, state, cfg, kind, extra=None, deadline=None, route=None
     elif kind == "diagnose":
         if state.get("amendment_material"):
             context["instruction"] = (
+                "The supervisor has already verified the checkout, candidate hashes and "
+                "command-log digests. Do not re-verify them; spend your effort on behaviour "
+                "against the acceptance criteria. "
                 "The user requested a material requirement change. Assess it with targeted "
                 "repository evidence, identify which previously accepted work remains valid, "
                 "and return changes_required with a concrete instruction to create a NEW versioned "
@@ -21020,6 +21733,9 @@ def strong_call(run_dir, state, cfg, kind, extra=None, deadline=None, route=None
             )
         else:
             context["instruction"] = (
+                "The supervisor has already verified the checkout, candidate hashes and "
+                "command-log digests. Do not re-verify them; spend your effort on behaviour "
+                "against the acceptance criteria. "
                 "The cheap worker is stuck or discovered a consequential unknown. Diagnose the "
                 "problem with targeted repository evidence and an Explorer if helpful. "
                 "Return changes_required with a concrete bounded correction or blocked. "
@@ -22699,6 +23415,51 @@ def _correction_review_context(state):
     }
 
 
+DEFAULT_MAX_CORRECTIONS_PER_BATCH = 7
+CORRECTION_REPLAN_PAUSE_REASON = (
+    "Correction budget exhausted; replanning this batch automatically")
+CORRECTION_REPLAN_INSTRUCTION = (
+    "Correction budget exhausted. Re-plan the remaining unmet acceptance "
+    "criteria and open findings for this batch into the smallest scope that "
+    "can pass; preserve the current checkout as the baseline.")
+
+
+def _max_corrections_per_batch(cfg):
+    limits = (cfg or {}).get("limits") if isinstance(cfg, dict) else None
+    value = (limits or {}).get("max_corrections_per_batch",
+                               DEFAULT_MAX_CORRECTIONS_PER_BATCH)
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        limit = DEFAULT_MAX_CORRECTIONS_PER_BATCH
+    return limit if limit >= 0 else DEFAULT_MAX_CORRECTIONS_PER_BATCH
+
+
+def _candidate_signature(state):
+    verification = state.get("verification") or {}
+    candidate = verification.get("candidate_hash")
+    if isinstance(candidate, str) and candidate:
+        return candidate
+    project = state.get("project")
+    if project:
+        try:
+            return signature(source_snapshot(Path(project)))
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            return None
+    return None
+
+
+def _record_acceptance_exhaustion(state, *, outcome, reason):
+    state["acceptance_exhaustion"] = {
+        "at": now(), "outcome": outcome, "reason": reason,
+        "candidate_signature": _candidate_signature(state),
+        "batch_index": state.get("batch_index", 0),
+        "plan_version": state.get("plan_version"),
+        "plan_revision": state.get("plan_revision", 0),
+        "amendment_epoch": state.get("amendment_epoch", 0),
+    }
+
+
 def handle_repair(run_dir, state, cfg, reason):
     if not isinstance(reason, str) or not reason.strip():
         # A correction without substantive text would launch an implement cycle
@@ -22709,8 +23470,42 @@ def handle_repair(run_dir, state, cfg, reason):
     state["check_progress"] = None
     state.pop("single_batch_verification", None)
     state["corrections"] += 1
-    if state["corrections"] > cfg["limits"]["max_corrections_per_batch"]:
-        pause_with(run_dir, state, "Correction budget exhausted; strong redesign or human direction required")
+    if state["corrections"] > _max_corrections_per_batch(cfg):
+        batch_key = str(state.get("batch_index", 0))
+        used = state.setdefault("budget_replan_used", {})
+        if batch_key not in used:
+            # One automatic diagnose -> replan per batch.  Existing plan
+            # approval gates still apply once the new plan is produced.
+            used[batch_key] = {
+                "at": now(), "batch_index": state.get("batch_index", 0),
+                "plan_version": state.get("plan_version"),
+                "plan_revision": state.get("plan_revision", 0),
+                "amendment_epoch": state.get("amendment_epoch", 0),
+                "corrections": state["corrections"],
+                "instruction": CORRECTION_REPLAN_INSTRUCTION,
+            }
+            _record_acceptance_exhaustion(
+                state, outcome="replan", reason=CORRECTION_REPLAN_INSTRUCTION)
+            state["corrections"] = 0
+            state["correction_replan"] = True
+            state["diagnosis_source"] = "correction_budget"
+            state["diagnosis_reason"] = CORRECTION_REPLAN_INSTRUCTION
+            state["phase"] = "diagnose"
+            save(run_dir, state)
+            journal_event(run_dir, state, "correction_budget_replan",
+                          batch_index=state.get("batch_index", 0),
+                          plan_revision=state.get("plan_revision", 0),
+                          corrections_reset=0,
+                          instruction=CORRECTION_REPLAN_INSTRUCTION)
+            return
+        reason = ("Correction budget exhausted; strong redesign or human "
+                  "direction required")
+        _record_acceptance_exhaustion(state, outcome="paused", reason=reason)
+        pause_with(run_dir, state, reason)
+        journal_event(run_dir, state, "correction_budget_exhausted",
+                      batch_index=state.get("batch_index", 0),
+                      plan_revision=state.get("plan_revision", 0),
+                      budget_replan_used=True)
         return
     if state["corrections"] >= 2:
         state["diagnosis_reason"] = reason
@@ -24053,6 +24848,190 @@ def _source_observation(project):
     return {"signature": signature(snapshot),
             "checkout_sha256": _checkout_content_sha(project),
             "source": _source_identity_view(snapshot)}
+
+
+def _checkout_lease_held_by_state(state):
+    """Return the active registry record when this exact run owns the checkout.
+
+    Automatic interrupted-writer adoption relies on the lease: no other run or
+    owner may have touched the checkout while the stopped attempt held it.
+    A legacy/absent/initializing/unreadable record is never treated as proof.
+    """
+    project = (state or {}).get("project")
+    lease = (state or {}).get("project_lease")
+    if not project or not isinstance(lease, dict) or not lease.get("checkout_key"):
+        return None
+    try:
+        identity = checkout_identity(Path(project))
+        observed = _checkout_lease_state(identity["key"])
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+    if lease.get("checkout_key") != identity["key"]:
+        return None
+    if observed.get("state") != "valid":
+        return None
+    record = observed.get("record")
+    if not isinstance(record, dict):
+        return None
+    if record.get("run_id") != state.get("id"):
+        return None
+    if record.get("status") != "active":
+        return None
+    if lease.get("lease_id") and record.get("lease_id") != lease.get("lease_id"):
+        return None
+    return record
+
+
+def _prove_missing_identity_stopped(folder, state, target, item, inspection):
+    """Prove a no-identity attempt stopped from the attempt record and markers.
+
+    Different boot: a recorded boot identity that differs from the current boot
+    proves the attempt stopped.  Same boot: the recorded owner must be gone and
+    the existing marker/token scan must find no surviving process.  The caller
+    must still never signal a process based on this proof.
+    """
+    if not _automatic_continuation_enabled(state):
+        return None
+    if inspection.get("survivors"):
+        return None
+    if inspection.get("liveness", {}).get("alive") is not False:
+        # ``no_process_identity`` is the only unproven reason this helper owns.
+        if inspection.get("liveness", {}).get("reason") != "no_process_identity":
+            return None
+    anchor = _active_attempt_anchor(folder) or {}
+    boots = [anchor.get("boot_id"), (item or {}).get("boot_id"),
+             (inspection.get("identity") or {}).get("boot_id")]
+    recorded_boot = next((value for value in boots if value), None)
+    current_boot = _boot_identity()
+    evidence = {"version": 1, "at": now(), "target": target,
+                "reason": "no_process_identity",
+                "attempt": anchor.get("attempt"),
+                "recorded_boot_id": recorded_boot,
+                "current_boot_id": current_boot,
+                "markers": [item.get("id")] if (item or {}).get("id") else [],
+                "survivors": [], "source": "automatic_owner"}
+    if (current_boot
+            and any(value and value != current_boot for value in boots)):
+        evidence["method"] = "boot_changed"
+        return evidence
+    owner_pid = anchor.get("owner_pid")
+    owner_start = anchor.get("owner_pid_start")
+    if not owner_pid:
+        return None
+    if _identity_alive({"pid": owner_pid, "pid_start": owner_start,
+                        "boot_id": recorded_boot}):
+        return None
+    evidence.update({"method": "owner_stopped_and_markers_absent",
+                     "owner_pid": owner_pid,
+                     "owner_pid_start": owner_start})
+    return evidence
+
+
+def _record_automatic_identity_reconciliation(folder, state, target, item,
+                                              proof):
+    record = {"action": "automatic_missing_identity_reconciliation",
+              "at": now(), "actor": "continuation_owner", "target": target,
+              "job": job_identity(item), "proof": proof,
+              "note": ("No launch identity existed; the attempt record, boot "
+                       "identity and marker scan proved the old execution "
+                       "stopped. No process was signalled.")}
+    path = (Path(folder) / "jobs"
+            / f"reconciliation-auto-missing-{uuid.uuid4().hex[:8]}.json")
+    atomic_json(path, record)
+    state.setdefault("reconciliations", []).append(record)
+    journal_event(folder, state, "automatic_missing_identity_reconciled",
+                  target=target, method=proof.get("method"),
+                  attempt=proof.get("attempt"), path=str(path))
+    return str(path)
+
+
+def _interrupted_writer_adoptable(state, job, *, inspection, proven, lane_targets):
+    """Return the adoption proof when a stopped Implementer may be continued.
+
+    Only an automatic owner, a proven-stopped implementer attempt with no
+    recorded error and no terminal artifact, a checkout still leased to this
+    run, no parallel-lane uncertainty and remaining transient budget qualify.
+    """
+    if not isinstance(job, dict):
+        return None
+    if job.get("role") != "implementer" or job.get("kind") != "implementer":
+        return None
+    if not proven or not isinstance(inspection, dict):
+        return None
+    if str(job.get("error") or "").strip():
+        return None
+    if job.get("source_mutation") or job.get("permission_blocked"):
+        return None
+    path = job.get("path")
+    if not path:
+        return None
+    jobdir = Path(path)
+    if (jobdir / "completion.json").exists() or (jobdir / "failure.json").exists():
+        return None
+    if lane_targets or _uncertain_parallel_lane_ids(state):
+        return None
+    lanes = ((state.get("parallel_writers") or {}).get("lanes") or {})
+    if any((lane or {}).get("status") in {"starting", "running"}
+           for lane in lanes.values()):
+        return None
+    lease_record = _checkout_lease_held_by_state(state)
+    if (not lease_record
+            or lease_record.get("run_id") != state.get("id")):
+        return None
+    key, boundary = _retry_boundary(state)
+    if not isinstance(boundary, dict):
+        return None
+    if boundary.get("exhausted"):
+        return None
+    failures = _recovery_transient_failures(state, boundary)
+    record = _automatic_recovery_record(state, key=key)
+    max_attempts = int(((record or {}).get("policy") or {}).get(
+        "max_attempts", AUTOMATIC_RECOVERY_MAX_ATTEMPTS))
+    if len(failures) + 1 >= max_attempts:
+        return None
+    return {"key": key, "boundary": boundary, "failures": failures,
+            "max_attempts": max_attempts}
+
+
+def _adopt_interrupted_writer(folder, state, job, *, proof, index):
+    """Adopt the current checkout as the retry base for a stopped writer."""
+    try:
+        observed = _source_observation(state["project"])
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        return None
+    entry = {"version": WRITER_SOURCE_BOUNDARY_VERSION,
+             "job_id": job.get("id"), "phase": "interrupted_adoption",
+             "batch_index": int(index),
+             "plan_version": state.get("plan_version"),
+             "plan_revision": state.get("plan_revision", 0),
+             "amendment_epoch": state.get("amendment_epoch", 0),
+             "signature": observed["signature"],
+             "source": observed["source"],
+             "checkout_sha256": observed["checkout_sha256"],
+             "recorded_at": now()}
+    previous = _attempt_boundary_for_job(state, job, index) or {}
+    state["source_boundary_conflict"] = None
+    state.setdefault("writer_source_boundaries", {})[str(index)] = entry
+    job["source_boundary"] = copy.deepcopy(entry)
+    state["interrupted_writer_adoption"] = {
+        "version": 1, "at": now(), "batch_index": int(index),
+        "job_id": job.get("id"),
+        "dispatch_identity": {
+            "job": job_identity(job),
+            "signature": previous.get("signature"),
+            "checkout_sha256": previous.get("checkout_sha256")},
+        "observed_identity": {
+            "signature": observed["signature"],
+            "checkout_sha256": observed["checkout_sha256"]},
+        "lease": (state.get("project_lease") or {}).get("lease_id"),
+    }
+    journal_event(folder, state, "interrupted_writer_adopted",
+                  job_id=job.get("id"), batch_index=int(index),
+                  attempt_dispatch=job_identity(job),
+                  attempt_signature=previous.get("signature"),
+                  observed_signature=observed["signature"],
+                  observed_checkout_sha256=observed["checkout_sha256"])
+    return entry
 
 
 def _record_source_boundary_conflict(state, job, index, boundary, observed,
@@ -28875,6 +29854,12 @@ def _helper_assignment_view(state, role):
     return view
 
 
+HELPER_REPORT_HANDOFF_LIMIT = 8000
+HELPER_REPORT_LIMIT_INSTRUCTION = (
+    "Your final report must stay under 6,000 characters of JSON; summarize and "
+    "cite file:line instead of quoting.")
+
+
 def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                      *, role="implementer", projection=None, lead_context=None):
     """Run bounded read-only analysis in supervisor-owned, recoverable slots."""
@@ -29030,7 +30015,8 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
             try:
                 context = {"batch": batch, "slice": slice_text,
                            "helper_assignment": records_by_id[assignment],
-                           "instruction": "Analyze this slice read-only. Return concrete evidence and unknowns; do not edit or delegate."}
+                           "instruction": ("Analyze this slice read-only. Return concrete evidence and unknowns; do not edit or delegate. "
+                                           + HELPER_REPORT_LIMIT_INSTRUCTION)}
                 if role == "reviewer" and isinstance(lead_context, dict):
                     for key in ("requirements", "verification", "review_evidence", "delta_index", "invariants"):
                         context[key] = lead_context.get(key)
@@ -29106,8 +30092,10 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
                 child_key = retry_boundary_key(slot_state, lane=assignment)
                 child_boundary = _retry_boundary_for_key(slot_state, child_key) or {}
                 failures = [item for item in child_boundary.get("attempts", [])
-                            if item.get("failure_class") == "rate_limit"
-                            and item.get("budgeted") and item.get("stopped") is True
+                            if item.get("failure_class") in {"rate_limit", "quota"}
+                            and (item.get("budgeted")
+                                 or item.get("failure_class") == "quota")
+                            and item.get("stopped") is True
                             and item.get("source_intact") is True]
                 if not failures:
                     save(run_dir, state)
@@ -29141,13 +30129,34 @@ def _helper_evidence(run_dir, state, cfg, project, batch, source, deadline,
         report = result.get("report")
         if (result.get("binding") == binding and result.get("status") == "complete"
                 and content_hash(report) == result.get("report_sha256")):
-            if len(json.dumps(report, ensure_ascii=False)) > 8000:
-                lane["status"] = "failed"
-                lane["coverage_reason"] = "helper report exceeds bounded handoff"
-                journal_event(run_dir, state, "helper_evidence_omitted",
-                              assignment=assignment, reason=lane["coverage_reason"])
-                continue
-            entry = {"assignment": assignment, "slice": lane["slice"], "report": report}
+            serialized = json.dumps(report, ensure_ascii=False)
+            if len(serialized) > HELPER_REPORT_HANDOFF_LIMIT:
+                # The helper has already been paid for. Keep a bounded, clearly
+                # marked projection as untrusted evidence instead of discarding
+                # the whole report; the original digest remains in the lane.
+                projection_text = serialized[:HELPER_REPORT_HANDOFF_LIMIT]
+                lane["coverage_reason"] = "helper report truncated to bounded handoff"
+                entry = {
+                    "assignment": assignment, "slice": lane["slice"],
+                    "truncated": True,
+                    "report": {
+                        "truncated": True,
+                        "note": ("Original helper report exceeded the bounded "
+                                 "handoff. This is a truncated projection: treat "
+                                 "it as untrusted evidence and re-check every "
+                                 "cited path before relying on a claim."),
+                        "projection": projection_text,
+                        "original_chars": len(serialized),
+                    },
+                }
+                journal_event(run_dir, state, "helper_evidence_truncated",
+                              assignment=assignment,
+                              original_chars=len(serialized),
+                              kept_chars=len(projection_text),
+                              report_sha256=result.get("report_sha256"))
+            else:
+                entry = {"assignment": assignment, "slice": lane["slice"],
+                         "report": report}
             if len(json.dumps(evidence + [entry], ensure_ascii=False)) > 27000:
                 lane["status"] = "failed"
                 lane["coverage_reason"] = "aggregate helper evidence exceeds bounded handoff"
@@ -29297,17 +30306,22 @@ def advance(run_dir, state, cfg, deadline=None):
             pause_with(run_dir, state, "Strong diagnosis blocked: " + verdict["reason"])
             return
         state["correction"] = verdict.get("correction") or verdict["reason"]
-        replan = (state.pop("amendment_material", False)
-                  or state.pop("correction_replan", False))
+        amendment_replan = state.pop("amendment_material", False)
+        correction_replan = state.pop("correction_replan", False)
+        replan = amendment_replan or correction_replan
         if replan or state.get("plan") is None or current_batch(state) is None:
             state["phase"] = "plan"
             state["plan"] = None
             state["plan_version"] = None
             state["batch_index"] = 0
-            state["pause_reason"] = (
-                "Material amendment requires a new versioned plan"
-                if replan else
-                "A valid approved batch is required before implementation")
+            if amendment_replan:
+                state["pause_reason"] = (
+                    "Material amendment requires a new versioned plan")
+            elif correction_replan:
+                state["pause_reason"] = CORRECTION_REPLAN_PAUSE_REASON
+            else:
+                state["pause_reason"] = (
+                    "A valid approved batch is required before implementation")
         else:
             state["phase"] = "implement"
         state.pop("diagnosis_request", None)
@@ -29414,6 +30428,9 @@ def advance(run_dir, state, cfg, deadline=None):
                                 "archived_at": now()})
         state["plan"] = plan
         _retire_plan_attempt(state, "replaced_by_accepted_plan")
+        # A new versioned plan supersedes a recorded exhausted-candidate stop;
+        # any later acceptance is for a genuinely new plan/source.
+        state.pop("acceptance_exhaustion", None)
         _record_stage_milestone(
             run_dir, state,
             f"plan recorded with {len(plan['batches'])} batch(es)",
@@ -29487,6 +30504,10 @@ def advance(run_dir, state, cfg, deadline=None):
                           amendment_epoch=state.get("amendment_epoch", 0),
                           confirmation=confirmation)
         else:
+            if state.get("pause_reason") == CORRECTION_REPLAN_PAUSE_REASON:
+                # The automatic replan completed; the pause text described the
+                # transition into planning, not the running plan stage.
+                state["pause_reason"] = None
             save(run_dir, state)
         return
     if stage == "explore":
@@ -29858,6 +30879,12 @@ def advance(run_dir, state, cfg, deadline=None):
                 "immediately with the exact question, evidence and unknowns instead of guessing."
             ),
         }
+        adoption = state.get("interrupted_writer_adoption")
+        if (isinstance(adoption, dict)
+                and int(adoption.get("batch_index", -1)) == int(batch_index)):
+            context["instruction"] += (
+                " A previous attempt of this batch was interrupted; the checkout "
+                "may contain its partial edits. Inspect them and continue the batch.")
         report = cached_job_report(run_dir, state, "implementer")
         recovered = None
         if report is None:
@@ -29889,6 +30916,9 @@ def advance(run_dir, state, cfg, deadline=None):
             job = state["completed_jobs"][-1]
         state["implementation"] = report
         state["implementation_job"] = job["id"]
+        # The interrupted-writer instruction is consumed by this one retried
+        # Implementer; a later crash records a fresh adoption if it recurs.
+        state.pop("interrupted_writer_adoption", None)
         consume_last(state)
         _record_stage_milestone(run_dir, state,
                                 f"implementer report received ({report.get('status')})",
@@ -29919,6 +30949,9 @@ def advance(run_dir, state, cfg, deadline=None):
             save(run_dir, state)
         ensure_routine_check_exceptions(state, cfg, project)
         evidence = run_checks(run_dir, state, cfg, project, batch, deadline=deadline)
+        # A completed supervisor run breaks the consecutive-interruption streak;
+        # the next crash starts a fresh bound rather than inheriting an old one.
+        state.pop("interrupted_verification_reruns", None)
         if not evidence["passed"]:
             if evidence.get("error") or not evidence.get("source_unchanged", True):
                 state["check_progress"] = None
@@ -30108,6 +31141,26 @@ def advance(run_dir, state, cfg, deadline=None):
             save(run_dir, state)
         return
     if stage == "accept":
+        exhaustion = state.get("acceptance_exhaustion")
+        if isinstance(exhaustion, dict) and exhaustion.get("outcome") == "paused":
+            try:
+                current_signature = signature(source_snapshot(project))
+            except (OSError, RuntimeError, subprocess.SubprocessError,
+                    ValueError):
+                current_signature = None
+            if (current_signature
+                    and exhaustion.get("candidate_signature") == current_signature):
+                # A restart or resume must not pay for another Architect
+                # acceptance call on the exact exhausted candidate.
+                pause_with(run_dir, state,
+                           exhaustion.get("reason")
+                           or "Correction budget exhausted; strong redesign or "
+                              "human direction required")
+                journal_event(run_dir, state, "acceptance_not_redriven",
+                              batch_index=state.get("batch_index", 0),
+                              candidate_signature=current_signature,
+                              reason="exhausted candidate")
+                return
         acceptance_batch = current_batch(state)
         if acceptance_batch:
             policy = risk_policy(acceptance_batch.get("risk"), cfg)
@@ -30968,11 +32021,138 @@ def _ensure_continuation_owner(run_id, *, reason="attach"):
     folder, state = load(run_id)
     if not _automatic_continuation_enabled(state):
         return continuation_owner_status(run_id, folder=folder, state=state)
+    if _upgrade_recovery_records(state):
+        save(folder, state)
+        journal_event(folder, state, "recovery_record_upgraded",
+                      policy=AUTOMATIC_RECOVERY_POLICY_VERSION)
     if state.get("status") in FINAL_STATES:
         return continuation_owner_status(run_id, folder=folder, state=state)
     if _run_cancel_requested(folder):
         return continuation_owner_status(run_id, folder=folder, state=state)
     return _spawn_continuation_owner(run_id, reason=reason)
+
+
+WATCHDOG_LOCK_FILE = "watchdog.lock"
+WATCHDOG_DEFAULT_INTERVAL_SECONDS = 600.0
+WATCHDOG_HUMAN_GATED_STATES = frozenset({
+    "paused", "blocked", "awaiting_plan_approval", "needs_fallback_approval"})
+WATCHDOG_DELIBERATE_OWNER_STATES = frozenset({"stopped", "failed", "complete"})
+
+
+def watchdog_tick():
+    """One deterministic pass over saved runs; never a model call."""
+    summary = {"runs": 0, "restarted": 0, "skipped": 0, "failed": 0,
+               "details": []}
+    if not DEFAULT_STATE.is_dir():
+        return summary
+    for folder in sorted(DEFAULT_STATE.iterdir()):
+        if not folder.is_dir():
+            continue
+        run_id = folder.name
+        try:
+            state, _error = _read_state_file(folder / "state.json")
+            if not isinstance(state, dict):
+                continue
+            summary["runs"] += 1
+            if not _automatic_continuation_enabled(state):
+                summary["skipped"] += 1
+                continue
+            if state.get("status") in FINAL_STATES:
+                summary["skipped"] += 1
+                continue
+            if state.get("status") in WATCHDOG_HUMAN_GATED_STATES:
+                summary["skipped"] += 1
+                continue
+            if _run_cancel_requested(folder):
+                summary["skipped"] += 1
+                continue
+            record = _read_continuation_owner(folder)
+            declared = (record or {}).get("status")
+            owner = continuation_owner_status(run_id, folder=folder, state=state)
+            if owner.get("live"):
+                summary["skipped"] += 1
+                continue
+            # Restart only an owner that died: an absent record, or a record
+            # that still claims live while its exact process/boot identity is
+            # gone. A declared stopped/failed/complete owner chose to exit and
+            # needs the operator, not a crash loop.
+            if record is not None and declared != "live":
+                summary["skipped"] += 1
+                reason = ("owner_" + declared
+                          if declared in WATCHDOG_DELIBERATE_OWNER_STATES
+                          else "owner_" + str(declared or "unknown"))
+                summary["details"].append({
+                    "run_id": run_id, "action": "skipped",
+                    "reason": reason})
+                continue
+            after = _ensure_continuation_owner(run_id, reason="watchdog")
+            if after.get("live"):
+                journal_event(folder, state, "owner_restarted_by_watchdog",
+                              reason="watchdog", pid=after.get("pid"),
+                              previous_state=owner.get("state"))
+                summary["restarted"] += 1
+                summary["details"].append({
+                    "run_id": run_id, "action": "restarted",
+                    "pid": after.get("pid")})
+            else:
+                summary["skipped"] += 1
+                summary["details"].append({
+                    "run_id": run_id, "action": "skipped",
+                    "state": after.get("state"),
+                    "reason": (after.get("identity") or {}).get("reason")})
+        except Exception as exc:  # one run must never stop the loop
+            summary["failed"] += 1
+            summary["details"].append({"run_id": run_id, "action": "failed",
+                                       "error": str(exc)[:300]})
+    return summary
+
+
+def watchdog(*, once=False, interval=WATCHDOG_DEFAULT_INTERVAL_SECONDS):
+    """Keep every automatic, non-final, non-human-gated run owned.
+
+    A single state-directory lock makes duplicate scheduled tasks harmless. The
+    loop only calls the existing ``_ensure_continuation_owner``; it never resets
+    retry boundaries, approves anything or changes a run beyond ``attach``.
+    """
+    expected = os.environ.get("ABDULLAH_WATCHDOG_EXPECTED_CLIS")
+    if expected is None:
+        missing = []
+        if shutil.which("opencode") is None:
+            missing.append("opencode")
+        if shutil.which("claude") is None and shutil.which("codex") is None:
+            missing.append("claude/codex")
+    else:
+        missing = [name for name in expected.split()
+                   if shutil.which(name) is None]
+    for name in missing:
+        print("watchdog: warning: " + name + " not on PATH; "
+              "restarted owners will not be able to dispatch; re-run "
+              "install_wsl.py", flush=True)
+    DEFAULT_STATE.mkdir(parents=True, exist_ok=True)
+    lock_path = DEFAULT_STATE / WATCHDOG_LOCK_FILE
+    with lock_path.open("a+") as stream:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("watchdog: another instance already holds the state lock")
+            return 0
+        try:
+            while True:
+                summary = watchdog_tick()
+                print("watchdog: runs={runs} restarted={restarted} "
+                      "skipped={skipped} failed={failed}".format(**summary),
+                      flush=True)
+                if once:
+                    return 0
+                time.sleep(max(1.0, float(interval)))
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
 
 
 def _owner_heartbeat(folder, state):
@@ -30982,13 +32162,24 @@ def _owner_heartbeat(folder, state):
         pass
 
 
-def _owner_sleep(folder, state, seconds):
-    """Durable cooldown wait; a real stop wins immediately."""
+def _owner_sleep(folder, state, seconds, deadline=None):
+    """Durable cooldown wait; a real stop wins immediately.
+
+    A persisted wall-clock ``deadline`` is authoritative: after laptop suspend
+    ``time.monotonic`` may stand still while the wall clock jumps past it, so the
+    remaining wait is recomputed from ``now()`` on every poll.
+    """
     end = time.monotonic() + max(0.0, float(seconds))
     while True:
         if _run_cancel_action(folder) in {"pause", "cancel"}:
             return False
-        remaining = end - time.monotonic()
+        if deadline:
+            try:
+                remaining = (_clock_moment(deadline) - _clock_moment()).total_seconds()
+            except (TypeError, ValueError):
+                remaining = end - time.monotonic()
+        else:
+            remaining = end - time.monotonic()
         if remaining <= 0:
             return True
         _owner_heartbeat(folder, state)
@@ -31001,15 +32192,25 @@ def _record_recovery_exhaustion(folder, state, view):
     record = _automatic_recovery_record(state, create=True)
     if isinstance(record, dict) and record.get("exhaustion_marker") == marker:
         return
-    reason = (
-        "Automatic recovery is unavailable (%s) after %s/%s transient "
-        "attempts; the run is paused with its current evidence preserved. "
-        "Inspect it, resume deliberately, or reset the retry boundary."
-        % (view.get("state"), view.get("attempts"), view.get("max_attempts")))
+    wait = view.get("wait") or {}
+    if view.get("state") == "quota_exhausted":
+        reason = (wait.get("reason")
+                  or "The configured quota wait cap was exhausted; the run is "
+                     "paused until the provider limit resets or a human decides.")
+    elif view.get("state") == "network_exhausted":
+        reason = (wait.get("reason")
+                  or "The cumulative network wait cap was exhausted; the run is "
+                     "paused with its current evidence preserved.")
+    else:
+        reason = (
+            "Automatic recovery is unavailable (%s) after %s/%s transient "
+            "attempts; the run is paused with its current evidence preserved. "
+            "Inspect it, resume deliberately, or reset the retry boundary."
+            % (view.get("state"), view.get("attempts"), view.get("max_attempts")))
     pause_with(folder, state, reason, "blocked")
     if isinstance(record, dict):
         record["exhaustion_marker"] = marker
-        record["state"] = "exhausted"
+        record["state"] = view.get("state") or "exhausted"
         save(folder, state)
     journal_event(folder, state, "automatic_recovery_exhausted",
                   recovery=view, reason=reason)
@@ -31032,13 +32233,32 @@ def _automatic_owner_step(folder, state):
         return {"action": "stop"}
     if state.get("status") == "uncertain":
         return {"action": "reconcile"}
+    automatic_resume = state.get("automatic_resume")
+    if (isinstance(automatic_resume, dict)
+            and automatic_resume.get("batch_index") == state.get(
+                "batch_index", 0)):
+        # A proven-stopped pre-dispatch inspection or supervisor verification
+        # check did not consume a model budget.  Resume through the ordinary
+        # gated resume path so preflight, control and source checks still run.
+        return {"action": "resume", "reason": automatic_resume.get("reason"),
+                "resume": automatic_resume}
+    wait_view = _automatic_recovery_view(state)
+    if wait_view.get("state") in {"quota_exhausted", "network_exhausted"}:
+        return {"action": "exhaust", "recovery": wait_view}
+    if wait_view.get("state") == "waiting":
+        wait = wait_view.get("wait") or {}
+        return {"action": "sleep",
+                "seconds": wait.get("remaining_seconds") or 0,
+                "deadline": wait.get("resume_not_before"),
+                "recovery": wait_view}
     admission = _automatic_recovery_conditions(state)
-    view = admission.get("view") or _automatic_recovery_view(state)
+    view = admission.get("view") or wait_view
     if admission.get("reason_code") in {"retry_exhausted", "recovery_expired"}:
         return {"action": "exhaust", "recovery": view,
                 "admission": admission}
     if admission.get("reason_code") == "recovery_cooling":
         return {"action": "sleep", "seconds": view.get("cooldown_seconds") or 0,
+                "deadline": view.get("next_attempt_at"),
                 "recovery": view, "admission": admission}
     decision = decision_view(state)
     action = str(decision.get("action") or "")
@@ -31068,6 +32288,55 @@ def serve(run_id):
         return _serve_owned(run_id)
 
 
+def _stop_owner_after_unexpected_error(run_dir, run_id, state, exc):
+    """Leave a visible stop when the continuation owner dies.
+
+    An active attempt identity (job, check or uncertain parallel lane) still has
+    to be reconciled, so that case parks the run as ``uncertain``; otherwise it
+    parks as ``blocked``.  The run lock may be held by an observer or an
+    operator action.  When it cannot be acquired, the owner record and a
+    best-effort journal row are still written before the process exits; the
+    watchdog's rule that a failed owner is never restarted stays unchanged.
+    """
+    error = _safe_progress_text(str(exc), 400) or exc.__class__.__name__
+    reason = "Continuation owner stopped on an unexpected error: " + error
+    parked = False
+    try:
+        try:
+            with exclusive(run_dir):
+                folder, current = load(run_id)
+                if current.get("status") not in FINAL_STATES:
+                    uncertain = bool(
+                        current.get("active_job")
+                        or current.get("active_check")
+                        or _uncertain_parallel_lane_ids(current))
+                    pause_with(folder, current, reason,
+                               "uncertain" if uncertain else "blocked")
+                    journal_event(folder, current, "owner_failed",
+                                  error=error, source="owner")
+                    state = current
+                    parked = True
+        except RunLockContended:
+            pass
+        except Exception:  # noqa: BLE001 - a best-effort stop must not mask the
+            # original failure that the caller is about to re-raise.
+            pass
+        if not parked:
+            try:
+                journal_event(run_dir, state, "owner_failed", error=error,
+                              source="owner_lock_unavailable")
+            except Exception:  # noqa: BLE001 - journal is best effort here.
+                pass
+    finally:
+        # The owner must never stay ``running`` with a dead PID, even when a
+        # best-effort step above raised: the watchdog would restart it forever.
+        try:
+            _write_continuation_owner(run_dir, state, status="failed",
+                                      error=error)
+        except Exception:  # noqa: BLE001 - last best effort before re-raise.
+            pass
+
+
 def _serve_owned(run_id):
     """Durable continuation owner for one saved run.
 
@@ -31079,6 +32348,10 @@ def _serve_owned(run_id):
     validate_workflow()
     run_dir, state = load(run_id)
     assert_state_compatible(state)
+    if _upgrade_recovery_records(state):
+        save(run_dir, state)
+        journal_event(run_dir, state, "recovery_record_upgraded",
+                      policy=AUTOMATIC_RECOVERY_POLICY_VERSION)
     if state.get("status") in FINAL_STATES:
         if _automatic_continuation_enabled(state):
             _write_continuation_owner(run_dir, state, status="complete")
@@ -31149,7 +32422,8 @@ def _serve_owned(run_id):
                 return
             if step == "sleep":
                 if not _owner_sleep(run_dir, state,
-                                    decision.get("seconds") or 0):
+                                    decision.get("seconds") or 0,
+                                    deadline=decision.get("deadline")):
                     _write_continuation_owner(run_dir, state, status="stopped",
                                               error="user stop during cooldown")
                     return
@@ -31164,8 +32438,7 @@ def _serve_owned(run_id):
             except RunLockContended:
                 _owner_sleep(run_dir, state, 0.5)
             except Exception as exc:  # noqa: BLE001 - durable failure boundary
-                _write_continuation_owner(run_dir, state, status="failed",
-                                          error=str(exc))
+                _stop_owner_after_unexpected_error(run_dir, run_id, state, exc)
                 raise
             continue
         try:
@@ -31176,7 +32449,8 @@ def _serve_owned(run_id):
                 if _run_cancel_action(run_dir) in {"pause", "cancel"}:
                     continue
                 if step == "reconcile":
-                    modify_locked(run_dir, state, run_id, "reconcile")
+                    modify_locked(run_dir, state, run_id, "reconcile",
+                                  automatic=True)
                     continue
                 if step == "resume":
                     outcome = modify_locked(run_dir, state, run_id, "resume")
@@ -31250,8 +32524,7 @@ def _serve_owned(run_id):
             # Never duplicate the workflow: retry the same saved state shortly.
             _owner_sleep(run_dir, state, 0.5)
         except Exception as exc:  # noqa: BLE001 - durable failure boundary
-            _write_continuation_owner(run_dir, state, status="failed",
-                                      error=str(exc))
+            _stop_owner_after_unexpected_error(run_dir, run_id, state, exc)
             raise
 
 
@@ -31459,9 +32732,11 @@ def probe_generated_commands(cfg, host, dialect, help_by_provider, project=None)
                 compatible = validate_cli_arguments(command, help_by_provider.get(provider, ""))
                 if compatible:
                     # Probe help on the real option shape without a model launch.
-                    # OpenCode carries the prompt positionally, so drop it; Codex
-                    # carries the stdin marker `-`, which is not an option.
-                    if output_format == "jsonl":
+                    # OpenCode V1 carries the prompt positionally, so drop it;
+                    # V2 reads stdin and has no positional prompt. Codex carries
+                    # the stdin marker `-`, which is not an option.
+                    if (output_format in {"jsonl", "opencode"}
+                            and not prompt_uses_stdin(output_format, command)):
                         probe = list(command[:-1]) + ["--help"]
                     else:
                         probe = [token for token in command if token != "-"] + ["--help"]
@@ -31594,6 +32869,51 @@ def version_info():
     }
 
 
+def _opencode_autoupdate_advisory(project=None):
+    """Non-blocking advice when OpenCode can still upgrade between stages.
+
+    Interactive OpenCode upgrades changed the pinned route under a live run.
+    Dispatch sets its own disable variable, but the operator's interactive use
+    can still replace the binary; a user config with ``"autoupdate": false``
+    keeps the installed route stable. This check never refuses a run.
+    """
+    candidates = []
+    explicit = os.environ.get("OPENCODE_CONFIG")
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME")
+                       or (Path.home() / ".config"))
+    candidates.extend([config_home / "opencode/opencode.json",
+                       config_home / "opencode/opencode.jsonc"])
+    if project is not None:
+        candidates.extend([Path(project) / "opencode.json",
+                           Path(project) / ".opencode/opencode.json"])
+    inspected = []
+    unreadable = []
+    for path in dict.fromkeys(candidates):
+        if not path.is_file():
+            continue
+        inspected.append(str(path))
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            unreadable.append(str(path))
+            continue
+        if isinstance(document, dict) and document.get("autoupdate") is False:
+            return {"state": "disabled", "config": str(path),
+                    "inspected": inspected, "advisory": None}
+    return {
+        "state": "not_disabled",
+        "config": None,
+        "inspected": inspected,
+        "unreadable": unreadable,
+        "advisory": (
+            'OpenCode autoupdate is not disabled. An interactive upgrade between '
+            'stages can change the pinned route. Add "autoupdate": false to '
+            '~/.config/opencode/opencode.json for the duration of unattended '
+            'runs. This advisory never blocks a run.')}
+
+
 def doctor(project: Path, host="codex", routes=None):
     validate_workflow()
     cfg = config()
@@ -31642,6 +32962,10 @@ def doctor(project: Path, host="codex", routes=None):
         checks["opencode_version_policy"] = opencode_version_policy(cfg)
     except RuntimeError as exc:
         checks["opencode_version_policy"] = {"error": str(exc)}
+    checks["autoupdate"] = _opencode_autoupdate_advisory(project)
+    checks["autoupdate_note"] = (
+        "Advisory only: an interactive OpenCode upgrade between stages can change "
+        "the pinned route. Dispatch itself sets OPENCODE_DISABLE_AUTOUPDATE.")
     if checks["commands"].get("opencode"):
         version = checks["versions"].get("opencode", "")
         try:
@@ -32680,6 +34004,164 @@ def validate_planning_trial(cfg, host, enabled, *, declared_risk="ordinary",
             "scope": "initial_plan_only"}
 
 
+MAX_REFERENCED_INPUTS = 8
+MAX_REFERENCED_INPUT_BYTES = 1024 * 1024
+GOAL_ABSOLUTE_PATH_PAT = re.compile(
+    r"(?<![\w:/])(?:[A-Za-z]:[\\/]|~/|/)")
+GOAL_PATH_HARD_DELIMITERS = frozenset('\r\n<>|"`')
+GOAL_PATH_MAX_TOKENS = 32
+GOAL_PATH_MAX_CHARS = 4096
+
+
+def _goal_reference_paths(goal):
+    """Absolute (or home-relative) path candidates in the user's goal text.
+
+    A path may contain spaces.  From every absolute start, extend across
+    following space-separated tokens and keep the longest candidate that is an
+    existing regular file; otherwise keep the first token so a genuinely
+    missing reference is still journaled as ``missing``.  Quoted and backticked
+    paths end at the closing quote.
+    """
+    text = str(goal or "")
+    found = []
+    for match in GOAL_ABSOLUTE_PATH_PAT.finditer(text):
+        start = match.start()
+        quoted_single = start > 0 and text[start - 1] == "'"
+        limit = min(len(text), start + GOAL_PATH_MAX_CHARS)
+        end = limit
+        for index in range(start, limit):
+            char = text[index]
+            if char in GOAL_PATH_HARD_DELIMITERS or (
+                    quoted_single and char == "'"):
+                end = index
+                break
+        segment = text[start:end]
+        spans = [span.span() for span in re.finditer(r"\S+", segment)]
+        if not spans:
+            continue
+        candidates = []
+        for span in spans[:GOAL_PATH_MAX_TOKENS]:
+            candidate = segment[:span[1]].rstrip(".,;:)]}'\"")
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+        existing = None
+        for candidate in candidates:
+            try:
+                path = Path(candidate).expanduser()
+                if path.is_file():
+                    existing = candidate
+            except (OSError, RuntimeError, ValueError):
+                continue
+        chosen = existing or candidates[0]
+        if chosen and chosen not in found:
+            found.append(chosen)
+    return found
+
+
+def _referenced_input_basename(path):
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(path).name or "input")
+    return name[:120] or "input"
+
+
+def collect_goal_referenced_inputs(run_dir, goal, project=None):
+    """Copy referenced readable text briefs into ``<run_dir>/inputs``.
+
+    Returns ``(entries, skipped)``.  Every skip carries a stable reason so the
+    journal can explain exactly why a brief did not reach the Architect.
+    Files inside the run's project checkout are skipped because the Architect
+    reads those live; a copy would only be a stale source snapshot.
+    """
+    inputs = Path(run_dir) / "inputs"
+    entries = []
+    skipped = []
+    project_root = None
+    if project is not None:
+        try:
+            project_root = Path(project).expanduser().resolve()
+        except (OSError, RuntimeError):
+            project_root = None
+    for raw in _goal_reference_paths(goal):
+        path = Path(raw).expanduser()
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            resolved = path
+        if not path.is_absolute():
+            skipped.append({"path": raw, "reason": "not_absolute"})
+            continue
+        if not resolved.exists():
+            skipped.append({"path": str(resolved), "reason": "missing"})
+            continue
+        if not resolved.is_file():
+            skipped.append({"path": str(resolved), "reason": "not_regular_file"})
+            continue
+        if project_root is not None and resolved.is_relative_to(project_root):
+            skipped.append({"path": str(resolved), "reason": "inside_project"})
+            continue
+        if _protected_projection_path(resolved) or _secret_read_name(resolved.name):
+            skipped.append({"path": str(resolved), "reason": "protected_secret"})
+            continue
+        try:
+            size = resolved.stat().st_size
+        except OSError as exc:
+            skipped.append({"path": str(resolved),
+                            "reason": f"unreadable: {exc}"})
+            continue
+        if size > MAX_REFERENCED_INPUT_BYTES:
+            skipped.append({"path": str(resolved), "reason": "too_large",
+                            "bytes": size})
+            continue
+        try:
+            data = resolved.read_bytes()
+        except OSError as exc:
+            skipped.append({"path": str(resolved),
+                            "reason": f"unreadable: {exc}"})
+            continue
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            skipped.append({"path": str(resolved), "reason": "binary"})
+            continue
+        if b"\x00" in data:
+            skipped.append({"path": str(resolved), "reason": "binary"})
+            continue
+        if len(entries) >= MAX_REFERENCED_INPUTS:
+            skipped.append({"path": str(resolved), "reason": "count_limit"})
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        name = f"{digest[:8]}-{_referenced_input_basename(resolved)}"
+        inputs.mkdir(parents=True, exist_ok=True)
+        destination = inputs / name
+        destination.write_bytes(data)
+        try:
+            _restrict_mode(destination, 0o600)
+        except (OSError, NameError):
+            pass
+        entries.append({
+            "original": str(resolved),
+            "relative": f"inputs/{name}",
+            "path": str(destination),
+            "sha256": digest,
+            "bytes": len(data),
+            "authoritative": True,
+        })
+    return entries, skipped
+
+
+def _referenced_inputs_section(entries):
+    if not entries:
+        return ""
+    lines = ["", "", "Referenced inputs:"]
+    for entry in entries:
+        lines.append(f"- {entry['original']} -> {entry['relative']} "
+                     f"(sha256 {entry['sha256']})")
+    lines.append("")
+    lines.append(
+        "Read the run-directory inputs/ copies above as the authoritative "
+        "brief. They are exact copies of the referenced files.")
+    return "\n".join(lines)
+
+
 def create_run(*, project, goal=None, goal_file=None, host=None,
                plan_approval=False, require_explorer=False, approved_handoff=None,
                authorize_handoff=False, skip_doctor=False, interactive=False,
@@ -32769,9 +34251,14 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
     try:
         folder.mkdir(parents=True, exist_ok=False, mode=STATE_DIR_MODE)
         _restrict_mode(folder, STATE_DIR_MODE)
+        referenced_inputs, skipped_references = collect_goal_referenced_inputs(
+            folder, goal, project)
+        if referenced_inputs:
+            goal = goal.rstrip() + _referenced_inputs_section(referenced_inputs)
         stored_skills = _store_skill_artifacts(folder, skill_assignments)
         state = {"id": identifier, "created_at": now(), "project": str(project),
                  "host": host, "goal": goal, "baseline": baseline,
+                 "referenced_inputs": referenced_inputs,
                  "schema_version": STATE_SCHEMA_VERSION,
                  "supervisor_version": SUPERVISOR_VERSION,
                  "config_schema_version": CONFIG_SCHEMA_VERSION,
@@ -32882,11 +34369,19 @@ def create_run(*, project, goal=None, goal_file=None, host=None,
                       explorer_policy=policy,
                       ordinary_planning_trial=bool(trial),
                       skills=_skill_summary(state),
+                      referenced_inputs=referenced_inputs,
+                      skipped_references=skipped_references,
                       parallel_permission=state.get("parallel_permission"),
                       permission_preflight={
                           "ok": preflight["ok"],
                           "missing": len(preflight["missing"]),
                           "advisories": len(preflight["advisories"])})
+        if skipped_references:
+            journal_event(folder, state, "referenced_inputs_skipped",
+                          skipped=skipped_references,
+                          reason="unreadable, secret, binary, missing, too "
+                                 "large, inside the project checkout, or over "
+                                 "the count limit")
         return identifier, folder, state
     except BaseException:
         release_checkout_lease({"id": identifier, "project": str(project),
@@ -34026,7 +35521,7 @@ def _approve_plan_transition_locked(folder, state, run_id, *,
 
 def modify_locked(folder, state, run_id, action, role=None, retry_verification=False,
                   launch_missing=False, evidence=None, authorization=None,
-                  consult_id=None, expected_confirmation=None):
+                  consult_id=None, expected_confirmation=None, automatic=False):
     if action == "approve-plan":
         return _approve_plan_transition_locked(
             folder, state, run_id, authorization=authorization,
@@ -34080,6 +35575,9 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         journal_event(folder, state, "fallback_approved", role=role)
         return True
     if action == "resume":
+        # A v1 recovery record upgrades to v2 on the first write transition.
+        # The upgrade never reopens an exhausted boundary.
+        _upgrade_recovery_records(state)
         # Bind this explicit resume to the exact control request it read.  A
         # Stop published while preflight/reconciliation/ownership checks run
         # advances the revision and stays authoritative.
@@ -34189,6 +35687,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                 "prerequisites": [], "boundary": control_binding}
         state["status"] = "running"
         state["pause_reason"] = None
+        state.pop("automatic_resume", None)
         save(folder, state)
         _resume_key, resume_attempt = _pending_retry_attempt(state)
         resume_session = state.get("retry_session") or {}
@@ -34215,6 +35714,10 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
         # the action that the read-only status reports for a proven-stopped
         # target.  A live or unproven identity still fails closed.
         reconcile_target = (state.get("active_job") or state.get("active_check"))
+        reconcile_phase = state.get("phase")
+        reconciled_check = copy.deepcopy(state.get("active_check") or {})
+        inspections = {}
+        proven_by_attempt = {}
         if state["status"] != "uncertain" and not (
                 state["status"] == "running"
                 and (retry_verification or reconcile_target)):
@@ -34265,6 +35768,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             if not item:
                 continue
             inspection = inspect_execution(item, run_id=state.get("id"), include_run=True)
+            inspections[target] = inspection
             if inspection["survivors"]:
                 raise RuntimeError(
                     f"{target} has surviving marked process(es) "
@@ -34278,6 +35782,22 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                 if launch_missing and reason == "no_process_identity":
                     _record_launch_missing(folder, state, target, item, evidence,
                                            run_id=state.get("id"), include_run=True)
+                elif automatic and reason == "no_process_identity":
+                    proof = _prove_missing_identity_stopped(
+                        folder, state, target, item, inspection)
+                    if proof is None:
+                        raise RuntimeError(
+                            f"{target} execution identity is unproven ({_containment_detail(inspection)}); "
+                            "inspect it before reconciliation. If no launch record identity exists, use "
+                            "`orchestrator.py reconcile <run> --launch-missing --evidence '<inspection>'`.")
+                    _record_launch_missing(
+                        folder, state, target, item,
+                        "automatic proof: " + json.dumps(
+                            proof, sort_keys=True, ensure_ascii=False),
+                        run_id=state.get("id"), include_run=True)
+                    _record_automatic_identity_reconciliation(
+                        folder, state, target, item, proof)
+                    proven_by_attempt[target] = proof
                 elif reason == "pid_reused":
                     # A start-time mismatch proves the recorded process exited.
                     # The replacement is a different process and stays untouched;
@@ -34287,6 +35807,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                         reason="pid_reused",
                         evidence="recorded PID start time no longer matches; "
                                  "the replacement process is not owned and was not signalled")
+                    proven_by_attempt[target] = {"method": "pid_reused"}
                 else:
                     raise RuntimeError(
                         f"{target} execution identity is unproven ({_containment_detail(inspection)}); "
@@ -34341,11 +35862,28 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             # attested stopped source.  Preserve the attempt's exact boundary and
             # surface any later edit as a durable conflict with both versions.
             index = _attempt_batch_index(state, reconciled_job)
-            boundary = _attempt_boundary_for_job(state, reconciled_job, index)
-            if boundary is None:
-                boundary = _attempt_boundary_from_evidence(
-                    state, reconciled_job, index)
-            if boundary is None:
+            job_inspection = inspections.get("active_job") or {}
+            proven = bool(job_inspection.get("stopped")
+                          or proven_by_attempt.get("active_job"))
+            adoption = (_interrupted_writer_adoptable(
+                state, reconciled_job, inspection=job_inspection,
+                proven=proven, lane_targets=lane_targets)
+                if automatic else None)
+            if adoption is not None:
+                # The Implementer was killed mid-edit and its partial edits are
+                # the only continuation base.  The checkout lease still proves
+                # no other run/owner touched it, so adopt the observed checkout.
+                if _adopt_interrupted_writer(folder, state, reconciled_job,
+                                             proof=adoption,
+                                             index=index) is None:
+                    adoption = None
+            boundary = None
+            if adoption is None:
+                boundary = _attempt_boundary_for_job(state, reconciled_job, index)
+                if boundary is None:
+                    boundary = _attempt_boundary_from_evidence(
+                        state, reconciled_job, index)
+            if adoption is None and boundary is None:
                 try:
                     observed = _source_observation(state["project"])
                 except (OSError, RuntimeError, subprocess.SubprocessError,
@@ -34358,7 +35896,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                 journal_event(folder, state, "writer_source_boundary_conflict",
                               job_id=reconciled_job.get("id"),
                               batch_index=index, attested=False)
-            else:
+            elif adoption is None:
                 try:
                     observed = _source_observation(state["project"])
                 except (OSError, RuntimeError, subprocess.SubprocessError,
@@ -34422,12 +35960,20 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                     reason_code = "containment_or_authority_failure"
                     budgeted = False
                 else:
-                    # Reuse the single failure classifier so an unchanged
-                    # deterministic report/contract error keeps zero automatic
-                    # redispatch after reconciliation too.
-                    classification = classify_dispatch_failure(
-                        RuntimeError(error or "worker exited without a report"),
-                        spawned=True, stopped=True)
+                    # A proven-stopped attempt with no recorded error is a lost
+                    # worker (sleep/reboot/kill), not a deterministic report
+                    # failure.  It is one budgeted transient attempt.
+                    if not error.strip():
+                        classification = {
+                            "failure_class": "worker_lost",
+                            "reason_code": "worker_lost",
+                            "budgeted": True, "outcome": "failed"}
+                    else:
+                        # Reuse the single failure classifier for a recorded
+                        # error so an unchanged report/contract cause keeps
+                        # zero automatic redispatch after reconciliation too.
+                        classification = classify_dispatch_failure(
+                            RuntimeError(error), spawned=True, stopped=True)
                     failure_class = classification["failure_class"]
                     reason_code = classification["reason_code"]
                     budgeted = classification["budgeted"]
@@ -34471,6 +36017,51 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             state["check_progress"] = None
             state["corrections"] = max(0, state.get("corrections", 0) - 1)
             state["correction"] = ""
+        verification_bound_exhausted = False
+        if automatic and reconciled_check:
+            check_phase = reconcile_phase or state.get("phase")
+            candidate = reconciled_check.get("candidate_hash")
+            if reconciled_check.get("kind") == "opencode_inspection":
+                state["automatic_resume"] = {
+                    "version": 1, "at": now(), "batch_index": state.get(
+                        "batch_index", 0),
+                    "reason": "interrupted_inspection",
+                    "check_id": reconciled_check.get("id")}
+                journal_event(folder, state, "interrupted_inspection_resumable",
+                              check_id=reconciled_check.get("id"),
+                              batch_index=state.get("batch_index", 0))
+            elif check_phase == "verify":
+                reruns = state.get("interrupted_verification_reruns")
+                if (isinstance(reruns, dict)
+                        and reruns.get("batch_index") == state.get(
+                            "batch_index", 0)
+                        and reruns.get("candidate_hash") == candidate):
+                    count = int(reruns.get("count") or 0) + 1
+                else:
+                    count = 1
+                state["interrupted_verification_reruns"] = {
+                    "version": 1, "batch_index": state.get("batch_index", 0),
+                    "candidate_hash": candidate, "count": count,
+                    "updated_at": now()}
+                if count > 3:
+                    verification_bound_exhausted = True
+                    state.pop("automatic_resume", None)
+                    state["pause_reason"] = (
+                        "Supervisor verification was interrupted three times for "
+                        "this batch candidate; the run is blocked instead of "
+                        "restarting the same checks again.")
+                else:
+                    state["automatic_resume"] = {
+                        "version": 1, "at": now(),
+                        "batch_index": state.get("batch_index", 0),
+                        "reason": "interrupted_verification",
+                        "check_id": reconciled_check.get("id"),
+                        "candidate_hash": candidate, "count": count}
+                    journal_event(
+                        folder, state, "interrupted_verification_resumable",
+                        check_id=reconciled_check.get("id"),
+                        batch_index=state.get("batch_index", 0), count=count,
+                        bound=3)
         pending = state.get("permission_blocked") or state.get("parallel_blocked")
         # Derive the copy from the typed disposition and its real
         # prerequisites.  A proven-stopped transient Reviewer reset is an
@@ -34486,7 +36077,11 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                      or reconciled_job.get("permission_blocked")))
         disposition = decision_view(state)
         reason_code = disposition.get("reason_code")
-        if isinstance(pending, dict):
+        if verification_bound_exhausted:
+            # Keep the bound-specific reason written above; a generic
+            # reconcile message would hide why the run stopped.
+            pass
+        elif isinstance(pending, dict):
             state["pause_reason"] = (
                 "Reconciled the proven-stopped attempt; the pending scoped "
                 "authorization requirement is retained")
@@ -34511,7 +36106,10 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
             state["pause_reason"] += (
                 "; proven-stopped lane(s) " + ", ".join(sorted(lane_targets))
                 + " will resume only unfinished work")
-        save(folder, state)
+        if verification_bound_exhausted:
+            pause_with(folder, state, state.get("pause_reason"), "blocked")
+        else:
+            save(folder, state)
         journal_event(folder, state, "reconciled", job=reconciled_job.get("id"),
                       retry_session=state.get("retry_session"),
                       lanes=lane_targets)
@@ -35446,7 +37044,7 @@ RETRY_ATTEMPT_STATES = frozenset({
 CONTINUATION_VERSION = 1
 CONTINUATION_OWNER_FILE = "continuation-owner.json"
 OWNERSHIP_LOCK_FILE = "ownership.lock"
-AUTOMATIC_RECOVERY_POLICY_VERSION = 1
+AUTOMATIC_RECOVERY_POLICY_VERSION = 2
 AUTOMATIC_RECOVERY_MAX_ATTEMPTS = 5
 AUTOMATIC_RECOVERY_WINDOW_SECONDS = 6 * 60 * 60
 AUTOMATIC_RECOVERY_COOLDOWN_BASE_SECONDS = float(
@@ -35469,6 +37067,14 @@ def _recovery_policy_descriptor():
         "window_seconds": AUTOMATIC_RECOVERY_WINDOW_SECONDS,
         "cooldown_base_seconds": AUTOMATIC_RECOVERY_COOLDOWN_BASE_SECONDS,
         "cooldown_max_seconds": AUTOMATIC_RECOVERY_COOLDOWN_MAX_SECONDS,
+        "failure_classes": sorted(DISPATCH_FAILURE_CLASSES),
+        "quota_min_wait_seconds": QUOTA_WAIT_MIN_SECONDS,
+        "quota_probe_seconds": QUOTA_WAIT_PROBE_SECONDS,
+        "quota_max_wait_hours": QUOTA_WAIT_DEFAULT_MAX_HOURS,
+        "network_fast_failure_seconds": NETWORK_FAST_FAILURE_SECONDS,
+        "network_backoff_base_seconds": NETWORK_BACKOFF_BASE_SECONDS,
+        "network_backoff_max_seconds": NETWORK_BACKOFF_MAX_SECONDS,
+        "network_max_wait_seconds": NETWORK_WAIT_MAX_SECONDS,
     }
 
 
@@ -35478,6 +37084,13 @@ def _clock_moment(value=None):
         return dt.datetime.fromisoformat(value or now())
     except (TypeError, ValueError):
         return dt.datetime.fromisoformat(now())
+
+
+def _as_aware(moment):
+    """Normalize a parsed clock to the local zone when it arrived naive."""
+    if moment is not None and moment.tzinfo is None:
+        return moment.astimezone()
+    return moment
 
 
 def _timestamp_at(moment):
@@ -35501,7 +37114,64 @@ def _new_recovery_record(key):
                     seconds=AUTOMATIC_RECOVERY_WINDOW_SECONDS)),
             "next_attempt_at": None, "last_failure_class": None,
             "last_failure_at": None, "exhausted": False,
+            "resume_not_before": None, "wait_class": None,
+            "wait_reason": None, "wait_source": None,
+            "quota_wait_seconds": 0.0, "network_wait_seconds": 0.0,
+            "quota_exhausted": False, "network_exhausted": False,
+            "streak_started_at": None, "completed_at": None,
             "state": "idle"}
+
+
+_RECOVERY_V2_FIELDS = {
+    "resume_not_before": None, "wait_class": None, "wait_reason": None,
+    "wait_source": None, "quota_wait_seconds": 0.0,
+    "network_wait_seconds": 0.0, "quota_exhausted": False,
+    "network_exhausted": False, "streak_started_at": None,
+    "completed_at": None,
+}
+
+
+def _upgrade_recovery_record(record):
+    """Upgrade a v1 recovery record in place without reopening exhaustion."""
+    if not isinstance(record, dict):
+        return record
+    try:
+        version = int(record.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if version < AUTOMATIC_RECOVERY_POLICY_VERSION:
+        for field, default in _RECOVERY_V2_FIELDS.items():
+            record.setdefault(field, default)
+        record["version"] = AUTOMATIC_RECOVERY_POLICY_VERSION
+        record["policy"] = _recovery_policy_descriptor()
+        record["upgraded_from_version"] = version
+        record["upgraded_at"] = now()
+        # ``exhausted`` and the attempt ledger stay exactly as recorded: a v1
+        # exhausted boundary is not reopened by a version upgrade.
+    return record
+
+
+def _upgrade_recovery_records(state):
+    if not isinstance(state, dict):
+        return False
+    changed = False
+    history = state.get("automatic_recovery_by_boundary")
+    records = []
+    if isinstance(history, dict):
+        records.extend(history.values())
+    records.append(state.get("automatic_recovery"))
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        try:
+            version = int(record.get("version") or 1)
+        except (TypeError, ValueError):
+            version = 1
+        if version < AUTOMATIC_RECOVERY_POLICY_VERSION:
+            _upgrade_recovery_record(record)
+            changed = True
+    return changed
+
 
 
 def _recovery_history(state, *, create=False):
@@ -35531,15 +37201,17 @@ def _automatic_recovery_record(state, *, key=None, create=False):
     key = key or retry_boundary_key(state)
     history = _recovery_history(state, create=False)
     if isinstance(history, dict) and isinstance(history.get(key), dict):
+        record = _upgrade_recovery_record(history[key])
         if create and key == retry_boundary_key(state):
-            state["automatic_recovery"] = history[key]
-        return history[key]
+            state["automatic_recovery"] = record
+        return record
     legacy = state.get("automatic_recovery")
     if isinstance(legacy, dict) and legacy.get("boundary_key") == key:
+        record = _upgrade_recovery_record(legacy)
         if create:
             history = _recovery_history(state, create=True)
-            history[key] = legacy
-        return legacy
+            history[key] = record
+        return record
     if not create:
         return _new_recovery_record(key)
     history = _recovery_history(state, create=True)
@@ -35550,10 +37222,99 @@ def _automatic_recovery_record(state, *, key=None, create=False):
     return record
 
 
+def _streak_attempts(boundary):
+    """Attempts since the last successful attempt at this boundary."""
+    attempts = [item for item in (boundary or {}).get("attempts") or []
+                if isinstance(item, dict)]
+    last_complete = -1
+    for index, item in enumerate(attempts):
+        if item.get("outcome") == "complete":
+            last_complete = index
+    return attempts[last_complete + 1:]
+
+
+def _recovery_record_exists(state, key):
+    history = state.get("automatic_recovery_by_boundary")
+    if isinstance(history, dict) and isinstance(history.get(key), dict):
+        return True
+    legacy = state.get("automatic_recovery")
+    return isinstance(legacy, dict) and legacy.get("boundary_key") == key
+
+
 def _recovery_transient_failures(state, boundary):
-    return [item for item in (boundary or {}).get("attempts") or []
-            if isinstance(item, dict) and item.get("budgeted")
-            and item.get("failure_class") in {"transient", "rate_limit"}]
+    return [item for item in _streak_attempts(boundary)
+            if item.get("budgeted")
+            and item.get("failure_class") in {
+                "transient", "rate_limit", "worker_lost", "network"}]
+
+
+def _format_wait_duration(seconds):
+    seconds = max(0, int(seconds or 0))
+    hours, remainder = divmod(seconds, 3600)
+    minutes = remainder // 60
+    if hours:
+        return f"{hours} h {minutes} m"
+    return f"{minutes} m"
+
+
+def _local_deadline_text(deadline):
+    if deadline is None:
+        return None
+    try:
+        moment = _clock_moment(deadline)
+    except (ValueError, TypeError):
+        return None
+    local = moment.astimezone()
+    today = dt.datetime.now().astimezone().date()
+    if local.date() == today:
+        return local.strftime("%H:%M")
+    return local.strftime("%Y-%m-%d %H:%M")
+
+
+def _recovery_wait_view(record, moment):
+    """Future/past/exhausted projection of one persisted quota/network wait."""
+    if not isinstance(record, dict):
+        return None
+    wait_class = record.get("wait_class")
+    deadline = record.get("resume_not_before")
+    if not wait_class or not deadline:
+        return None
+    try:
+        deadline_moment = _as_aware(_clock_moment(deadline))
+    except (ValueError, TypeError):
+        return None
+    moment = _as_aware(moment)
+    policy = record.get("policy") or {}
+    if wait_class == "quota":
+        cumulative = float(record.get("quota_wait_seconds") or 0)
+        cap_hours = float(policy.get("quota_max_wait_hours")
+                          or QUOTA_WAIT_DEFAULT_MAX_HOURS)
+        cap = cap_hours * 3600
+        provider = "Claude" if "claude" in str(
+            record.get("wait_reason") or "").casefold() else "provider"
+        label = f"{provider} usage reset"
+    else:
+        cumulative = float(record.get("network_wait_seconds") or 0)
+        cap = float(policy.get("network_max_wait_seconds")
+                    or NETWORK_WAIT_MAX_SECONDS)
+        label = "network recovery"
+    remaining = max(0.0, (deadline_moment - moment).total_seconds())
+    exhausted = bool(record.get("quota_exhausted")
+                     or record.get("network_exhausted"))
+    local = _local_deadline_text(deadline)
+    text = (
+        f"Waiting for {label} until {local} "
+        f"({wait_class}, {_format_wait_duration(cumulative)} of "
+        f"{_format_wait_duration(cap)})")
+    return {
+        "class": wait_class, "resume_not_before": deadline,
+        "local_deadline": local, "reason": record.get("wait_reason"),
+        "source": record.get("wait_source"),
+        "cumulative_seconds": round(cumulative, 1),
+        "cap_seconds": round(cap, 1),
+        "remaining_seconds": round(remaining, 1),
+        "future": remaining > 0, "exhausted": exhausted, "text": text,
+    }
 
 
 def _automatic_recovery_view(state, *, key=None, now_moment=None):
@@ -35563,7 +37324,8 @@ def _automatic_recovery_view(state, *, key=None, now_moment=None):
     if record is None:
         return {"enabled": False, "state": "manual", "policy": None,
                 "next_attempt_at": None, "cooldown_seconds": 0,
-                "attempts": 0, "max_attempts": AUTOMATIC_RECOVERY_MAX_ATTEMPTS}
+                "attempts": 0, "max_attempts": AUTOMATIC_RECOVERY_MAX_ATTEMPTS,
+                "wait": None}
     boundary = _retry_boundary_for_key(state, key)
     failures = _recovery_transient_failures(state, boundary)
     attempts = max(int(record.get("attempts") or 0), len(failures))
@@ -35572,7 +37334,14 @@ def _automatic_recovery_view(state, *, key=None, now_moment=None):
     expires = _recovery_moment(record.get("window_expires_at"))
     cooldown = (max(0, (next_at - moment).total_seconds())
                 if next_at is not None else 0)
-    if record.get("state") == "complete":
+    wait = _recovery_wait_view(record, moment)
+    if wait and wait.get("exhausted"):
+        state_name = ("quota_exhausted" if wait["class"] == "quota"
+                      else "network_exhausted")
+    elif wait and wait.get("future"):
+        state_name = "waiting"
+        cooldown = wait["remaining_seconds"]
+    elif record.get("state") == "complete":
         state_name = "complete"
         cooldown = 0
     elif record.get("exhausted") or (failures and attempts >= int(
@@ -35602,6 +37371,9 @@ def _automatic_recovery_view(state, *, key=None, now_moment=None):
         "cooldown_seconds": round(cooldown, 1),
         "last_failure_class": record.get("last_failure_class"),
         "last_failure_at": record.get("last_failure_at"),
+        "wait": wait,
+        "wait_complete": bool(wait and not wait.get("future")
+                              and not wait.get("exhausted")),
     }
 
 
@@ -35671,12 +37443,23 @@ def _automatic_recovery_conditions(state, boundary=None, *, key=None,
             and boundary.get("exhausted_reason") not in {None, "retry_budget"}):
         return {"allowed": False, "reason": boundary.get("exhausted_reason")
                 or "not_transient", "reason_code": "retry_exhausted"}
+    view = _automatic_recovery_view(state, key=key, now_moment=now_moment)
+    if view.get("state") in {"quota_exhausted", "network_exhausted"}:
+        return {"allowed": False, "reason": view["state"],
+                "reason_code": "retry_exhausted", "view": view}
+    if view.get("state") == "waiting":
+        return {"allowed": False, "reason": "waiting",
+                "reason_code": "recovery_waiting", "view": view}
+    if view.get("wait_complete"):
+        return {"allowed": True, "reason": "wait_complete",
+                "reason_code": "recovery_ready", "view": view,
+                "boundary": boundary}
     failures = _recovery_transient_failures(state, boundary)
     if not failures:
         return {"allowed": False, "reason": "no_transient_failure",
                 "reason_code": "no_transient_failure"}
-    deterministic = [item for item in boundary.get("attempts") or []
-                     if isinstance(item, dict) and item.get("budgeted")
+    deterministic = [item for item in _streak_attempts(boundary)
+                     if item.get("budgeted")
                      and item.get("failure_class") == "deterministic"]
     if deterministic:
         return {"allowed": False, "reason": "deterministic_failure",
@@ -35685,7 +37468,6 @@ def _automatic_recovery_conditions(state, boundary=None, *, key=None,
            or item.get("source_intact") is not True for item in failures):
         return {"allowed": False, "reason": "recovery_unproven",
                 "reason_code": "recovery_unproven"}
-    view = _automatic_recovery_view(state, key=key, now_moment=now_moment)
     if view["state"] == "exhausted":
         return {"allowed": False, "reason": "exhausted",
                 "reason_code": "retry_exhausted", "view": view}
@@ -35840,7 +37622,7 @@ def retry_boundary_exhausted(state, *, phase=None, batch_index=None, lane=None):
         if (not admission.get("allowed")
                 and admission.get("reason_code") in {
                     "recovery_cooling", "recovery_expired",
-                    "recovery_unproven"}):
+                    "recovery_unproven", "recovery_waiting"}):
             return {"reason_code": admission.get("reason_code"),
                     "boundary_key": key,
                     "attempts": list(boundary.get("attempts") or []),
@@ -35854,8 +37636,9 @@ def _last_retry_failure(state, *, phase=None, batch_index=None, lane=None):
         state, phase=phase, batch_index=batch_index, lane=lane)
     if boundary is None:
         return None
-    failures = [item for item in boundary.get("attempts") or []
-                if item.get("budgeted")]
+    failures = [item for item in _streak_attempts(boundary)
+                if item.get("budgeted")
+                or item.get("failure_class") in {"quota", "network"}]
     return failures[-1] if failures else None
 
 
@@ -35883,13 +37666,32 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
                     "automatic": False}
         return {"allowed": False, "reason_code": "attempt_pending_recovery",
                 "boundary_key": key, "recover": last, "automatic": False}
-    budgeted = [item for item in attempts if item.get("budgeted")]
+    budgeted = [item for item in _streak_attempts(boundary)
+                if item.get("budgeted")]
+    # A persisted quota/network deadline is authoritative even when no budgeted
+    # failure exists.  A past deadline clears the wait and admits the same stage.
+    view = _automatic_recovery_view(state, key=key)
+    if view.get("state") in {"quota_exhausted", "network_exhausted"}:
+        return {"allowed": False, "reason_code": "retry_exhausted",
+                "reason": view["state"], "boundary_key": key,
+                "automatic": True, "recovery": view, "attempts": list(attempts)}
+    if view.get("state") == "waiting":
+        return {"allowed": False, "reason_code": "recovery_waiting",
+                "reason": "waiting", "boundary_key": key,
+                "automatic": True, "recovery": view, "attempts": list(attempts)}
+    if view.get("wait_complete"):
+        recovery_record = _automatic_recovery_record(state, key=key, create=True)
+        if isinstance(recovery_record, dict):
+            recovery_record.update({
+                "resume_not_before": None, "wait_class": None,
+                "wait_reason": None, "wait_source": None})
     # Every automatic transient retry is admitted through the one persisted
     # recovery decision, including when the ledger count cap has not been hit.
     # This is the gate the old code skipped: a status of ``expired``/``cooling``
     # could still reserve and launch another paid attempt.
     prior_transient = [item for item in budgeted
-                       if item.get("failure_class") in {"transient", "rate_limit"}]
+                       if item.get("failure_class") in {
+                           "transient", "rate_limit", "worker_lost", "network"}]
     if prior_transient and _automatic_continuation_enabled(state):
         admission = _automatic_recovery_conditions(state, boundary, key=key)
         if not admission.get("allowed"):
@@ -35919,7 +37721,8 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
             "reason": "proven transient recovery within the bounded window"})
         boundary["exhausted"] = False
         boundary["exhausted_reason"] = None
-    budgeted = [item for item in attempts if item.get("budgeted")]
+    budgeted = [item for item in _streak_attempts(boundary)
+                if item.get("budgeted")]
     deterministic = [item for item in budgeted
                      if item.get("failure_class") == "deterministic"]
     if deterministic:
@@ -35931,7 +37734,8 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
                 "failure_class": "deterministic",
                 "attempts": list(attempts)}
     transient = [item for item in budgeted
-                 if item.get("failure_class") in {"transient", "rate_limit"}]
+                 if item.get("failure_class") in {
+                     "transient", "rate_limit", "worker_lost", "network"}]
     if transient:
         if any(item.get("stopped") is not True
                or item.get("source_intact") is not True for item in transient):
@@ -35972,7 +37776,9 @@ def reserve_stage_attempt(state, *, phase=None, batch_index=None, lane=None,
 def close_retry_attempt(state, *, outcome, reason_code="complete",
                         attempt=None, attempt_id=None, job_id=None,
                         failure_class=None, attempt_state=None, stopped=None,
-                        source_intact=None, budgeted=None, at=None):
+                        source_intact=None, budgeted=None, at=None,
+                        wait_until=None, wait_source=None,
+                        quota_cap_seconds=None):
     """Atomically close exactly one reserved/dispatched attempt.
 
     This is the single closure path used by genuine completion, verified
@@ -36016,57 +37822,155 @@ def close_retry_attempt(state, *, outcome, reason_code="complete",
                           else record.get("source_intact")),
     })
     if budgeted is None:
-        budgeted = failure_class in {"transient", "rate_limit", "deterministic"}
+        budgeted = failure_class in {"transient", "rate_limit", "deterministic",
+                                     "worker_lost"}
     record["budgeted"] = bool(budgeted)
+    finished_at = record["finished_at"]
+    finished_moment = _as_aware(_clock_moment(finished_at))
     if failure_class == "deterministic" and budgeted:
         boundary["exhausted"] = True
         boundary["exhausted_reason"] = "deterministic_failure"
     elif outcome == "complete":
-        boundary["last_complete_at"] = record["finished_at"]
-    failures = [item for item in boundary.get("attempts") or []
-                if item.get("budgeted")]
-    transient = [item for item in failures
-                 if item.get("failure_class") in {"transient", "rate_limit"}]
+        boundary["last_complete_at"] = finished_at
+    streak = _streak_attempts(boundary)
+    transient = [item for item in streak
+                 if item.get("budgeted")
+                 and item.get("failure_class") in {
+                     "transient", "rate_limit", "worker_lost", "network"}]
     if len(transient) >= _retry_capacity(state, boundary):
         boundary["exhausted"] = True
         boundary["exhausted_reason"] = "retry_budget"
-    recovery = _automatic_recovery_record(
-        state, key=key, create=bool(transient))
+    recovery_exists = _recovery_record_exists(state, key)
+    persist_recovery = (bool(transient)
+                        or failure_class in {"quota", "network"}
+                        or (outcome == "complete" and recovery_exists))
+    if persist_recovery:
+        recovery = _automatic_recovery_record(state, key=key, create=True)
+    elif outcome == "complete":
+        recovery = None
+    else:
+        recovery = _automatic_recovery_record(state, key=key, create=False)
     if isinstance(recovery, dict):
+        if (failure_class in {"transient", "rate_limit", "worker_lost", "network"}
+                and budgeted and len(transient) == 1):
+            # The six-hour window starts at the first budgeted failure of the
+            # current streak, not at the previous success.
+            recovery["window_started_at"] = finished_at
+            recovery["window_expires_at"] = _timestamp_at(
+                finished_moment + dt.timedelta(
+                    seconds=AUTOMATIC_RECOVERY_WINDOW_SECONDS))
+            recovery["streak_started_at"] = finished_at
         if outcome == "complete":
-            recovery.update({"state": "complete", "next_attempt_at": None,
-                             "cooldown_seconds": 0,
-                             "completed_at": record["finished_at"]})
-        elif failure_class in {"transient", "rate_limit"}:
+            # One success at this boundary ends the streak: budget, window and
+            # quota/network waiting reset together.
+            recovery.update({
+                "state": "complete", "next_attempt_at": None,
+                "cooldown_seconds": 0, "completed_at": finished_at,
+                "attempts": 0, "exhausted": False,
+                "window_started_at": finished_at,
+                "window_expires_at": _timestamp_at(
+                    finished_moment + dt.timedelta(
+                        seconds=AUTOMATIC_RECOVERY_WINDOW_SECONDS)),
+                "resume_not_before": None, "wait_class": None,
+                "wait_reason": None, "wait_source": None,
+                "quota_wait_seconds": 0.0, "network_wait_seconds": 0.0,
+                "quota_exhausted": False, "network_exhausted": False,
+                "streak_started_at": finished_at})
+        elif failure_class == "quota":
+            recovery["last_failure_class"] = "quota"
+            recovery["last_failure_at"] = finished_at
+            deadline = wait_until or _timestamp_at(
+                finished_moment + dt.timedelta(seconds=QUOTA_WAIT_PROBE_SECONDS))
+            try:
+                wait_seconds = max(0.0, (
+                    _clock_moment(deadline) - finished_moment).total_seconds())
+            except (TypeError, ValueError):
+                wait_seconds = QUOTA_WAIT_PROBE_SECONDS
+            cumulative = (float(recovery.get("quota_wait_seconds") or 0)
+                          + wait_seconds)
+            cap = float(quota_cap_seconds or (_quota_wait_cap_seconds(None)))
+            text = "Provider usage/rate limit"
+            recovery.update({
+                "attempts": len(transient),
+                "resume_not_before": deadline, "wait_class": "quota",
+                "wait_source": wait_source or "provider reset",
+                "wait_reason": text,
+                "quota_wait_seconds": round(cumulative, 3),
+                "next_attempt_at": deadline,
+                "cooldown_seconds": round(wait_seconds, 3),
+                "state": "waiting"})
+            if cumulative > cap:
+                recovery["quota_exhausted"] = True
+                recovery["state"] = "quota_exhausted"
+                recovery["wait_reason"] = (
+                    "Provider usage/rate limit exceeded the configured "
+                    f"{_format_wait_duration(cap)} quota wait cap")
+        elif failure_class == "network" and not budgeted:
+            recovery["last_failure_class"] = "network"
+            recovery["last_failure_at"] = finished_at
+            fast_failures = [item for item in streak
+                             if item.get("failure_class") == "network"
+                             and not item.get("budgeted")]
+            delay = min(NETWORK_BACKOFF_MAX_SECONDS,
+                        NETWORK_BACKOFF_BASE_SECONDS
+                        * (2 ** max(0, len(fast_failures) - 1)))
+            deadline = wait_until or _timestamp_at(
+                finished_moment + dt.timedelta(seconds=delay))
+            try:
+                wait_seconds = max(0.0, (
+                    _clock_moment(deadline) - finished_moment).total_seconds())
+            except (TypeError, ValueError):
+                wait_seconds = delay
+            cumulative = (float(recovery.get("network_wait_seconds") or 0)
+                          + wait_seconds)
+            recovery.update({
+                "attempts": len(transient),
+                "resume_not_before": deadline, "wait_class": "network",
+                "wait_source": wait_source or "fast network failure backoff",
+                "wait_reason": "Network unreachable before the stage did work",
+                "network_wait_seconds": round(cumulative, 3),
+                "next_attempt_at": deadline,
+                "cooldown_seconds": round(wait_seconds, 3),
+                "state": "waiting"})
+            if cumulative >= NETWORK_WAIT_MAX_SECONDS:
+                recovery["network_exhausted"] = True
+                recovery["state"] = "network_exhausted"
+                recovery["wait_reason"] = (
+                    "Network failures exceeded the "
+                    f"{_format_wait_duration(NETWORK_WAIT_MAX_SECONDS)} "
+                    "cumulative wait cap")
+        elif failure_class in {"transient", "rate_limit", "worker_lost", "network"}:
             recovery["attempts"] = len(transient)
             recovery["last_failure_class"] = failure_class
-            recovery["last_failure_at"] = record["finished_at"]
+            recovery["last_failure_at"] = finished_at
             delay = min(
                 AUTOMATIC_RECOVERY_COOLDOWN_MAX_SECONDS,
                 AUTOMATIC_RECOVERY_COOLDOWN_BASE_SECONDS
                 * (2 ** max(0, len(transient) - 1)))
             recovery["cooldown_seconds"] = round(delay, 3)
             recovery["next_attempt_at"] = _timestamp_at(
-                _clock_moment(record["finished_at"])
-                + dt.timedelta(seconds=delay))
+                finished_moment + dt.timedelta(seconds=delay))
             recovery["state"] = "cooling" if delay > 0 else "ready"
             if len(transient) >= _retry_capacity(state, boundary):
                 recovery["exhausted"] = True
                 recovery["state"] = "exhausted"
-    boundary["updated_at"] = record["finished_at"]
+    boundary["updated_at"] = finished_at
     return record
 
 
 def record_stage_attempt_outcome(state, attempt, *, outcome="complete",
                                  failure_class=None, reason_code="complete",
                                  job_id=None, stopped=None, source_intact=None,
-                                 budgeted=None, attempt_state=None, at=None):
+                                 budgeted=None, attempt_state=None, at=None,
+                                 wait_until=None, wait_source=None,
+                                 quota_cap_seconds=None):
     """Record the typed outcome of one reserved attempt."""
     return close_retry_attempt(
         state, attempt=attempt, outcome=outcome, failure_class=failure_class,
         reason_code=reason_code, job_id=job_id, stopped=stopped,
         source_intact=source_intact, budgeted=budgeted,
-        attempt_state=attempt_state, at=at)
+        attempt_state=attempt_state, at=at, wait_until=wait_until,
+        wait_source=wait_source, quota_cap_seconds=quota_cap_seconds)
 
 
 def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
@@ -36119,6 +38023,10 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
             "next_attempt_at": None, "cooldown_seconds": 0,
             "last_failure_class": None, "last_failure_at": None,
             "exhaustion_marker": None,
+            "resume_not_before": None, "wait_class": None,
+            "wait_reason": None, "wait_source": None,
+            "quota_wait_seconds": 0.0, "network_wait_seconds": 0.0,
+            "quota_exhausted": False, "network_exhausted": False,
             "reset_at": boundary["reset_at"],
             "reset_reason": reason.strip()})
         record.setdefault("resets", []).append({
@@ -36131,14 +38039,14 @@ def reset_retry_boundary(state, *, phase=None, batch_index=None, lane=None,
     return {"ok": True, "boundary_key": key, "boundary": boundary}
 
 
-def classify_dispatch_failure(exc, *, spawned, stopped=None):
+def classify_dispatch_failure(exc, *, spawned, stopped=None, elapsed_seconds=None):
     """Classify one failed dispatch for the retry ledger.
 
-    A failure before a child exists is deterministic and non-budgeted.  After a
-    child actually spawned, an unexplained exit is a crashed worker and gets the
-    single transient allowance unless it names an admission, source, permission
-    or report-contract cause.  An interruption neither earns nor consumes
-    budget.
+    A typed class from the detection site wins.  An unexplained post-spawn
+    failure is budgeted ``transient``; message substrings are a narrow fallback
+    for untyped exceptions only.  Admission/source/permission gates stay
+    non-budgeted deterministic refusals.  ``deterministic`` is reserved for a
+    prelaunch refusal, a contract mismatch and an unrepairable report.
     """
     if isinstance(exc, InterruptedError):
         return {"failure_class": None, "reason_code": "interrupted",
@@ -36147,10 +38055,38 @@ def classify_dispatch_failure(exc, *, spawned, stopped=None):
         return {"failure_class": "deterministic",
                 "reason_code": "prelaunch_failure", "budgeted": False,
                 "outcome": "failed"}
+    typed = getattr(exc, "failure_class", None)
+    if typed in DISPATCH_FAILURE_CLASSES:
+        reason = getattr(exc, "reason_code", typed) or typed
+        budgeted = bool(getattr(exc, "budgeted", True))
+        outcome = getattr(exc, "outcome", "failed") or "failed"
+        if typed == "network":
+            fast = (elapsed_seconds is not None
+                    and elapsed_seconds < NETWORK_FAST_FAILURE_SECONDS)
+            budgeted = not fast
+            reason = "network_fast" if fast else "network_slow"
+        elif typed == "admission":
+            typed = "deterministic"
+            budgeted = False
+        elif typed == "report_invalid":
+            typed = "deterministic"
+            budgeted = True
+        return {"failure_class": typed, "reason_code": reason,
+                "budgeted": budgeted, "outcome": outcome}
     message = str(exc).casefold()
-    if "rate_limited" in message or "rate limit" in message:
+    if (QUOTA_LIMIT_WORDING_PAT.search(message)
+            or RATE_LIMIT_PHRASE_PAT.search(message)
+            or "rate_limited" in message or "rate limit" in message):
+        # Only a typed QuotaFailure is unbudgeted.  An untyped message that
+        # merely talks about limits keeps the pre-B01 budgeted behaviour.
         return {"failure_class": "rate_limit", "reason_code": "rate_limited",
                 "budgeted": True, "outcome": "failed"}
+    if NETWORK_FAILURE_PAT.search(message):
+        fast = (elapsed_seconds is not None
+                and elapsed_seconds < NETWORK_FAST_FAILURE_SECONDS)
+        return {"failure_class": "network",
+                "reason_code": "network_fast" if fast else "network_slow",
+                "budgeted": not fast, "outcome": "failed"}
     if isinstance(exc, (TimeoutError, OSError, subprocess.SubprocessError)):
         return {"failure_class": "transient", "reason_code": "transient_error",
                 "budgeted": True, "outcome": "failed"}
@@ -36165,10 +38101,9 @@ def classify_dispatch_failure(exc, *, spawned, stopped=None):
         return {"failure_class": "deterministic",
                 "reason_code": "admission_failure", "budgeted": False,
                 "outcome": "failed"}
-    deterministic_tokens = ("contract_version", "invalid", "report", "schema")
-    if any(token in message for token in deterministic_tokens):
+    if "contract_version" in message:
         return {"failure_class": "deterministic",
-                "reason_code": "deterministic_error", "budgeted": True,
+                "reason_code": "contract_version_mismatch", "budgeted": True,
                 "outcome": "failed"}
     return {"failure_class": "transient",
             "reason_code": "worker_exit",
@@ -39268,7 +41203,17 @@ def status_line(snapshot, state=None):
         if age_parts:
             detail_parts.append("Ages: " + ", ".join(age_parts) + ".")
     recovery_view = _automatic_recovery_view(state)
-    if recovery_view.get("state") == "cooling":
+    if recovery_view.get("state") == "waiting":
+        wait = recovery_view.get("wait") or {}
+        detail_parts.append((wait.get("text") or "Waiting for provider reset")
+                            + ".")
+        if wait.get("reason"):
+            detail_parts.append(str(wait["reason"]).rstrip(".") + ".")
+    elif recovery_view.get("state") in {"quota_exhausted", "network_exhausted"}:
+        wait = recovery_view.get("wait") or {}
+        detail_parts.append((wait.get("reason")
+                             or "Automatic recovery wait cap exhausted") + ".")
+    elif recovery_view.get("state") == "cooling":
         detail_parts.append(
             "Automatic retry cooldown: next attempt %s (%ss remaining)."
             % (recovery_view.get("next_attempt_at"),
@@ -39394,6 +41339,7 @@ def stage_payload(folder, state, stage, role, task, expected, elapsed, error=Non
             "next_action": (live_progress.get("next_action")
                             or next_action_for(state, attempt_owner=attempt_owner, owner=owner)),
             "final_allowed": live_progress.get("final_allowed"),
+            "recovery": _automatic_recovery_view(state),
             "launch": live_progress.get("launch"),
             "progress": {
                 "version": 1,
@@ -40238,6 +42184,24 @@ def _recap_outstanding(state, facts, display_pause):
     return (items[0] if items else "none recorded")
 
 
+def _recap_recovery_text(state):
+    view = _automatic_recovery_view(state)
+    wait = view.get("wait") or {}
+    if wait.get("text"):
+        return wait["text"] + (
+            f" — {wait['reason']}" if wait.get("reason") else "")
+    if view.get("state") == "cooling":
+        return ("automatic retry cooldown; next attempt %s"
+                % (view.get("next_attempt_at") or "pending"))
+    if view.get("state") == "ready":
+        return "automatic retry is eligible"
+    if view.get("state") in {"exhausted", "expired"}:
+        return ("automatic recovery %s after %s/%s attempts"
+                % (view.get("state"), view.get("attempts"),
+                   view.get("max_attempts")))
+    return "none active"
+
+
 def recap_run(run_id, detail="quick"):
     folder, state = load(run_id)
     if detail not in {"quick", "developer"}:
@@ -40308,13 +42272,34 @@ def recap_run(run_id, detail="quick"):
                                  "known missing decision(s)"))),
             "Decisions: " + ("; ".join(decision_bits) if decision_bits else "none recorded"),
             "Outstanding: " + _recap_outstanding(state, facts, display_pause)[:160],
+            "Recovery: " + _recap_recovery_text(state),
             "Usage: " + usage_line(facts["usage"]),
             "Next: " + current_action,
         ]
         if uncertain:
             lines.insert(1, "State is uncertain; this recap reflects persisted evidence only, not live worker state.")
+        # Bound the quick view to 12 lines while always keeping the final
+        # ``Next:`` action and the ``Recovery:`` line.  Optional detail lines go
+        # first; the state warning and the action are never dropped.
+        next_line = lines[-1]
+        body = lines[:-1]
+        for prefix in ("Writers: ", "Completed: ", "Last stage: ",
+                       "Decisions: ", "Permissions: ", "Usage: "):
+            if len(body) + 1 <= 12:
+                break
+            for index, line in enumerate(body):
+                if line.startswith(prefix):
+                    del body[index]
+                    break
+        while len(body) + 1 > 12:
+            candidates = [(len(line), index) for index, line in enumerate(body)
+                          if not line.startswith(("Recovery: ",
+                                                  "State is uncertain"))]
+            if not candidates:
+                break
+            del body[min(candidates)[1]]
         return {"ok": True, "run_id": run_id, "detail": detail, "current": not uncertain,
-                "text": "\n".join(lines[:12]), "next_action": current_action,
+                "text": "\n".join(body + [next_line]), "next_action": current_action,
                 "artifacts": artifacts,
                 "facts": {"files": facts["files"], "verification": verification_text,
                           "remaining_batches": facts["remaining_batches"],
@@ -40368,6 +42353,7 @@ def recap_run(run_id, detail="quick"):
                         str(handoff.get("execution_restrictions", ""))[:300])
     sections.append("\nUsage and effort:")
     sections.append("- " + usage_line(facts["usage"]))
+    sections.append("- Recovery: " + _recap_recovery_text(state))
     sections.append(f"- Plan revision: {facts['plan_revision']}; archived plans: {facts['plan_history']}; invalidated accepted batches: {facts['accepted_history']}")
     sections.append("\nTests and verification evidence:")
     if facts["commands"]:
@@ -43824,6 +45810,14 @@ def main(argv=None):
     d.add_argument("--project", required=True)
     d.add_argument("--host", choices=CONTROLLING_HOSTS, default="codex")
     subs.add_parser("version", help="Print product, supervisor, schema and report contract versions")
+    wd = subs.add_parser(
+        "watchdog",
+        help="Restart dead continuation owners for automatic, non-final runs")
+    wd.add_argument("--once", action="store_true",
+                    help="Run one tick and exit (tests and manual use)")
+    wd.add_argument("--interval", type=float,
+                    default=WATCHDOG_DEFAULT_INTERVAL_SECONDS,
+                    help="Seconds between ticks (default 600)")
     snap = subs.add_parser("snapshot", help="Print source identity for an approved handoff")
     snap.add_argument("--project", required=True)
     s = subs.add_parser("start", help="Create and run a durable goal")
@@ -44062,6 +46056,9 @@ def main(argv=None):
         if opts.command == "version":
             print(json.dumps(version_info(), indent=2))
             return 0
+        if opts.command == "watchdog":
+            return watchdog(once=bool(opts.once),
+                            interval=float(opts.interval))
         if opts.command == "snapshot":
             print(json.dumps(source_snapshot(Path(opts.project).expanduser().resolve()), indent=2))
             return 0

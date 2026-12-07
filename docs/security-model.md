@@ -95,10 +95,14 @@ described as a limitation.
   falls through to Claude, and a missing CLI/model/effort is a blocker. One
   deterministic preflight is shared by dispatch and `doctor`. It resolves the
   effective Claude config directory/settings sources and rejects observable
-  subscription overrides (API keys, tokens, endpoints, model/fallback routing,
-  helpers, Bedrock/Vertex/Foundry/Mantle/AWS provider flags,
-  `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, unreadable settings) and unapproved
-  non-Go worker routes before an active job or model call is recorded. Rejections
+  subscription overrides (API keys, tokens, endpoints, fallback/model-picker
+  routing, helpers, Bedrock/Vertex/Foundry/Mantle/AWS provider flags,
+  `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, unreadable settings). A user, project
+  or local `model`, `advisorModel` or `modelSettings` preference is reported as
+  a warning because the explicit `--model`/`--effort` arguments outrank those
+  scopes; the same keys still refuse in managed settings, which outrank the
+  arguments. Unapproved non-Go worker routes are refused before an active job or
+  model call is recorded. Rejections
   are durable `preflight_rejected` diagnostics with no phantom job. Server/MDM
   managed sources that cannot be observed remain explicitly unverified rather
   than certified.

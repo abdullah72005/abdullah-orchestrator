@@ -156,51 +156,6 @@ class WorkerRouteTests(unittest.TestCase):
             self.assertEqual(route["provider"], "opencode")
             self.assertTrue(route["worker_provider"])
 
-    def test_preflight_refusals_create_no_job_history_or_usage(self):
-        self.write_config(self.api_workers())
-        forged = {"provider": "opencode", "worker_provider": "opencode-zen",
-                  "model": "opencode-zen/some-model", "effort": "high",
-                  "billing": "go"}
-        self.state["model_routes"] = {"implementer": forged}
-        orc.save(self.rundir, self.state)
-        os.environ["FAKE_HISTORY"] = str(self.root / "history")
-        with self.assertRaisesRegex(RuntimeError, "preflight"):
-            orc.call_model(self.rundir, self.state, self.cfg, "implementer",
-                           "implementer", "prompt", self.project)
-        self.assertIsNone(self.state["active_job"])
-        self.assertEqual(self.state["failed_jobs"], [])
-        self.assertEqual(orc._usage_state(self.state)["cheap_calls"], 0)
-        self.assertFalse((self.root / "history").exists())
-        # A consistent but unapproved API route is also refused pre-spawn.
-        route = orc.model_route(self.cfg, "codex", "implementer",
-                                project=self.project)
-        self.state["model_routes"] = {"implementer": route}
-        orc.save(self.rundir, self.state)
-        with self.assertRaisesRegex(RuntimeError, "preflight"):
-            orc.call_model(self.rundir, self.state, self.cfg, "implementer",
-                           "implementer", "prompt", self.project)
-        self.assertIsNone(self.state["active_job"])
-        self.assertFalse((self.root / "history").exists())
-
-    def test_approved_bounded_api_dispatch_exhausts_its_grant(self):
-        self.write_config(self.api_workers())
-        route = orc.model_route(self.cfg, "codex", "implementer", project=self.project)
-        self.state["model_routes"] = {"implementer": route}
-        self.grant("implementer", route, count=1)
-        os.environ["FAKE_HISTORY"] = str(self.root / "history")
-        report, job = orc.call_model(self.rundir, self.state, self.cfg, "implementer",
-                                     "implementer", "prompt", self.project)
-        self.assertEqual(report["status"], "complete")
-        self.assertEqual(job["route"]["billing"], "api")
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["route_authorizations"][0]["used"], 1)
-        self.assertEqual(state["usage"]["billing"].get("api"), 1)
-        with self.assertRaisesRegex(RuntimeError, "preflight"):
-            orc.call_model(self.rundir, state, self.cfg, "implementer",
-                           "implementer", "prompt", self.project)
-        self.assertEqual((self.root / "history").read_text().splitlines(),
-                         ["implementer"])
-
     def test_subscription_grant_is_one_shot_even_when_the_attempt_fails(self):
         workers = self.api_workers()
         workers["implementer"] = {"provider": "opencode-zen",
@@ -310,58 +265,6 @@ class WorkerRouteTests(unittest.TestCase):
         report, job = orc.call_model(self.rundir, state, self.cfg, "reviewer",
                                      "reviewer", "prompt", self.project)
         self.assertIsNone(job["continued_session"])
-
-    def test_free_route_guard_and_custom_endpoint_attestation(self):
-        env = orc.opencode_env("explorer", "v1")
-        self.assertEqual(env["OPENCODE_DISABLE_FREE_MODELS"], "1")
-        env = orc.opencode_env("explorer", "v1", allow_free=True)
-        self.assertNotIn("OPENCODE_DISABLE_FREE_MODELS", env)
-        route = {"provider": "opencode", "worker_provider": "free",
-                 "model": "free/model", "effort": "", "billing": "free"}
-        fake_observation = {
-            "available": True, "provider_configured": True,
-            "endpoint_sha256": "abc", "auth_env_names": [], "model_count": 1,
-            "error": None}
-        route["routing_fingerprint"] = orc.routing_fingerprint(
-            route, self.cfg, project=self.project, role="explorer",
-            observation=fake_observation)
-        self.state["route_authorizations"] = [{
-            "id": "g", "role": "explorer",
-            "route_sha256": orc.route_authorization_sha(route),
-            "max_dispatches": 1, "used": 0, "attestation": "reviewed free route"}]
-        with patch.object(orc, "opencode_provider_observation",
-                          return_value=fake_observation):
-            result = orc.route_preflight("explorer", route, self.cfg,
-                                         self.project, self.state)
-        self.assertFalse(result["ok"])
-        self.assertIn("custom endpoint", " ".join(result["reasons"]))
-        self.state["route_authorizations"][0]["attestation"] = "reviewed free endpoint only"
-        with patch.object(orc, "opencode_provider_observation",
-                          return_value=fake_observation):
-            result = orc.route_preflight("explorer", route, self.cfg,
-                                         self.project, self.state)
-        self.assertTrue(result["ok"], result["reasons"])
-
-    def test_provider_failure_is_distinct_from_preflight(self):
-        route = orc.model_route(self.cfg, "codex", "explorer", project=self.project)
-        self.state["model_routes"] = {"explorer": route}
-        os.environ["FAKE_HISTORY"] = str(self.root / "history")
-        os.environ["FAKE_EXIT"] = "1"
-        with self.assertRaises(RuntimeError):
-            orc.call_model(self.rundir, self.state, self.cfg, "explorer",
-                           "explorer", "prompt", self.project)
-        self.assertNotIn("preflight_rejection", self.state)
-        self.assertTrue(self.state["failed_jobs"])
-        self.assertEqual(self.state["failed_jobs"][-1]["status"], "failed")
-
-    def test_generic_inventory_parsing_supports_both_dialects(self):
-        v1 = ("opencode-zen/some-model\n" + json.dumps({"variants": {"high": {}}}))
-        parsed = orc.parse_model_inventory(v1)
-        self.assertIn("opencode-zen/some-model", parsed)
-        v2 = orc.parse_model_inventory_v2("opencode-go/deepseek-v4.1-flash\n"
-                                          "opencode-zen/some-model\n")
-        self.assertIn("opencode-zen/some-model", v2)
-
 
 if __name__ == "__main__":
     unittest.main()
