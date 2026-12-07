@@ -283,8 +283,9 @@ owner that dies before it can continue leaves a visible `blocked` run with an
 
 Deterministic fixtures in `test_v14_b02_transport.py`,
 `test_v14_b02_watchdog.py`, `test_v14_b02_watchdog_scripts.py`,
-`test_v14_b02_config.py`, `test_v14_b04_crash_survival.py` (six SIGKILL crash
-scenarios), `test_v14_b04_ci_suite.py` (gate alignment and recap) plus the
+`test_v14_b02_config.py`, `test_v14_b04_crash_survival.py` (five SIGKILL crash
+scenarios plus the owner-exception boundary), `test_v14_b04_ci_suite.py` (gate
+alignment and recap) plus the
 updated v1.2.2 reviewer-packet, v1.3.3 helper and v3.1 Antigravity fixtures
 cover the batch. The required gate was run once at final HEAD in a fresh clone
 on the Linux filesystem with `python3 scripts/run_ci_suite.py`; see the

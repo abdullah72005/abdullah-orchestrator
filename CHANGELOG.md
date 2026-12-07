@@ -95,9 +95,10 @@ remain readable.
 - Fixtures cover stdin byte-exact delivery above 200 KB, resume and report
   re-ask on stdin, watchdog selection/journaling/single-instance behaviour, the
   Windows task definition, truncated helper evidence, the removed option and
-  the doctor advisory. Six SIGKILL crash fixtures (Implementer, verification,
-  inspection window, Reviewer, Architect decision, owner exception) drive the
-  real owner and recover through `watchdog_tick()`. The CI-equivalent gate
+  the doctor advisory. Six crash fixtures (five SIGKILL scenarios for the
+  Implementer, verification, inspection window, Reviewer and Architect decision,
+  plus the owner-exception boundary) drive the real owner and recover through
+  `watchdog_tick()` or leave a visible block. The CI-equivalent gate
   (`python3 scripts/run_ci_suite.py`) passes at final HEAD in a fresh
   Linux-filesystem clone, including the required archived modules.
 - Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
