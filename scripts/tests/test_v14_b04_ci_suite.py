@@ -70,33 +70,25 @@ class RecapNextLineTests(unittest.TestCase):
                              "acceptance": ["done"], "checks": [["true"]],
                              "risk": "ordinary"}]}
 
-    def test_normal_quick_recap_keeps_next_and_recovery(self):
-        plan = self._plan()
-        self.state.update({
-            "status": "running", "phase": "implement",
-            "plan": plan, "plan_version": orc.content_hash(plan),
-            "plan_revision": 1, "active_job": None})
-        orc.save(self.rundir, self.state)
-        recap = orc.recap_run("test-run00", detail="quick")
-        self.assertIn("\nNext: ", "\n" + recap["text"])
-        self.assertIn("\nRecovery: ", "\n" + recap["text"])
-        self.assertIn("\nUsage: ", "\n" + recap["text"])
-        self.assertLessEqual(len(recap["text"].splitlines()), 12)
-
-    def test_uncertain_quick_recap_keeps_next_and_recovery(self):
-        plan = self._plan()
-        self.state.update({
-            "status": "uncertain", "phase": "implement",
-            "plan": plan, "plan_version": orc.content_hash(plan),
-            "plan_revision": 1, "active_job": {"id": "job1",
-                                               "status": "uncertain"}})
-        orc.save(self.rundir, self.state)
-        recap = orc.recap_run("test-run00", detail="quick")
-        self.assertIn("\nNext: ", "\n" + recap["text"])
-        self.assertIn("\nRecovery: ", "\n" + recap["text"])
-        self.assertIn("State is uncertain", recap["text"])
-        self.assertIn("\nUsage: ", "\n" + recap["text"])
-        self.assertLessEqual(len(recap["text"].splitlines()), 12)
+    def test_quick_recap_keeps_next_recovery_and_usage(self):
+        for status, job in (("running", None),
+                            ("uncertain", {"id": "job1",
+                                           "status": "uncertain"})):
+            with self.subTest(status=status):
+                plan = self._plan()
+                self.state.update({
+                    "status": status, "phase": "implement",
+                    "plan": plan, "plan_version": orc.content_hash(plan),
+                    "plan_revision": 1, "active_job": job})
+                orc.save(self.rundir, self.state)
+                recap = orc.recap_run("test-run00", detail="quick")
+                text = "\n" + recap["text"]
+                self.assertIn("\nNext: ", text)
+                self.assertIn("\nRecovery: ", text)
+                self.assertIn("\nUsage: ", text)
+                self.assertLessEqual(len(recap["text"].splitlines()), 12)
+                if status == "uncertain":
+                    self.assertIn("State is uncertain", recap["text"])
 
 
 if __name__ == "__main__":
