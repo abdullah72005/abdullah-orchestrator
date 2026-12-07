@@ -42264,8 +42264,28 @@ def recap_run(run_id, detail="quick"):
         ]
         if uncertain:
             lines.insert(1, "State is uncertain; this recap reflects persisted evidence only, not live worker state.")
+        # Bound the quick view to 12 lines while always keeping the final
+        # ``Next:`` action and the ``Recovery:`` line.  Optional detail lines go
+        # first; the state warning and the action are never dropped.
+        next_line = lines[-1]
+        body = lines[:-1]
+        for prefix in ("Usage: ", "Writers: ", "Completed: ", "Decisions: ",
+                       "Permissions: ", "Last stage: "):
+            if len(body) + 1 <= 12:
+                break
+            for index, line in enumerate(body):
+                if line.startswith(prefix):
+                    del body[index]
+                    break
+        while len(body) + 1 > 12:
+            candidates = [(len(line), index) for index, line in enumerate(body)
+                          if not line.startswith(("Recovery: ",
+                                                  "State is uncertain"))]
+            if not candidates:
+                break
+            del body[min(candidates)[1]]
         return {"ok": True, "run_id": run_id, "detail": detail, "current": not uncertain,
-                "text": "\n".join(lines), "next_action": current_action,
+                "text": "\n".join(body + [next_line]), "next_action": current_action,
                 "artifacts": artifacts,
                 "facts": {"files": facts["files"], "verification": verification_text,
                           "remaining_batches": facts["remaining_batches"],
