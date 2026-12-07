@@ -4,11 +4,40 @@ This page records what was actually exercised, what was found, and what remains
 unverified. It is intentionally specific so an independent reviewer can
 reproduce or challenge the claims.
 
-## 1. Deterministic test suite
+## 1. Deterministic test suite and the required gate
+
+A plain discovery run is only the first of CI's required jobs:
 
 ```bash
 python3 -m unittest discover -s scripts/tests
 ```
+
+The complete local equivalent of `.github/workflows/tests.yml` is:
+
+```bash
+python3 scripts/run_ci_suite.py
+```
+
+That command runs all **three required jobs**, not only discovery:
+
+- **`deterministic`** — `python3 -m unittest discover -s scripts/tests`, then
+  the two hermetic discovery re-checks with exported `ABDULLAH_STATE_DIR`,
+  `ABDULLAH_CHECKOUT_REGISTRY` and `ABDULLAH_CONFIG` overrides.
+- **`restored`** — the archived module/class/method ids the v1.3 reduction
+  removed from discovery (`test_v121_combined_lifecycle.CombinedLifecycleTests`,
+  `test_v121_evidence_reuse.EvidenceReuseTests`,
+  `test_v124_controlling_chat.ControllingChatLifecycleTests`, and the named
+  `test_interactive_recovery.InteractiveWorkflowTests` quiet/interrupted cases),
+  with `PYTHONPATH=scripts:scripts/tests:scripts/tests_archive`, then the same
+  list under the exported overrides.
+- **`fallback-authority`** — `test_v125_fallback_authority` normally and again
+  under the exported overrides.
+
+The manual `archive` workflow job is not part of the required gate. The local
+companion command runs the jobs serially by default; `--parallel-jobs 3` mirrors
+CI's independent runners. It uses the current interpreter. CI still runs the
+matrix (Python 3.10, 3.12 and 3.13); a local gate proves the test selection and
+the current interpreter, not the other matrix entries.
 
 - **870 tests**, 461–471 s per CI job (Python 3.10, 3.12 and 3.13), with
   opt-in/platform-gated skips: 7 on the maintainer host and 8 on GitHub runners.
@@ -89,7 +118,9 @@ required without making every pull request pay that cost. The module-by-module
 coverage map is
 [scripts/tests/README.md](../scripts/tests/README.md). The restored job is a
 serial runner in CI; the opt-in parallel helper is a developer diagnostic, not
-the gate.
+the gate. `python3 scripts/run_ci_suite.py` is the documented local gate and
+runs the three required jobs above; `test_v14_b04_ci_suite.py` keeps that
+command's restored ids and `PYTHONPATH` aligned with the workflow.
 
 On the tested revision `f26ce2c` (tree `991590311199020bbd361186a33915f7b1927a61`),
 Python 3.10.12 with a scrubbed PATH (no host `pytest`) ran the deterministic
@@ -240,12 +271,24 @@ briefs are copied into the run; OpenCode V2 prompts travel on stdin; a Windows
 watchdog restarts dead owners; paid helper reports are truncated into labelled
 untrusted evidence; and the dead `reject_shell_wrappers` option is removed.
 
+The AFK-readiness closure adds crash survival at every stage. A proven-stopped
+pre-dispatch inspection or supervisor verification check resumes automatically
+(the verification re-run is bounded at three consecutive interruptions per
+candidate), an Implementer killed mid-edit continues on its partial edits when
+the checkout lease still proves no other run touched it, a missing process
+identity is proven stopped from the attempt record plus the marker scan, and an
+owner that dies before it can continue leaves a visible `blocked` run with an
+`owner_failed` journal row. The quick recap always keeps its `Next:` and
+`Recovery:` lines.
+
 Deterministic fixtures in `test_v14_b02_transport.py`,
-`test_v14_b02_watchdog.py`, `test_v14_b02_watchdog_scripts.py` and
-`test_v14_b02_config.py`, plus the updated v1.2.2 reviewer-packet, v1.3.3 helper
-and v3.1 Antigravity fixtures, cover the batch. The required full suite was run
-once at final HEAD in a fresh clone on the Linux filesystem; see the completion
-report for the exact command and counts.
+`test_v14_b02_watchdog.py`, `test_v14_b02_watchdog_scripts.py`,
+`test_v14_b02_config.py`, `test_v14_b04_crash_survival.py` (six SIGKILL crash
+scenarios), `test_v14_b04_ci_suite.py` (gate alignment and recap) plus the
+updated v1.2.2 reviewer-packet, v1.3.3 helper and v3.1 Antigravity fixtures
+cover the batch. The required gate was run once at final HEAD in a fresh clone
+on the Linux filesystem with `python3 scripts/run_ci_suite.py`; see the
+completion report for the exact command and counts.
 
 Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
 probe (234,320-byte prompt, sentinel returned) were used. The live gates still
@@ -909,7 +952,10 @@ Be explicit with reviewers and users:
 ## 7. Reproducing the checks
 
 ```bash
-# deterministic suite (offline)
+# CI-equivalent required gate (deterministic + restored + fallback, offline)
+python3 scripts/run_ci_suite.py
+
+# deterministic discovery only (offline)
 python3 -m unittest discover -s scripts/tests
 
 # compile check

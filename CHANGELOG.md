@@ -23,8 +23,10 @@ remain readable.
   of expiring six hours after the first hiccup, and durable waits that survive
   laptop suspend and reboot.
 - `worker_lost`: an attempt proven stopped with no recorded error is classified
-  transient, so a reboot, sleep or OOM kill no longer needs an operator
-  `retry-boundary`.
+  transient. A reboot, sleep or OOM kill during a review, decision, or an
+  Implementer whose partial edits can be adopted no longer needs an operator
+  `retry-boundary`; the earlier blanket claim is narrowed to what the batch
+  actually proves.
 - Automatic report repair, then one same-session re-ask, before a malformed
   report becomes a deterministic stop.
 - A correction budget of 7 with one automatic diagnose → replan before the
@@ -32,6 +34,24 @@ remain readable.
   exhausted verdict.
 - Referenced brief files are copied into the run directory so the Architect
   reads the real document instead of a paraphrase.
+- Crash survival at every stage of an automatic run. A proven-stopped
+  pre-dispatch inspection or supervisor verification check resumes without a
+  human step; interrupted verification re-runs are bounded at three consecutive
+  attempts per batch candidate and then stop `blocked` with the reason. An
+  Implementer killed mid-edit continues on top of its partial edits only when
+  the attempt is a proven-stopped `worker_lost` with no completion/failure
+  artifact and the run still holds the checkout lease; any other source
+  mismatch keeps the existing conflict and refusal. The journal records
+  `interrupted_writer_adopted`, the attempt and observed identities, and the
+  retried Implementer is told to inspect and continue the partial work.
+- A continuation owner that dies on an unexpected error now leaves a visible
+  `blocked` run with the bounded reason and an `owner_failed` journal row
+  instead of a run that stays `running` forever.
+- `scripts/run_ci_suite.py`, a documented local command that runs the same
+  three required jobs as `.github/workflows/tests.yml` (deterministic
+  discovery, the required archived `scripts/tests_archive` modules and
+  fallback authority), including the hermetic re-checks and the workflow's
+  `PYTHONPATH`.
 - `orchestrator.py watchdog [--once] [--interval SECONDS]`, a long-running
   process that restarts dead continuation owners of automatic, non-final runs.
   It holds a single instance lock, journals each restart as
@@ -46,6 +66,9 @@ remain readable.
 
 ### Changed
 
+- The quick recap no longer truncates its final `Next: <action>` line (or the
+  preceding `Recovery:` line) in normal or uncertain states. This restores the
+  four `test_v125_fallback_authority` cases and the recap's single next step.
 - Helper dispatch instructions state a 6,000-character JSON report limit. A
   helper report that still exceeds the bounded handoff is kept as a clearly
   marked truncated projection of untrusted evidence instead of being discarded,
@@ -72,8 +95,11 @@ remain readable.
 - Fixtures cover stdin byte-exact delivery above 200 KB, resume and report
   re-ask on stdin, watchdog selection/journaling/single-instance behaviour, the
   Windows task definition, truncated helper evidence, the removed option and
-  the doctor advisory. The full local suite passes at final HEAD in a fresh
-  Linux-filesystem clone.
+  the doctor advisory. Six SIGKILL crash fixtures (Implementer, verification,
+  inspection window, Reviewer, Architect decision, owner exception) drive the
+  real owner and recover through `watchdog_tick()`. The CI-equivalent gate
+  (`python3 scripts/run_ci_suite.py`) passes at final HEAD in a fresh
+  Linux-filesystem clone, including the required archived modules.
 - Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
   probe were used. Live gates still open: the soak run on `host: claude`, the
   watchdog after `wsl --shutdown`, and real provider limit strings.
