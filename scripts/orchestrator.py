@@ -24899,9 +24899,9 @@ def _prove_missing_identity_stopped(folder, state, target, item, inspection):
         if inspection.get("liveness", {}).get("reason") != "no_process_identity":
             return None
     anchor = _active_attempt_anchor(folder) or {}
-    recorded_boot = (anchor.get("boot_id")
-                     or (item or {}).get("boot_id")
-                     or (inspection.get("identity") or {}).get("boot_id"))
+    boots = [anchor.get("boot_id"), (item or {}).get("boot_id"),
+             (inspection.get("identity") or {}).get("boot_id")]
+    recorded_boot = next((value for value in boots if value), None)
     current_boot = _boot_identity()
     evidence = {"version": 1, "at": now(), "target": target,
                 "reason": "no_process_identity",
@@ -24910,7 +24910,8 @@ def _prove_missing_identity_stopped(folder, state, target, item, inspection):
                 "current_boot_id": current_boot,
                 "markers": [item.get("id")] if (item or {}).get("id") else [],
                 "survivors": [], "source": "automatic_owner"}
-    if recorded_boot and current_boot and recorded_boot != current_boot:
+    if (current_boot
+            and any(value and value != current_boot for value in boots)):
         evidence["method"] = "boot_changed"
         return evidence
     owner_pid = anchor.get("owner_pid")
