@@ -35,12 +35,16 @@ class CiSuiteAlignmentTests(unittest.TestCase):
         cls.runner = _runner_module()
 
     def test_required_jobs_match_the_workflow(self):
-        workflow_ids = set(re.findall(
-            r"test_[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", self.workflow))
-        for test_id in self.runner.RESTORED_TESTS:
-            self.assertIn(test_id, self.workflow, test_id)
-            if not test_id.startswith("test_v125_"):
-                self.assertIn(test_id, workflow_ids, test_id)
+        restored_start = self.workflow.index("restored:")
+        restored = self.workflow[restored_start:
+                                  self.workflow.index("fallback-authority:",
+                                                      restored_start)]
+        block = re.search(
+            r"python -m unittest -v \\\n((?:[^\n]*\\\n)*[^\n]*)", restored)
+        self.assertIsNotNone(block, "no unittest command found in restored job")
+        workflow_tests = re.findall(
+            r"test_[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", block.group(1))
+        self.assertEqual(workflow_tests, list(self.runner.RESTORED_TESTS))
         self.assertIn("PYTHONPATH: scripts:scripts/tests:scripts/tests_archive",
                       self.workflow)
         self.assertEqual(self.runner.ARCHIVE_PYTHONPATH,

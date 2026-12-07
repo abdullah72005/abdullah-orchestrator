@@ -39,7 +39,7 @@ CI's independent runners. It uses the current interpreter. CI still runs the
 matrix (Python 3.10, 3.12 and 3.13); a local gate proves the test selection and
 the current interpreter, not the other matrix entries.
 
-- **870 tests**, 461–471 s per CI job (Python 3.10, 3.12 and 3.13), with
+- **870 tests at base `7c050ee`**, 461–471 s per CI job (Python 3.10, 3.12 and 3.13), with
   opt-in/platform-gated skips: 7 on the maintainer host and 8 on GitHub runners.
   The main opt-in module is the real-OpenCode introspection suite, which runs
   only when `ABDULLAH_OPENCODE_V2_BIN` is set; the remaining skip is
@@ -277,7 +277,8 @@ pre-dispatch inspection or supervisor verification check resumes automatically
 candidate), an Implementer killed mid-edit continues on its partial edits when
 the checkout lease still proves no other run touched it, a missing process
 identity is proven stopped from the attempt record plus the marker scan, and an
-owner that dies before it can continue leaves a visible `blocked` run with an
+owner that dies before it can continue leaves a visible `blocked` (or
+`uncertain`, when an active attempt must still be reconciled) stop with an
 `owner_failed` journal row. The quick recap always keeps its `Next:` and
 `Recovery:` lines.
 
@@ -287,9 +288,9 @@ Deterministic fixtures in `test_v14_b02_transport.py`,
 scenarios plus the owner-exception boundary), `test_v14_b04_ci_suite.py` (gate
 alignment and recap) plus the
 updated v1.2.2 reviewer-packet, v1.3.3 helper and v3.1 Antigravity fixtures
-cover the batch. The required gate was run once at final HEAD in a fresh clone
-on the Linux filesystem with `python3 scripts/run_ci_suite.py`; see the
-completion report for the exact command and counts.
+cover the batch. Run the required gate at the finalized revision in a fresh
+clone on the Linux filesystem with `python3 scripts/run_ci_suite.py`; the
+completion report records that run's exact command and per-job counts.
 
 Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
 probe (234,320-byte prompt, sentinel returned) were used. The live gates still

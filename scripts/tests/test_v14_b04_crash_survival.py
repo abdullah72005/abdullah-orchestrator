@@ -246,29 +246,76 @@ class CrashSurvivalTests(CrashHarness, unittest.TestCase):
         self._kill_owner_and_workers()
         self._recover()
 
-    def test_owner_exception_leaves_a_visible_blocked_run(self):
+    def _owner_exception_run(self, goal):
         with patch.object(
                 orc, "_spawn_continuation_owner",
                 return_value={"state": "live", "live": True,
                               "mode": "per_run_local_supervisor"}):
             started = orc.start_run(
-                project=str(self.project), goal="owner exception",
+                project=str(self.project), goal=goal,
                 host="codex", skip_doctor=True, interactive=True,
                 automatic=True)
         self.run_id = started["run_id"]
+        return self.runs / self.run_id
+
+    def _assert_owner_failed_stop(self, run_dir, status):
+        state = orc.read_json(run_dir / "state.json")
+        self.assertEqual(state["status"], status)
+        self.assertIn("Continuation owner stopped on an unexpected error",
+                      state["pause_reason"])
+        self.assertIn("b04 boom", state["pause_reason"])
+        journal = (run_dir / "journal.jsonl").read_text()
+        self.assertIn("owner_failed", journal)
+        self.assertEqual(
+            orc.continuation_owner_status(self.run_id)["state"], "failed")
+        return state
+
+    def test_owner_exception_leaves_a_visible_blocked_run(self):
+        run_dir = self._owner_exception_run("owner exception")
         with patch.object(orc, "stage_run",
                           side_effect=KeyError("b04 boom")), \
                 self.assertRaises(KeyError):
             orc._serve_owned(self.run_id)
-        state = orc.read_json(self.runs / self.run_id / "state.json")
-        self.assertEqual(state["status"], "blocked")
-        self.assertIn("Continuation owner stopped on an unexpected error",
-                      state["pause_reason"])
-        self.assertIn("b04 boom", state["pause_reason"])
-        journal = (self.runs / self.run_id / "journal.jsonl").read_text()
-        self.assertIn("owner_failed", journal)
+        self._assert_owner_failed_stop(run_dir, "blocked")
+
+    def test_owner_exception_with_active_check_reconciles_then_resumes(self):
+        run_dir = self._owner_exception_run("owner exception with active check")
+        state = orc.read_json(run_dir / "state.json")
+        state.update({
+            "status": "running", "phase": "implement",
+            "active_check": {"id": "inspection-b04",
+                             "kind": "opencode_inspection",
+                             "check_token": "tok",
+                             "started_at": orc.now()}})
+        orc.save(run_dir, state)
+        with patch.object(orc, "modify_locked",
+                          side_effect=KeyError("b04 boom")), \
+                self.assertRaises(KeyError):
+            orc._serve_owned(self.run_id)
+        state = self._assert_owner_failed_stop(run_dir, "uncertain")
+        self.assertEqual(state["active_check"]["id"], "inspection-b04")
+        orc.modify_locked(run_dir, state, self.run_id, "reconcile",
+                          launch_missing=True,
+                          evidence="inspected: no launch identity or process")
+        state = orc.read_json(run_dir / "state.json")
+        self.assertEqual(state["status"], "paused")
+        self.assertIsNone(state.get("active_check"))
+        self.assertTrue(orc.modify_locked(run_dir, state, self.run_id, "resume"))
+        self.assertEqual(
+            orc.read_json(run_dir / "state.json")["status"], "running")
+
+    def test_owner_exception_handler_write_survives_pause_failure(self):
+        run_dir = self._owner_exception_run("owner exception with bad pause")
+        with patch.object(orc, "pause_with",
+                          side_effect=KeyError("pause boom")), \
+                patch.object(orc, "stage_run",
+                             side_effect=KeyError("b04 boom")), \
+                self.assertRaisesRegex(KeyError, "b04 boom"):
+            orc._serve_owned(self.run_id)
         self.assertEqual(
             orc.continuation_owner_status(self.run_id)["state"], "failed")
+        self.assertEqual(orc.read_json(run_dir / "state.json")["status"],
+                         "running")
 
 
 class ReconcileBoundTests(unittest.TestCase):
@@ -312,6 +359,10 @@ class ReconcileBoundTests(unittest.TestCase):
                          [("paused", 1), ("paused", 2), ("paused", 3)])
         self.assertEqual(statuses[3], ("blocked", 4))
         self.assertIn("three times", self.state["pause_reason"])
+        self.assertNotIn("automatic_resume", self.state)
+        self.assertEqual(
+            orc._automatic_owner_step(self.rundir, self.state)["action"],
+            "stop")
 
     def test_automatic_reconcile_refuses_writer_adoption_with_failure_evidence(self):
         self._plan()

@@ -23,10 +23,9 @@ remain readable.
   of expiring six hours after the first hiccup, and durable waits that survive
   laptop suspend and reboot.
 - `worker_lost`: an attempt proven stopped with no recorded error is classified
-  transient. A reboot, sleep or OOM kill during a review, decision, or an
-  Implementer whose partial edits can be adopted no longer needs an operator
-  `retry-boundary`; the earlier blanket claim is narrowed to what the batch
-  actually proves.
+  transient. A crash during a review, a decision, a supervisor verification
+  check, the pre-dispatch inspection, or an Implementer whose partial edits can
+  be adopted continues without an operator step. Anything else stops visibly.
 - Automatic report repair, then one same-session re-ask, before a malformed
   report becomes a deterministic stop.
 - A correction budget of 7 with one automatic diagnose → replan before the
@@ -45,8 +44,9 @@ remain readable.
   `interrupted_writer_adopted`, the attempt and observed identities, and the
   retried Implementer is told to inspect and continue the partial work.
 - A continuation owner that dies on an unexpected error now leaves a visible
-  `blocked` run with the bounded reason and an `owner_failed` journal row
-  instead of a run that stays `running` forever.
+  `blocked` (or `uncertain`, when an active attempt must still be reconciled)
+  stop with the bounded reason and an `owner_failed` journal row instead of a
+  run that stays `running` forever.
 - `scripts/run_ci_suite.py`, a documented local command that runs the same
   three required jobs as `.github/workflows/tests.yml` (deterministic
   discovery, the required archived `scripts/tests_archive` modules and
@@ -95,12 +95,12 @@ remain readable.
 - Fixtures cover stdin byte-exact delivery above 200 KB, resume and report
   re-ask on stdin, watchdog selection/journaling/single-instance behaviour, the
   Windows task definition, truncated helper evidence, the removed option and
-  the doctor advisory. Six crash fixtures (five SIGKILL scenarios for the
+  the doctor advisory. Crash fixtures (five SIGKILL scenarios for the
   Implementer, verification, inspection window, Reviewer and Architect decision,
-  plus the owner-exception boundary) drive the real owner and recover through
-  `watchdog_tick()` or leave a visible block. The CI-equivalent gate
-  (`python3 scripts/run_ci_suite.py`) passes at final HEAD in a fresh
-  Linux-filesystem clone, including the required archived modules.
+  plus the owner-exception boundaries) drive the real owner and recover through
+  `watchdog_tick()` or leave a visible stop. The CI-equivalent gate
+  (`python3 scripts/run_ci_suite.py`) runs the same three required jobs,
+  including the required archived modules.
 - Only fixtures and the Architect's one 2026-12-06 OpenCode V2 stdin transport
   probe were used. Live gates still open: the soak run on `host: claude`, the
   watchdog after `wsl --shutdown`, and real provider limit strings.

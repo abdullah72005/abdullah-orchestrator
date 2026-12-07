@@ -32289,39 +32289,52 @@ def serve(run_id):
 
 
 def _stop_owner_after_unexpected_error(run_dir, run_id, state, exc):
-    """Leave a visible blocked run when the continuation owner dies.
+    """Leave a visible stop when the continuation owner dies.
 
-    The run lock may be held by an observer or an operator action.  When it
-    cannot be acquired, the owner record and a best-effort journal row are still
-    written before the process exits; the watchdog's rule that a failed owner is
-    never restarted stays unchanged.
+    An active attempt identity (job, check or uncertain parallel lane) still has
+    to be reconciled, so that case parks the run as ``uncertain``; otherwise it
+    parks as ``blocked``.  The run lock may be held by an observer or an
+    operator action.  When it cannot be acquired, the owner record and a
+    best-effort journal row are still written before the process exits; the
+    watchdog's rule that a failed owner is never restarted stays unchanged.
     """
     error = _safe_progress_text(str(exc), 400) or exc.__class__.__name__
     reason = "Continuation owner stopped on an unexpected error: " + error
     parked = False
     try:
-        with exclusive(run_dir):
-            folder, current = load(run_id)
-            if current.get("status") not in FINAL_STATES:
-                pause_with(folder, current, reason, "blocked")
-                journal_event(folder, current, "owner_failed",
-                              error=error, source="owner")
-                state = current
-                parked = True
-    except RunLockContended:
-        pass
-    except (OSError, ValueError, RuntimeError):
-        pass
-    if not parked:
         try:
-            journal_event(run_dir, state, "owner_failed", error=error,
-                          source="owner_lock_unavailable")
-        except (OSError, ValueError, RuntimeError):
+            with exclusive(run_dir):
+                folder, current = load(run_id)
+                if current.get("status") not in FINAL_STATES:
+                    uncertain = bool(
+                        current.get("active_job")
+                        or current.get("active_check")
+                        or _uncertain_parallel_lane_ids(current))
+                    pause_with(folder, current, reason,
+                               "uncertain" if uncertain else "blocked")
+                    journal_event(folder, current, "owner_failed",
+                                  error=error, source="owner")
+                    state = current
+                    parked = True
+        except RunLockContended:
             pass
-    try:
-        _write_continuation_owner(run_dir, state, status="failed", error=error)
-    except (OSError, ValueError):
-        pass
+        except Exception:  # noqa: BLE001 - a best-effort stop must not mask the
+            # original failure that the caller is about to re-raise.
+            pass
+        if not parked:
+            try:
+                journal_event(run_dir, state, "owner_failed", error=error,
+                              source="owner_lock_unavailable")
+            except Exception:  # noqa: BLE001 - journal is best effort here.
+                pass
+    finally:
+        # The owner must never stay ``running`` with a dead PID, even when a
+        # best-effort step above raised: the watchdog would restart it forever.
+        try:
+            _write_continuation_owner(run_dir, state, status="failed",
+                                      error=error)
+        except Exception:  # noqa: BLE001 - last best effort before re-raise.
+            pass
 
 
 def _serve_owned(run_id):
@@ -36032,6 +36045,7 @@ def modify_locked(folder, state, run_id, action, role=None, retry_verification=F
                     "updated_at": now()}
                 if count > 3:
                     verification_bound_exhausted = True
+                    state.pop("automatic_resume", None)
                     state["pause_reason"] = (
                         "Supervisor verification was interrupted three times for "
                         "this batch candidate; the run is blocked instead of "
