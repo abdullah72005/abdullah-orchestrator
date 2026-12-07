@@ -313,70 +313,70 @@ class ReconcileBoundTests(unittest.TestCase):
         self.assertEqual(statuses[3], ("blocked", 4))
         self.assertIn("three times", self.state["pause_reason"])
 
-    def test_interrupted_writer_adoption_refuses_failure_or_foreign_lease(self):
+    def test_automatic_reconcile_refuses_writer_adoption_with_failure_evidence(self):
         self._plan()
         jobdir = self.root / "jobs" / "implementer-adopt"
         jobdir.mkdir(parents=True)
-        job = {"id": "adopt1", "role": "implementer", "kind": "implementer",
-               "path": str(jobdir)}
-        self.state.update({"batch_index": 0, "active_job": None,
-                           "project_lease": {"lease_id": "lease-1",
-                                             "checkout_key": "key"}})
-        orc._retry_boundary(self.state, create=True)
-        orc._automatic_recovery_record(self.state, create=True)
         (jobdir / "failure.json").write_text("{}")
-        self.assertIsNone(orc._interrupted_writer_adoptable(
-            self.state, job, inspection={"stopped": True}, proven=True,
-            lane_targets=[]))
-        (jobdir / "failure.json").unlink()
-        with patch.object(orc, "_checkout_lease_held_by_state",
-                          return_value={"run_id": "other-run"}):
-            self.assertIsNone(orc._interrupted_writer_adoptable(
-                self.state, job, inspection={"stopped": True}, proven=True,
-                lane_targets=[]))
-        with patch.object(orc, "_checkout_lease_held_by_state",
-                          return_value={"run_id": "test-run00"}):
-            self.assertIsNotNone(orc._interrupted_writer_adoptable(
-                self.state, job, inspection={"stopped": True}, proven=True,
-                lane_targets=[]))
+        job = {"id": "adopt1", "role": "implementer", "kind": "implementer",
+               "path": str(jobdir), "pid": 99999999, "pid_start": 1,
+               "pgid": 99999999, "sid": 99999999,
+               "boot_id": orc._boot_identity()}
+        self.state.update({"status": "running", "phase": "implement",
+                           "batch_index": 0, "active_job": job})
+        orc.save(self.rundir, self.state)
+        orc.modify_locked(self.rundir, self.state, "test-run00",
+                          "reconcile", automatic=True)
+        state = orc.read_json(self.rundir / "state.json")
+        self.assertIsNone(state.get("interrupted_writer_adoption"))
+        self.assertIsNotNone(state.get("source_boundary_conflict"))
+        self.assertEqual(state["source_boundary_conflict"]["job_id"],
+                         "adopt1")
 
-    def test_missing_identity_proof_accepts_a_changed_boot(self):
+    def _reconcile_no_identity(self, *, boot_id, owner_pid, owner_start):
         self._plan()
+        self.state.pop("automatic_resume", None)
+        self.state.update({"status": "running", "phase": "implement",
+                           "active_check": {
+                               "id": "inspection-b04",
+                               "kind": "opencode_inspection",
+                               "check_token": "tok",
+                               "started_at": orc.now()}})
         orc.atomic_json(self.rundir / "active-attempt.json", {
-            "attempt": "a1", "boot_id": "previous-boot", "owner_pid": 1,
-            "owner_pid_start": 1})
-        proof = orc._prove_missing_identity_stopped(
-            self.rundir, self.state, "active_check",
-            {"id": "inspection-1"},
-            {"survivors": [], "liveness": {"alive": None,
-                                           "reason": "no_process_identity"},
-             "identity": {}})
-        self.assertIsNotNone(proof)
-        self.assertEqual(proof["method"], "boot_changed")
+            "attempt": "a1", "boot_id": boot_id, "owner_pid": owner_pid,
+            "owner_pid_start": owner_start})
+        orc.save(self.rundir, self.state)
+        orc.modify_locked(self.rundir, self.state, "test-run00",
+                          "reconcile", automatic=True)
+        return orc.read_json(self.rundir / "state.json")
 
-    def test_missing_identity_proof_requires_a_dead_recorded_owner(self):
-        self._plan()
-        inspection = {"survivors": [],
-                      "liveness": {"alive": None,
-                                   "reason": "no_process_identity"},
-                      "identity": {}}
-        orc.atomic_json(self.rundir / "active-attempt.json", {
-            "attempt": "a1", "boot_id": orc._boot_identity(),
-            "owner_pid": 99999999, "owner_pid_start": 1})
-        proof = orc._prove_missing_identity_stopped(
-            self.rundir, self.state, "active_check",
-            {"id": "inspection-1"}, inspection)
-        self.assertIsNotNone(proof)
-        self.assertEqual(proof["method"],
-                         "owner_stopped_and_markers_absent")
+    def test_automatic_reconcile_proves_missing_identity_or_refuses_a_live_owner(self):
+        current_boot = orc._boot_identity()
+        cases = {
+            "changed boot": ("previous-boot", 99999999, 1),
+            "dead recorded owner": (current_boot, 99999999, 1),
+        }
+        for label, (boot_id, owner_pid, owner_start) in cases.items():
+            with self.subTest(label):
+                state = self._reconcile_no_identity(
+                    boot_id=boot_id, owner_pid=owner_pid,
+                    owner_start=owner_start)
+                self.assertEqual(state["status"], "paused")
+                self.assertEqual(
+                    (state.get("automatic_resume") or {}).get("reason"),
+                    "interrupted_inspection")
+                self.assertTrue(any(
+                    row.get("action") ==
+                    "automatic_missing_identity_reconciliation"
+                    for row in state.get("reconciliations") or []))
         owner = orc.process_identity(os.getpid()) or {}
-        orc.atomic_json(self.rundir / "active-attempt.json", {
-            "attempt": "a2", "boot_id": orc._boot_identity(),
-            "owner_pid": os.getpid(),
-            "owner_pid_start": owner.get("pid_start")})
-        self.assertIsNone(orc._prove_missing_identity_stopped(
-            self.rundir, self.state, "active_check",
-            {"id": "inspection-2"}, inspection))
+        with self.subTest("live recorded owner"):
+            with self.assertRaises(RuntimeError):
+                self._reconcile_no_identity(
+                    boot_id=current_boot, owner_pid=os.getpid(),
+                    owner_start=owner.get("pid_start"))
+            state = orc.read_json(self.rundir / "state.json")
+            self.assertIsNotNone(state.get("active_check"))
 
 
 if __name__ == "__main__":
