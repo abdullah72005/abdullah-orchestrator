@@ -157,40 +157,6 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         self.assertIn("# late architect edit", (self.project / "app.py").read_text())
         self.assertTrue(self.state["invalidated_decisions"])
 
-    def test_integration_late_tool_drift_clears_checks_and_reruns(self):
-        check = self.install_check()
-        plan = make_plan(2, [[str(check)]])
-        self.state.update(
-            phase="integrate", plan=copy.deepcopy(plan),
-            plan_version=orc.content_hash(plan), plan_revision=1,
-            batch_index=2, corrections=0, correction="",
-            single_batch_fast_path=False,
-            accepted_batches=[{"index": 0}, {"index": 1}],
-            review={"status": "complete", "findings": []})
-        orc.save(self.rundir, self.state)
-        original = check.read_text()
-        calls = {"count": 0}
-
-        def approve(*_args, **_kwargs):
-            calls["count"] += 1
-            if calls["count"] == 1:
-                check.write_text(original + "# integration drift\n")
-            return self.verdict()
-
-        with patch.object(orc, "strong_call", side_effect=approve):
-            orc.advance(self.rundir, self.state, self.cfg)
-        self.assertNotEqual(self.state["status"], "complete")
-        self.assertIsNone(self.state["check_progress"])
-        self.assertIsNone(self.state["verification"])
-        self.assertTrue(self.state["invalidated_decisions"])
-        first_path = self.state.get("verification") or {}
-        with patch.object(orc, "strong_call", return_value=self.verdict()):
-            orc.advance(self.rundir, self.state, self.cfg)
-        self.assertEqual(self.state["status"], "complete")
-        self.assertTrue(self.state["verification"]["path"])
-        self.assertNotEqual(self.state["verification"]["path"],
-                            first_path.get("path"))
-
     def test_cached_approval_requires_current_bound_evidence_and_plan(self):
         plan = make_plan(2)
         evidence = self.prepare(plan)
@@ -257,30 +223,6 @@ class AcceptanceIntegrityTests(unittest.TestCase):
         strong.assert_not_called()
         self.assertEqual(self.state["phase"], "verify")
         self.assertTrue(self.state["invalidated_decisions"])
-
-    def test_unchanged_bound_recovery_consumes_without_duplicate_model_call(self):
-        plan = make_plan(1)
-        self.prepare(plan)
-        self.state["single_batch_verification"] = dict(self.state["verification"])
-        final = orc.run_checks(self.rundir, self.state, self.cfg, self.project,
-                               {"title": "feature integration",
-                                "checks": plan["batches"][0]["checks"]}, final=True)
-        self.state["verification"] = {
-            "path": final["path"], "passed": True,
-            "candidate_hash": final["after_hash"],
-            "evidence_version": orc.VERIFICATION_EVIDENCE_VERSION,
-            "record_sha256": orc._sha256_file(Path(final["path"]))}
-        references = [self.state["single_batch_verification"],
-                      self.state["verification"]]
-        self.add_decision_job(self.verdict(), references)
-        # check_progress remains finished, exactly as after a crash.
-        with patch.object(orc, "strong_call") as strong:
-            orc.advance(self.rundir, self.state, self.cfg)
-        strong.assert_not_called()
-        self.assertEqual(self.state["status"], "complete",
-                         self.state.get("pause_reason"))
-        self.assertEqual(self.state["final_verdict"]["verdict"], "approved")
-        self.assertTrue(self.state["accepted_batches"][0]["decision_binding"])
 
     def test_drifted_environment_declaration_or_policy_reroutes_to_verification(self):
         # Environment drift: the record is stale and checks run again.

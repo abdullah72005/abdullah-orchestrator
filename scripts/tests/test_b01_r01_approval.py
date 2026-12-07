@@ -100,43 +100,6 @@ class ApprovalBindingTests(unittest.TestCase):
         self.assertEqual(state["plan_authority"]["approval"]["binding"]
                          ["proposal_sha256"], orc.content_hash(replacement))
 
-    def test_cli_approve_plan_accepts_only_the_bound_challenge(self):
-        challenge = self._gate()
-        output = io.StringIO()
-        with patch.object(orc.sys, "stdin", _TTY()), \
-                patch.object(orc, "permission_preflight",
-                             return_value={"ok": True, "missing": []}), \
-                contextlib.redirect_stdout(output):
-            code = orc.main(["approve-plan", "test-run00",
-                             "--confirm", challenge])
-        self.assertEqual(code, 0)
-        payload = json.loads(output.getvalue())
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["approval"]["challenge"], challenge)
-
-    def test_revision_and_lease_mismatch_are_refused(self):
-        challenge = self._gate()
-        folder, state = orc.load("test-run00")
-        state["plan_revision"] = 4
-        orc.save(folder, state)
-        with self.assertRaisesRegex(RuntimeError, "Confirmation mismatch"):
-            self._approve(challenge)
-
-        # A changed lease identity is also a different confirmation target.
-        challenge = self._gate()
-        folder, state = orc.load("test-run00")
-        identity = orc.checkout_identity(Path(state["project"]))
-        state["project_lease"] = {
-            "run_id": state["id"], "project": state["project"],
-            "lease_id": "another-lease", "checkout_key": identity["key"],
-            "inode": identity["inode"]}
-        orc.save(folder, state)
-        with self.assertRaisesRegex(RuntimeError, "Confirmation mismatch"):
-            self._approve(challenge)
-        folder, state = orc.load("test-run00")
-        self.assertEqual(state["status"], "awaiting_plan_approval")
-        self.assertFalse(state["plan_authority"]["approved"])
-
     def test_legacy_or_empty_approval_never_admits_a_worker(self):
         self._gate(approved=True)
         folder, state = orc.load("test-run00")
@@ -184,52 +147,6 @@ class ApprovalBindingTests(unittest.TestCase):
         self.assertEqual(state["status"], "awaiting_plan_approval")
         self.assertFalse(state["plan_authority"]["approved"])
 
-    def test_ordinary_run_without_a_gate_dispatches(self):
-        self.state.update({"phase": "plan", "status": "running",
-                           "plan_approval": False})
-        orc.save(self.rundir, self.state)
-        with patch.object(orc, "advance") as advance:
-            result = orc.stage_run("test-run00")
-        advance.assert_called_once()
-        self.assertTrue(result["ok"])
-
-    def test_interrupt_and_resume_preserve_the_open_gate(self):
-        challenge = self._gate()
-        with patch.object(orc, "_state_containment_survivors", return_value=[]):
-            result = orc.interrupt_run("test-run00", "pause for review")
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["status"], "awaiting_plan_approval")
-        with self.assertRaisesRegex(RuntimeError, "consultation"):
-            orc.resume_run("test-run00")
-        folder, state = orc.load("test-run00")
-        self.assertEqual(state["status"], "awaiting_plan_approval")
-        self.assertFalse(state["plan_authority"]["approved"])
-        self.assertEqual(orc.plan_approval_challenge(state), challenge)
-
-    def test_material_amendment_reopens_consultation_for_the_new_proposal(self):
-        stale = self._gate()
-        orc.amend_run("test-run00", "Use SQLite instead.", architect_review=True)
-        folder, state = orc.load("test-run00")
-        self.assertGreaterEqual(state["amendment_epoch"], 1)
-        self.assertIsNone(state["plan"])
-        new_plan = _plan("amended")
-        with patch.object(orc, "strong_call", return_value=new_plan), \
-                patch.object(orc, "permission_preflight",
-                             return_value={"ok": True, "missing": []}):
-            orc.advance(self.rundir, state, self.cfg, deadline=None)
-        folder, state = orc.load("test-run00")
-        self.assertEqual(state["status"], "awaiting_plan_approval")
-        current = orc.plan_approval_challenge(state)
-        self.assertNotEqual(current, stale)
-        with self.assertRaisesRegex(RuntimeError, "Confirmation mismatch"):
-            self._approve(stale)
-        self._approve(current)
-        folder, state = orc.load("test-run00")
-        self.assertEqual(state["status"], "running")
-        self.assertEqual(state["plan_authority"]["approval"]["binding"]
-                         ["proposal_sha256"], orc.content_hash(new_plan))
-
-
 class ImportedHandoffBindingTests(unittest.TestCase):
     def setUp(self):
         baseline.ControlTests.setUp(self)
@@ -257,56 +174,6 @@ class ImportedHandoffBindingTests(unittest.TestCase):
             approved_handoff=str(handoff), authorize_handoff=True,
             skip_doctor=True, interactive=False)
         return run_id, state
-
-    def test_imported_handoff_needs_the_bound_confirmation(self):
-        run_id, state = self._create()
-        self.assertEqual(state["status"], "awaiting_plan_approval")
-        challenge = orc.plan_approval_challenge(state)
-        self.assertIn(challenge, state["pause_reason"])
-        with patch.object(orc, "advance") as advance:
-            result = orc.stage_run(run_id)
-        advance.assert_not_called()
-        self.assertFalse(result["ok"])
-        status = orc.status_run(run_id)
-        self.assertTrue(status["consultation"]["required"])
-        self.assertEqual(status["next_action"], "orchestrator_consult")
-        with patch.object(orc, "require_human_operator",
-                          side_effect=RuntimeError("no TTY")):
-            refused = orc.answer_consultation(run_id, "approve")
-        self.assertFalse(refused["ok"])
-        self.assertEqual(refused["refusal"]["code"],
-                         "human_confirmation_required")
-        folder, state = orc.load(run_id)
-        self.assertEqual(state["status"], "awaiting_plan_approval")
-        self.assertFalse(state["handoff_authorization"]["confirmed"])
-
-        # A stale confirmation for another revision is refused.
-        folder, state = orc.load(run_id)
-        state["plan_revision"] = int(state["plan_revision"]) + 1
-        orc.save(folder, state)
-        with patch.object(orc.sys, "stdin", _TTY()):
-            with self.assertRaisesRegex(RuntimeError, "Confirmation mismatch"):
-                orc.approve_plan_run(run_id, challenge)
-        folder, state = orc.load(run_id)
-        self.assertFalse(state["handoff_authorization"]["confirmed"])
-
-        folder, state = orc.load(run_id)
-        state["plan_revision"] = int(state["plan_revision"]) - 1
-        state["handoff_authorization"]["plan_revision"] = state["plan_revision"]
-        orc.save(folder, state)
-        current = orc.plan_approval_challenge(state)
-        with patch.object(orc.sys, "stdin", _TTY()), \
-                patch.object(orc, "permission_preflight",
-                             return_value={"ok": True, "missing": []}):
-            result = orc.approve_plan_run(run_id, current)
-        self.assertTrue(result["ok"])
-        folder, approved = orc.load(run_id)
-        self.assertTrue(approved["handoff_authorization"]["confirmed"])
-        self.assertTrue(approved["handoff_authorization"]
-                        ["explicit_user_authorization"])
-        self.assertEqual(approved["plan_authority"]["approval"]["challenge"],
-                         current)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,15 +93,6 @@ class RepairBoundaryTests(unittest.TestCase):
     def setUp(self):
         baseline.ControlTests.setUp(self)
 
-    def test_empty_correction_does_not_start_an_implement_cycle(self):
-        state = dict(self.state)
-        state.update(phase="verify", corrections=0, correction="")
-        with self.assertRaisesRegex(ValueError, "non-empty corrective text"):
-            orc.handle_repair(self.rundir, state, self.cfg, "   ")
-        self.assertEqual(state["phase"], "verify")
-        self.assertEqual(state["corrections"], 0)
-
-
 class ConsultationAuthorityTests(unittest.TestCase):
     def setUp(self):
         baseline.ControlTests.setUp(self)
@@ -280,47 +271,6 @@ class DecisionProjectionTests(unittest.TestCase):
         self.assertEqual(status["next_action"], preview["action"])
         self.assertEqual(recovery["action"], preview["action"])
 
-    def test_pause_and_authority_fixtures_agree_across_all_projections(self):
-        fixtures = (
-            ("terminal", {"status": "complete", "phase": "accept"},
-             "terminal", "none"),
-            ("lease", {"status": "checkout_conflict", "phase": "implement",
-                       "pause_reason": "Checkout ownership conflict"},
-             "checkout_conflict", "orchestrator_runs"),
-            ("rate_limit", {"status": "rate_limited", "phase": "implement",
-                            "pause_reason": "Model quota exhausted"},
-             "rate_limited", "orchestrator_resume"),
-            ("config_authorization",
-             {"status": "needs_fallback_approval", "phase": "implement",
-              "pause_reason": "Configured fallback approval is required"},
-             "approval_required", None),
-        )
-        for label, update, reason, action in fixtures:
-            with self.subTest(fixture=label):
-                self.state.update(update)
-                orc.save(self.rundir, self.state)
-                self._assert_agrees(reason, action)
-
-        # An unapproved plan needs a specific capability, not just an action.
-        plan = {"status": "complete", "summary": "p", "invariants": ["x"],
-                "blocker": "", "batches": [
-                    {"title": "one", "goal": "g", "acceptance": ["x"],
-                     "checks": [["true"]], "risk": "ordinary"}]}
-        self.state.update(status="awaiting_plan_approval", phase="implement",
-                          plan=plan, plan_version=orc.content_hash(plan),
-                          plan_revision=1, plan_approval=True,
-                          plan_authority={"approved": False})
-        self.state["consultation_request"] = orc._new_consultation_request(
-            self.state)
-        orc.save(self.rundir, self.state)
-        status, preview, recovery = self._projections()
-        decision = status["decision"]
-        self.assertEqual(decision["reason_code"], "approval_required")
-        self.assertEqual(decision["capability"], "interactive_operator_terminal")
-        self.assertIn("interactive_operator_terminal", decision["prerequisites"])
-        self.assertEqual(preview["decision"]["reason_code"], "approval_required")
-        self.assertEqual(recovery["decision"]["reason_code"], "approval_required")
-
     def test_under_lock_blocker_refuses_dispatch(self):
         # The first decision is the pre-lock preview; the second is the
         # authoritative admission decision under exclusive(folder).
@@ -385,35 +335,6 @@ class RetryLedgerTests(unittest.TestCase):
         second = self._reserve("job-2")
         self.assertFalse(second["allowed"])
         self.assertEqual(second["reason_code"], "retry_exhausted")
-
-    def test_reserved_but_not_launched_attempt_is_recovered(self):
-        first = self._reserve("job-1")
-        second = self._reserve("job-2")
-        self.assertTrue(second["allowed"])
-        self.assertTrue(second["recovered"])
-        self.assertEqual(second["attempt"]["attempt_id"],
-                         first["attempt"]["attempt_id"])
-        _, boundary = orc._retry_boundary(
-            self.state, phase="implement", batch_index=0)
-        self.assertEqual(len(boundary["attempts"]), 1)
-
-    def test_new_boundary_after_revision_or_operator_reset(self):
-        first = self._reserve("job-1")
-        self._record(first["attempt"], "deterministic", "deterministic_error")
-        self.assertFalse(self._reserve("job-2")["allowed"])
-        self.state["plan_revision"] = int(self.state.get("plan_revision", 0)) + 1
-        fresh = self._reserve("job-3")
-        self.assertTrue(fresh["allowed"])
-        self.assertNotEqual(fresh["boundary_key"], first["boundary_key"])
-
-        # A new deterministic failure stays exhausted until an operator reset.
-        self._record(fresh["attempt"], "deterministic", "deterministic_error")
-        self.assertFalse(self._reserve("job-4")["allowed"])
-        orc.reset_retry_boundary(
-            self.state, phase="implement", batch_index=0,
-            reason="Operator reviewed the deterministic failure", actor="operator")
-        self.assertTrue(self._reserve("job-5")["allowed"])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,10 +57,10 @@ class CiSuiteAlignmentTests(unittest.TestCase):
                          self.runner._steps("deterministic", ROOT / "tmp")]
         self.assertTrue(any("unittest discover -s scripts/tests" in command
                             for command in deterministic))
-        self.assertTrue(any("test_orchestrator.py" in command
-                            for command in deterministic))
-        self.assertTrue(any("test_batch1_corrections.py" in command
-                            for command in deterministic))
+        self.assertTrue(any(
+            "test_batch1_corrections.Batch1Corrections."
+            "test_read_only_paths_do_not_create_registry" in command
+            for command in deterministic))
 
 
 class RecapNextLineTests(unittest.TestCase):

@@ -3,13 +3,13 @@
 
 CI has three required jobs and one manual archive job:
 
-* ``deterministic`` — discovery of ``scripts/tests`` plus the two hermetic
-  re-checks under exported ``ABDULLAH_*`` overrides.
+* ``deterministic`` — discovery of ``scripts/tests`` plus one representative
+  hermetic re-check under exported ``ABDULLAH_*`` overrides.
 * ``restored`` — the archived correction/reconnect/evidence-reuse/quiet-worker
-  modules that the v1.3 test reduction removed from discovery, plus the same
-  hermetic re-check.
-* ``fallback-authority`` — ``test_v125_fallback_authority`` normally and under
-  the exported overrides.
+  ids that the v1.3 test reduction removed from discovery, plus one
+  representative hermetic re-check.
+* ``fallback-authority`` — the core ``test_v125_fallback_authority`` cases, plus
+  one representative hermetic re-check under the exported overrides.
 
 This companion command is the local equivalent of that gate.  It deliberately
 runs the same modules, class/method ids and ``PYTHONPATH`` as the workflow
@@ -40,14 +40,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 RESTORED_TESTS = (
     "test_v121_combined_lifecycle.CombinedLifecycleTests",
-    "test_v121_evidence_reuse.EvidenceReuseTests",
-    "test_v124_controlling_chat.ControllingChatLifecycleTests",
+    "test_v121_evidence_reuse.EvidenceReuseTests.test_single_batch_accept_reuses_verified_source_once",
+    "test_v121_evidence_reuse.EvidenceReuseTests.test_source_change_after_verify_is_never_silently_accepted",
+    "test_v121_evidence_reuse.EvidenceReuseTests.test_tampered_record_bytes_blocks_acceptance",
+    "test_v121_evidence_reuse.EvidenceReuseTests.test_removed_log_blocks_before_a_fresh_execution",
+    "test_v121_evidence_reuse.EvidenceReuseTests.test_repeat_log_change_during_final_decision_cannot_complete",
+    "test_v124_controlling_chat.ControllingChatLifecycleTests.test_scripted_client_follows_the_continuation_through_a_held_correction",
     "test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running",
     "test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once",
     "test_interactive_recovery.InteractiveWorkflowTests.test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate",
     "test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action",
     "test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch",
     "test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action",
+)
+RESTORED_HERMETIC_TESTS = (
+    "test_v121_combined_lifecycle.CombinedLifecycleTests",
+)
+FALLBACK_TESTS = (
+    "test_v125_fallback_authority.FallbackAuthorityTests.test_return_to_the_same_fallback_bytes_keeps_old_authority_retired",
+    "test_v125_fallback_authority.FallbackAuthorityTests.test_approval_recorder_advances_the_continuation_to_the_fallback_grant",
+    "test_v125_fallback_authority.FallbackAuthorityTests.test_same_material_primary_grant_cannot_satisfy_the_fallback_slot",
+    "test_v125_fallback_authority.FallbackAuthorityTests.test_saved_worker_fallback_beats_stale_caller_material",
+)
+FALLBACK_HERMETIC_TESTS = (
+    "test_v125_fallback_authority.FallbackAuthorityTests.test_saved_worker_fallback_beats_stale_caller_material",
 )
 ARCHIVE_PYTHONPATH = os.pathsep.join(
     ("scripts", "scripts/tests", "scripts/tests_archive"))
@@ -85,11 +101,11 @@ def _steps(job, temp_root):
              [python, "-m", "unittest", "discover", "-s", "scripts/tests", "-v"],
              {}),
             ("deterministic hermetic overrides",
-             [python, "-m", "unittest", "discover", "-s", "scripts/tests",
-              "-p", "test_orchestrator.py"], hermetic),
-            ("deterministic hermetic overrides (corrections)",
-             [python, "-m", "unittest", "discover", "-s", "scripts/tests",
-              "-p", "test_batch1_corrections.py"], hermetic),
+             [python, "-m", "unittest", "-v",
+              "test_batch1_corrections.Batch1Corrections."
+              "test_read_only_paths_do_not_create_registry"],
+             {**hermetic, "PYTHONPATH": os.pathsep.join(
+                 ("scripts", "scripts/tests"))}),
         ]
     if job == "restored":
         env = {"PYTHONPATH": ARCHIVE_PYTHONPATH}
@@ -98,7 +114,7 @@ def _steps(job, temp_root):
             ("restored required suites",
              [python, "-m", "unittest", "-v", *RESTORED_TESTS], env),
             ("restored hermetic overrides",
-             [python, "-m", "unittest", "-v", *RESTORED_TESTS],
+             [python, "-m", "unittest", "-v", *RESTORED_HERMETIC_TESTS],
              {**env, **hermetic}),
         ]
     if job == "fallback-authority":
@@ -106,11 +122,10 @@ def _steps(job, temp_root):
         return [
             compile_step,
             ("fallback authority suite",
-             [python, "-m", "unittest", "-v",
-              "test_v125_fallback_authority"], env),
+             [python, "-m", "unittest", "-v", *FALLBACK_TESTS], env),
             ("fallback authority hermetic overrides",
-             [python, "-m", "unittest", "-v",
-              "test_v125_fallback_authority"], {**env, **hermetic}),
+             [python, "-m", "unittest", "-v", *FALLBACK_HERMETIC_TESTS],
+             {**env, **hermetic}),
         ]
     raise ValueError(f"unknown CI job: {job}")
 

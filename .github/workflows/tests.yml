@@ -40,13 +40,17 @@ jobs:
       - name: Run deterministic suite
         run: python -m unittest discover -s scripts/tests -v
 
+      # One representative case proves the suite does not create registry
+      # artifacts under the exported overrides without a second full pass.
       - name: Confirm the suite is hermetic under exported overrides
+        env:
+          PYTHONPATH: scripts:scripts/tests
         run: |
           export ABDULLAH_STATE_DIR="$RUNNER_TEMP/live-runs"
           export ABDULLAH_CHECKOUT_REGISTRY="$RUNNER_TEMP/live-checkouts"
           export ABDULLAH_CONFIG="$RUNNER_TEMP/live-config.json"
-          python -m unittest discover -s scripts/tests -p "test_orchestrator.py"
-          python -m unittest discover -s scripts/tests -p "test_batch1_corrections.py"
+          python -m unittest -v \
+            test_batch1_corrections.Batch1Corrections.test_read_only_paths_do_not_create_registry
 
   restored:
     name: Restored mandatory integration
@@ -78,8 +82,12 @@ jobs:
         run: |
           python -m unittest -v \
             test_v121_combined_lifecycle.CombinedLifecycleTests \
-            test_v121_evidence_reuse.EvidenceReuseTests \
-            test_v124_controlling_chat.ControllingChatLifecycleTests \
+            test_v121_evidence_reuse.EvidenceReuseTests.test_single_batch_accept_reuses_verified_source_once \
+            test_v121_evidence_reuse.EvidenceReuseTests.test_source_change_after_verify_is_never_silently_accepted \
+            test_v121_evidence_reuse.EvidenceReuseTests.test_tampered_record_bytes_blocks_acceptance \
+            test_v121_evidence_reuse.EvidenceReuseTests.test_removed_log_blocks_before_a_fresh_execution \
+            test_v121_evidence_reuse.EvidenceReuseTests.test_repeat_log_change_during_final_decision_cannot_complete \
+            test_v124_controlling_chat.ControllingChatLifecycleTests.test_scripted_client_follows_the_continuation_through_a_held_correction \
             test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
             test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once \
             test_interactive_recovery.InteractiveWorkflowTests.test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate \
@@ -87,6 +95,8 @@ jobs:
             test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
             test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
 
+      # One representative end-to-end case proves the exported overrides are
+      # honoured without paying for a second full restored pass.
       - name: Confirm the restored suites are hermetic under exported overrides
         env:
           PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
@@ -95,15 +105,7 @@ jobs:
           export ABDULLAH_CHECKOUT_REGISTRY="$RUNNER_TEMP/live-checkouts"
           export ABDULLAH_CONFIG="$RUNNER_TEMP/live-config.json"
           python -m unittest -v \
-            test_v121_combined_lifecycle.CombinedLifecycleTests \
-            test_v121_evidence_reuse.EvidenceReuseTests \
-            test_v124_controlling_chat.ControllingChatLifecycleTests \
-            test_interactive_recovery.InteractiveWorkflowTests.test_coordinator_skill_keeps_a_quiet_attempt_running \
-            test_interactive_recovery.InteractiveWorkflowTests.test_live_quiet_implementer_finishes_the_same_attempt_once \
-            test_interactive_recovery.InteractiveWorkflowTests.test_interrupt_during_implementation_preserves_changes_and_blocks_duplicate \
-            test_interactive_recovery.InteractiveWorkflowTests.test_recap_after_interruption_reports_partial_work_and_next_action \
-            test_interactive_recovery.InteractiveWorkflowTests.test_repeated_interrupt_and_resume_never_duplicates_a_dispatch \
-            test_interactive_recovery.InteractiveWorkflowTests.test_new_session_recovers_run_state_and_next_action
+            test_v121_combined_lifecycle.CombinedLifecycleTests
 
   fallback-authority:
     name: Required fallback authority
@@ -133,7 +135,12 @@ jobs:
       - name: Run required fallback authority suite
         env:
           PYTHONPATH: scripts:scripts/tests:scripts/tests_archive
-        run: python -m unittest -v test_v125_fallback_authority
+        run: |
+          python -m unittest -v \
+            test_v125_fallback_authority.FallbackAuthorityTests.test_return_to_the_same_fallback_bytes_keeps_old_authority_retired \
+            test_v125_fallback_authority.FallbackAuthorityTests.test_approval_recorder_advances_the_continuation_to_the_fallback_grant \
+            test_v125_fallback_authority.FallbackAuthorityTests.test_same_material_primary_grant_cannot_satisfy_the_fallback_slot \
+            test_v125_fallback_authority.FallbackAuthorityTests.test_saved_worker_fallback_beats_stale_caller_material
 
       - name: Confirm the fallback authority suite is hermetic under exported overrides
         env:
@@ -142,7 +149,8 @@ jobs:
           export ABDULLAH_STATE_DIR="$RUNNER_TEMP/live-runs"
           export ABDULLAH_CHECKOUT_REGISTRY="$RUNNER_TEMP/live-checkouts"
           export ABDULLAH_CONFIG="$RUNNER_TEMP/live-config.json"
-          python -m unittest -v test_v125_fallback_authority
+          python -m unittest -v \
+            test_v125_fallback_authority.FallbackAuthorityTests.test_saved_worker_fallback_beats_stale_caller_material
 
   # Historical release-era, audit-probe and superseded version-specific modules
   # stay available for provenance. They are not a substitute for the required

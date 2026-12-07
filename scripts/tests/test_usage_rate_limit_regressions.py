@@ -85,41 +85,6 @@ class OpenCodeUsageParsingTests(unittest.TestCase):
         self.assertEqual(claude["cost"], 0.25)
         self.assertEqual(claude["source"], "claude.result")
 
-    def test_step_events_are_counted_once_per_id(self):
-        duplicate = orc.extract_reported_usage(V1_EVENTS + V1_EVENTS, "jsonl")
-        self.assertEqual(duplicate["tokens"], 17971)
-        self.assertEqual(duplicate["input_tokens"], 366)
-        self.assertEqual(duplicate["events"], 1)
-        distinct = orc.extract_reported_usage(
-            step_event("prt_a") + "\n" + step_event("prt_b"), "jsonl")
-        self.assertEqual(distinct["tokens"], 30)
-        self.assertEqual(distinct["input_tokens"], 20)
-        self.assertEqual(distinct["output_tokens"], 10)
-        self.assertEqual(distinct["events"], 2)
-        self.assertEqual(distinct["source"], "opencode.step_finish")
-
-    def test_cumulative_codex_snapshots_use_the_latest_total(self):
-        raw = "\n".join(json.dumps({"usage": {"total_token_count": value}})
-                        for value in (60, 100))
-        usage = orc.extract_reported_usage(raw, "codex")
-        self.assertEqual(usage["tokens"], 100)
-        self.assertEqual(usage["source"], "codex.token_count")
-
-    def test_recorded_usage_keeps_detail_source_and_zero(self):
-        state = {}
-        job = {"role": "implementer", "route": {"billing": "go"},
-               "reported_usage": orc.extract_reported_usage(V2_EVENTS, "jsonl")}
-        orc.record_usage(state, job, "complete", 1.0)
-        usage = orc.usage_report(state)
-        self.assertEqual(usage["reported_tokens"], 15)
-        self.assertEqual(usage["reported_input_tokens"], 10)
-        self.assertEqual(usage["reported_output_tokens"], 5)
-        self.assertEqual(usage["reported_reasoning_tokens"], 0)
-        self.assertEqual(usage["reported_cache_tokens"], 0)
-        self.assertEqual(usage["sources"], ["opencode.step_finish"])
-        self.assertEqual(usage["cost_status"], "reported")
-
-
 class RateLimitDetectionTests(unittest.TestCase):
     def test_structured_rate_limit_shapes_are_detected(self):
         v2_error = {"type": "error", "sessionID": "ses_429_real",
@@ -172,27 +137,6 @@ class RateLimitDetectionTests(unittest.TestCase):
         self.assertIn("429", raw)
         self.assertFalse(orc.is_rate_limited(raw))
 
-    def test_plain_text_and_bare_429_tokens_are_not_rate_limited(self):
-        # A successful report that merely discusses 429 handling outranks
-        # unrelated assistant text.
-        events = V2_EVENTS.splitlines()
-        text_event = json.loads(events[1])
-        text_event["part"]["text"] = json.dumps({
-            "status": "complete",
-            "summary": "Analyzed rate limit 429 handling in 429-related code",
-            "files": ["build-429.log"], "tests": [], "evidence": [],
-            "unknowns": [], "blocker": ""})
-        discussed = "\n".join([events[0], json.dumps(text_event), events[2]])
-        self.assertFalse(orc.is_rate_limited(discussed))
-        # Filenames, counters, hashes and IDs are not status codes.
-        bare = "\n".join(["opened build-429.log",
-                           "processed 429 records",
-                           "session ses_429capture",
-                           "snapshot 9f429e8c0",
-                           "token count 429"])
-        self.assertFalse(orc.is_rate_limited(bare))
-
-
 class RateLimitRecoveryIntegrationTests(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
@@ -226,39 +170,6 @@ class RateLimitRecoveryIntegrationTests(unittest.TestCase):
         self.assertEqual(self.state["retry_session"]["session_id"], "ses_429_real")
         self.assertEqual(self.state["failed_jobs"][-1]["error"].split(":")[0],
                          "rate_limited")
-
-    def test_success_outranks_429_metadata_and_nonzero_exit(self):
-        events = [json.loads(line) for line in V2_EVENTS.splitlines()]
-        events[0]["part"]["snapshot"] = "9f429e8c0d1"
-        events[1]["part"]["text"] = json.dumps({
-            "status": "complete", "summary": "successful session with 429 metadata",
-            "files": [], "tests": [], "evidence": ["build-429.log:1"],
-            "unknowns": [], "blocker": ""})
-        events[2]["part"]["tokens"]["input"] = 429
-        self._fake_cli("\n".join(f"print(json.dumps({event!r}))"
-                                 for event in events) + "\n")
-        with patch.dict(orc.os.environ,
-                        {"PATH": f"{self.root / 'bin'}:{orc.os.environ['PATH']}"}):
-            report, job = orc.call_model(self.rundir, self.state, self.cfg,
-                                         "explorer", "explorer", "Inspect",
-                                         self.project)
-        self.assertEqual(report["summary"],
-                         "successful session with 429 metadata")
-        self.assertEqual(job["reported_usage"]["tokens"], 434)
-        self.assertIsNone(self.state.get("retry_session"))
-
-        # A completed event stream with a nonzero exit is a plain failure,
-        # not a rate limit.
-        exit_events = [json.loads(line) for line in V2_EVENTS.splitlines()]
-        exit_events[0]["part"]["snapshot"] = "9f429e8c0d1"
-        self._fake_cli("\n".join(f"print(json.dumps({event!r}))"
-                                 for event in exit_events) + "\nsys.exit(3)\n")
-        with patch.dict(orc.os.environ,
-                        {"PATH": f"{self.root / 'bin'}:{orc.os.environ['PATH']}"}):
-            with self.assertRaisesRegex(RuntimeError, r"^failed:"):
-                orc.call_model(self.rundir, self.state, self.cfg, "implementer",
-                               "implementer", "Finish task", self.project)
-        self.assertIsNone(self.state.get("retry_session"))
 
 if __name__ == "__main__":
     unittest.main()

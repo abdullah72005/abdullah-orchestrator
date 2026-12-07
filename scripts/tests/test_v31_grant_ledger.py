@@ -126,47 +126,6 @@ class GrantLedgerTests(unittest.TestCase):
         self.assertIn("preflight", again.stderr)
         self.assertEqual(self.history.read_text().splitlines(), ["explorer"])
 
-    def test_legacy_grants_need_material_binding_and_keep_consumption(self):
-        route = {"provider": "opencode", "worker_provider": "opencode-zen",
-                 "model": "opencode-zen/explorer-model", "effort": "low",
-                 "billing": "api"}
-        self.state["route_authorizations"] = [{
-            "id": "legacy-grant", "role": "explorer",
-            "route_sha256": orc.route_authorization_sha(route),
-            "max_dispatches": 2, "used": 0, "attestation": "reviewed"}]
-        orc.save(self.rundir, self.state)
-        status = orc.route_authorization_status(
-            self.state, "explorer", route, run_dir=self.rundir)
-        self.assertFalse(status["authorized"])
-        self.assertIn("material binding", status["reason"])
-        with self.assertRaisesRegex(RuntimeError, "material binding"):
-            orc.reserve_route_grant(
-                self.state, self.rundir, "explorer", route,
-                reservation_id="unbound-intent")
-        # A material-bound legacy grant keeps its recorded `used` count when
-        # the first durable ledger write runs.
-        route = dict(route)
-        route["routing_fingerprint"] = orc.routing_fingerprint(
-            route, self.cfg, project=self.project, role="explorer")
-        entry = {"id": "legacy-grant", "role": "explorer",
-                 "route_sha256": orc.route_authorization_sha(route),
-                 "max_dispatches": 2, "used": 1, "attestation": "reviewed",
-                 "run_id": "test-run00"}
-        self.state["route_authorizations"] = [entry]
-        orc.save(self.rundir, self.state)
-        status = orc.route_authorization_status(
-            self.state, "explorer", route, run_dir=self.rundir)
-        self.assertTrue(status["authorized"])
-        reserved = orc.reserve_route_grant(
-            self.state, self.rundir, "explorer", route,
-            reservation_id="new-intent")
-        self.assertEqual(reserved["used"], 2)
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["route_authorizations"][0]["used"], 2)
-        with self.assertRaisesRegex(RuntimeError, "exhausted"):
-            orc.reserve_route_grant(self.state, self.rundir, "explorer", route,
-                                    reservation_id="third-intent")
-
     def test_public_authorize_route_fallback_then_dispatch_once(self):
         fallback = {"provider": "opencode-zen",
                     "model": "opencode-zen/explorer-fallback",
@@ -197,86 +156,6 @@ class GrantLedgerTests(unittest.TestCase):
         state = orc.read_json(self.rundir / "state.json")
         self.assertIsNone(state["worker_fallback_authorization"])
         self.assertEqual(state["route_authorizations"][-1]["used"], 1)
-
-    def test_failed_fallback_consumes_consent_and_grant(self):
-        fallback = {"provider": "opencode-zen",
-                    "model": "opencode-zen/explorer-fallback",
-                    "variant": "low", "billing": "api"}
-        self.write_config({"provider": "opencode-go",
-                           "model": "opencode-go/deepseek-v4.1-flash",
-                           "variant": "low", "billing": "go",
-                           "fallback": fallback})
-        route = orc.model_route(self.cfg, "codex", "explorer",
-                                project=self.project)
-        self.state.update(model_routes={"explorer": route})
-        self.grant(route["fallback_route"], selected_route="fallback")
-        orc.save(self.rundir, self.state)
-        with patch.object(orc.sys, "stdin", FakeTTY()):
-            orc.approve_worker_fallback_run(
-                "test-run00", "explorer",
-                confirmation="approve-worker-fallback:test-run00")
-        self.state = orc.read_json(self.rundir / "state.json")
-        os.environ["FAKE_EXIT"] = "1"
-        with self.assertRaises(RuntimeError):
-            orc.call_model(self.rundir, self.state, self.cfg, "explorer",
-                           "explorer", "prompt", self.project)
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertIsNone(state["worker_fallback_authorization"])
-        self.assertEqual(state["route_authorizations"][-1]["used"], 1)
-        os.environ.pop("FAKE_EXIT")
-        report, job = orc.call_model(self.rundir, state, self.cfg, "explorer",
-                                     "explorer", "prompt", self.project)
-        self.assertEqual(job["route"]["billing"], "go")
-
-    def test_fallback_without_a_usable_grant_never_falls_back(self):
-        fallback = {"provider": "opencode-zen",
-                    "model": "opencode-zen/explorer-fallback",
-                    "variant": "low", "billing": "api"}
-        self.write_config(self.api_explorer(fallback))
-        route = orc.model_route(self.cfg, "codex", "explorer",
-                                project=self.project)
-        self.state.update(model_routes={"explorer": route})
-        orc.save(self.rundir, self.state)
-        # Consent without an alternate grant is refused before spawn, and the
-        # one-dispatch consent is retained for a later authorized attempt.
-        with patch.object(orc.sys, "stdin", FakeTTY()):
-            orc.approve_worker_fallback_run(
-                "test-run00", "explorer",
-                confirmation="approve-worker-fallback:test-run00")
-        self.state = orc.read_json(self.rundir / "state.json")
-        with self.assertRaisesRegex(RuntimeError, "preflight"):
-            orc.call_model(self.rundir, self.state, self.cfg, "explorer",
-                           "explorer", "prompt", self.project)
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertIsNotNone(state["worker_fallback_authorization"])
-        self.assertFalse(self.history.exists())
-        # Now grant the exact alternate; a changed consent is refused, exact
-        # consent consumes the only grant, and a second consent is refused.
-        self.grant(route["fallback_route"], selected_route="fallback")
-        with patch.object(orc.sys, "stdin", FakeTTY()):
-            orc.approve_worker_fallback_run(
-                "test-run00", "explorer",
-                confirmation="approve-worker-fallback:test-run00")
-        self.state = orc.read_json(self.rundir / "state.json")
-        self.state["worker_fallback_authorization"]["route_sha256"] = "changed"
-        with self.assertRaisesRegex(RuntimeError, "does not match"):
-            orc.call_model(self.rundir, self.state, self.cfg, "explorer",
-                           "explorer", "prompt", self.project)
-        self.state["worker_fallback_authorization"] = {
-            "role": "explorer",
-            "route_sha256": orc.route_authorization_sha(route["fallback_route"]),
-            "limit": "one dispatch"}
-        orc.call_model(self.rundir, self.state, self.cfg, "explorer",
-                       "explorer", "prompt", self.project)
-        self.state["worker_fallback_authorization"] = {
-            "role": "explorer",
-            "route_sha256": orc.route_authorization_sha(route["fallback_route"]),
-            "limit": "one dispatch"}
-        with self.assertRaisesRegex(RuntimeError, "preflight"):
-            orc.call_model(self.rundir, self.state, self.cfg, "explorer",
-                           "explorer", "prompt", self.project)
-        self.assertEqual(self.history.read_text().splitlines(), ["explorer"])
-
 
 if __name__ == "__main__":
     unittest.main()

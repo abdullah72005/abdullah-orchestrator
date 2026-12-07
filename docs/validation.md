@@ -24,14 +24,15 @@ That command runs all **three required jobs**, not only discovery:
   the two hermetic discovery re-checks with exported `ABDULLAH_STATE_DIR`,
   `ABDULLAH_CHECKOUT_REGISTRY` and `ABDULLAH_CONFIG` overrides.
 - **`restored`** — the archived module/class/method ids the v1.3 reduction
-  removed from discovery (`test_v121_combined_lifecycle.CombinedLifecycleTests`,
-  `test_v121_evidence_reuse.EvidenceReuseTests`,
-  `test_v124_controlling_chat.ControllingChatLifecycleTests`, and the named
-  `test_interactive_recovery.InteractiveWorkflowTests` quiet/interrupted cases),
-  with `PYTHONPATH=scripts:scripts/tests:scripts/tests_archive`, then the same
-  list under the exported overrides.
-- **`fallback-authority`** — `test_v125_fallback_authority` normally and again
-  under the exported overrides.
+  removed from discovery: `test_v121_combined_lifecycle.CombinedLifecycleTests`,
+  five representative `test_v121_evidence_reuse.EvidenceReuseTests` methods,
+  one `test_v124_controlling_chat.ControllingChatLifecycleTests` case, and the
+  named `test_interactive_recovery.InteractiveWorkflowTests` quiet/interrupted
+  cases, with `PYTHONPATH=scripts:scripts/tests:scripts/tests_archive`. One
+  representative case runs again under the exported overrides.
+- **`fallback-authority`** — four core
+  `test_v125_fallback_authority.FallbackAuthorityTests` cases, with one
+  representative case again under the exported overrides.
 
 The manual `archive` workflow job is not part of the required gate. The local
 companion command runs the jobs serially by default; `--parallel-jobs 3` mirrors

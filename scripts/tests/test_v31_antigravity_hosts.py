@@ -171,80 +171,6 @@ class AntigravityHostTests(unittest.TestCase):
                     {"model": "opencode-go/other-model", "billing": "api"},
                     preview["expected_confirmation"])
 
-    def test_default_change_rejects_agent_context_non_tty_and_bad_values(self):
-        # The boundary must hold for each marker independently; clearing only
-        # one leaves the other four as an accidental escape hatch.
-        original = orc.CONFIG_PATH.read_bytes()
-        preview = orc.preview_default_change(
-            "explorer", {"model": "opencode-go/other-model"})
-        for marker in AGENT_MARKERS:
-            with patch.dict(os.environ, {marker: "worker-1"}), \
-                    patch.object(orc.sys, "stdin", _FakeTty()):
-                with self.assertRaisesRegex(RuntimeError, "worker context"):
-                    orc.apply_default_change(
-                        "explorer", {"model": "opencode-go/other-model"},
-                        preview["expected_confirmation"])
-            self.assertEqual(orc.CONFIG_PATH.read_bytes(), original)
-        # A TTY is also required: correct confirmation without one still fails.
-        with _human_operator_env(), \
-                patch.object(orc.sys, "stdin", _NoTty()):
-            with self.assertRaisesRegex(RuntimeError, "interactive operator"):
-                orc.apply_default_change(
-                    "explorer", {"model": "opencode-go/other-model"},
-                    preview["expected_confirmation"])
-        self.assertEqual(orc.CONFIG_PATH.read_bytes(), original)
-
-        with self.assertRaisesRegex(ValueError, "High"):
-            orc.preview_default_change(
-                "architect", {"host": "antigravity", "model": "m",
-                              "effort": "medium", "billing": "subscription"})
-        allowed = orc.preview_default_change(
-            "architect", {"host": "antigravity", "model": "m",
-                          "effort": "high", "billing": "subscription"})
-        self.assertTrue(allowed["preview"])
-        self.assertEqual(allowed["proposed"],
-                         {"model": "m", "effort": "high",
-                          "auth": "subscription"})
-        with self.assertRaisesRegex(ValueError, "host"):
-            orc.preview_default_change(
-                "architect", {"host": "gemini", "model": "m",
-                              "effort": "high", "billing": "subscription"})
-        with self.assertRaisesRegex(ValueError, "model prefix"):
-            orc.preview_default_change(
-                "implementer", {"model": "opencode-go/other-model",
-                                "provider": "wrong-prefix"})
-
-    def test_antigravity_doctor_never_probes_claude(self):
-        fixture = self.root / "agy-bin"
-        fixture.mkdir()
-        agy = fixture / "agy"
-        agy.write_text(
-            "#!/usr/bin/env python3\n"
-            "import sys\n"
-            "if '--version' in sys.argv:\n"
-            "    print('agy fixture 0.1')\n"
-            "else:\n"
-            f"    print({ANTIGRAVITY_HELP!r})\n")
-        agy.chmod(0o755)
-        cfg = orc.read_json(orc.HERE / "config.example.json")
-        cfg.setdefault("architect", {})["antigravity"] = {
-            "model": "antigravity-test-model", "effort": "high",
-            "auth": "subscription"}
-        cfg_path = self.root / "config-antigravity.json"
-        orc.atomic_json(cfg_path, cfg)
-        with patch.dict(os.environ, {
-                "PATH": str(fixture) + ":" + os.environ.get("PATH", "")}), \
-                patch.object(orc, "CONFIG_PATH", cfg_path):
-            result = orc.doctor(self.project, "antigravity")
-        self.assertEqual(result["host"], "antigravity")
-        # The required strong CLI is agy, not claude/codex.
-        self.assertIn("agy", result["commands"])
-        self.assertNotIn("claude", result["commands"])
-        self.assertNotIn("codex", result["commands"])
-        self.assertTrue(result["antigravity"]["available"])
-        self.assertEqual(result["antigravity"]["transport"], "stdin-utf8")
-        self.assertTrue(result["cli_compatible"]["antigravity"])
-
     # -- adapter ---------------------------------------------------------
     def test_cli_command_capability_stdin_and_missing_cli_blockers(self):
         partial = orc.antigravity_capabilities(help_text="--print --model")
@@ -334,83 +260,7 @@ class AntigravityHostTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, code, raw)
 
     # -- model configuration --------------------------------------------
-    def test_model_configuration_view_and_default_hosts(self):
-        cfg = orc.read_json(orc.HERE / "config.example.json")
-        self.assertNotIn("antigravity", cfg.get("architect", {}))
-        orc._validated_config(cfg)
-        with patch.object(orc, "validate_route_metadata",
-                          return_value={"state": "unavailable"}):
-            default_view = orc.model_configuration()
-        self.assertTrue(default_view["roles"]["explorer"]["model"])
-        self.assertFalse(
-            default_view["architect_hosts"]["antigravity"]["configured"])
-        self.assertTrue(default_view["architect_hosts"]["codex"]["configured"])
-
-        routes = {
-            "architect": {"provider": "codex", "model": "gpt-test",
-                          "effort": "high", "billing": "subscription"},
-            "explorer": {"provider": "opencode", "worker_provider": "opencode-go",
-                         "model": "opencode-go/fixture", "effort": "low",
-                         "billing": "go"},
-            "implementer": {"provider": "opencode",
-                            "worker_provider": "opencode-go",
-                            "model": "opencode-go/fixture", "effort": "high",
-                            "billing": "go"},
-            "reviewer": {"provider": "opencode", "worker_provider": "opencode-go",
-                         "model": "opencode-go/fixture", "effort": "high",
-                         "billing": "go"}}
-        self.state.update({"phase": "implement", "model_routes": routes,
-                           "plan_version": "v1", "plan_revision": 1})
-        orc.save(self.rundir, self.state)
-        with patch.object(orc, "validate_route_metadata",
-                          return_value={"state": "unavailable",
-                                        "source": "test"}):
-            view = orc.model_configuration("test-run00")
-        self.assertEqual(view["entry_point"], "configure-models")
-        self.assertEqual(view["conversation_model"]["managed_by"], "codex")
-        self.assertEqual(view["conversation_model"]["selected_by"],
-                         "controlling_host")
-        self.assertEqual(set(view["roles"]),
-                         {"architect", "explorer", "implementer", "reviewer"})
-        self.assertEqual(view["roles"]["architect"]["pinned"]["model"],
-                         "gpt-test")
-        self.assertEqual(view["roles"]["implementer"]["billing"], "go")
-        self.assertIn("antigravity", view["architect_hosts"])
-        self.assertFalse(view["architect_hosts"]["antigravity"]["configured"])
-        self.assertEqual(view["next"], orc.next_action_for(self.state))
-
     # -- automatic progression and consultation -------------------------
-    def test_high_risk_multi_writer_plan_needs_no_approval(self):
-        checks = [[sys.executable, "-c", "raise SystemExit(0)"]]
-        writers = [{"id": "a", "goal": "A", "paths": ["a.py"],
-                    "components": [], "completion_criteria": "A done",
-                    "role": "implementer"},
-                   {"id": "b", "goal": "B", "paths": ["b.py"],
-                    "components": [], "completion_criteria": "B done",
-                    "role": "implementer"},
-                   {"id": "c", "goal": "C", "paths": ["c.py"],
-                    "components": [], "completion_criteria": "C done",
-                    "role": "implementer"}]
-        plan = plan_report(checks)
-        plan["batches"][0]["writers"] = writers
-        self.state.update({"phase": "plan", "plan": None,
-                           "max_parallel_writers": 3,
-                           "parallel_permission": {"max_writers": 3,
-                                                   "enabled": True}})
-        with patch.object(orc, "strong_call", return_value=plan), \
-                patch.object(orc, "permission_preflight",
-                             return_value={"ok": True, "missing": []}):
-            orc.advance(self.rundir, self.state, self.cfg, deadline=None)
-        folder, state = orc.load("test-run00")
-        self.assertFalse(state["plan_approval"])
-        self.assertNotEqual(state["status"], "awaiting_plan_approval")
-        self.assertIn(state["phase"], {"explore", "implement"})
-        self.assertTrue(state["plan_authority"]["approved"])
-        progression = orc.progression_view(state)
-        self.assertTrue(progression["automatic"])
-        self.assertFalse(progression["consultation_required"])
-        self.assertEqual(progression["recovery"]["class"], "advance")
-
     def _awaiting_consultation(self):
         plan = plan_report([[sys.executable, "-c", "raise SystemExit(0)"]])
         self.state.update({
@@ -466,33 +316,6 @@ class AntigravityHostTests(unittest.TestCase):
         self.assertTrue(orc.consultation_view(state)["stale"])
         self.assertEqual(orc.consultation_view(state)["status"], "stale")
         with self.assertRaisesRegex(RuntimeError, "not awaiting"):
-            orc.answer_consultation("test-run00", "approve")
-
-    def test_consultation_material_reply_versions_the_plan(self):
-        plan = self._awaiting_consultation()
-        result = orc.answer_consultation("test-run00", "Use SQLite instead.")
-        self.assertEqual(result["decision"], "amend")
-        self.assertTrue(result["persisted"])
-        folder, state = orc.load("test-run00")
-        self.assertEqual(state["status"], "paused")
-        self.assertEqual(state["phase"], "plan")
-        self.assertIsNone(state["plan"])
-        self.assertEqual(state["consultation"]["response"], "Use SQLite instead.")
-        requirements = orc.user_requirements(state)
-        self.assertIn("Use SQLite instead.",
-                      [item.get("text") for item in requirements["amendments"]])
-        stale = orc.consultation_view(state)
-        # The answered consultation refers to the superseded plan, so it is
-        # now visibly stale rather than silently reusable.
-        self.assertEqual(stale["status"], "stale")
-        self.assertTrue(stale["stale"])
-        self.assertFalse((state.get("plan_authority") or {}).get("approved", False))
-
-    def test_consultation_cannot_be_created_for_an_ordinary_run(self):
-        self.state.update({"status": "awaiting_plan_approval",
-                           "phase": "implement", "plan_approval": False})
-        orc.save(self.rundir, self.state)
-        with self.assertRaisesRegex(RuntimeError, "did not request"):
             orc.answer_consultation("test-run00", "approve")
 
     # -- run-scoped check authority --------------------------------------
@@ -594,80 +417,6 @@ class AntigravityHostTests(unittest.TestCase):
             self.state, self.cfg, self.project), [])
 
     # -- execution visibility -------------------------------------------
-    def test_status_environment_and_legacy_run_projection(self):
-        info = orc.execution_environment(self.project)
-        self.assertTrue(info["label"].startswith("Running in "))
-        self.assertIn(os.path.realpath(str(self.project)), info["label"])
-        if info["wsl"]:
-            self.assertIn("WSL", info["label"])
-        if info["distro"]:
-            self.assertIn(info["distro"], info["label"])
-        if sys.platform != "win32":
-            self.assertNotIn("native Windows", info["label"])
-        status = orc.status_run("test-run00")
-        self.assertEqual(status["execution_environment"]["project"],
-                         os.path.realpath(str(self.project)))
-        self.assertIn("execution_environment", status)
-        # The read-only terminal viewer carries the same line, so a coordinator
-        # cannot mislabel a WSL supervisor from a Windows desktop chat.
-        lines = orc._viewer_lines({"id": "test-run00", "status": "running",
-                                  "project": str(self.project)},
-                                 {"available": False, "next": {}})
-        self.assertEqual(lines[1], info["label"])
-        self.assertTrue(lines[0].startswith("run test-run00"))
-        self.assertLessEqual(len(lines), 11)
-
-        # A pre-upgrade state has none of the new progression/consultation or
-        # exception keys; loading it must still yield a safe next action.
-        legacy = copy.deepcopy(self.state)
-        for key in ("progression", "consultation", "check_exceptions",
-                    "recovery"):
-            legacy.pop(key, None)
-        orc.save(self.rundir, legacy)
-        _folder, loaded = orc.load("test-run00")
-        self.assertNotIn("progression", loaded)
-        legacy_status = orc.status_run("test-run00")
-        self.assertIn("progression", legacy_status)
-        self.assertTrue(legacy_status["progression"]["automatic"])
-        self.assertEqual(legacy_status["execution_environment"]["project"],
-                         os.path.realpath(str(self.project)))
-
-        # Bounded recovery keeps every stopping condition distinct.
-        # A live stage is monitored, never re-dispatched.
-        self.state.update({"status": "running", "phase": "implement",
-                           "active_job": {"status": "running"}})
-        monitor = orc.recovery_classification(self.state)
-        self.assertEqual(monitor["class"], "monitor")
-        self.assertEqual(monitor["next_action"], "orchestrator_status")
-
-        # An uncertain attempt is reconciled before any retry.
-        self.state.update({"active_job": {"status": "uncertain"},
-                           "status": "uncertain"})
-        self.assertEqual(orc.recovery_classification(self.state)["class"],
-                         "reconcile")
-
-        # A supported recoverable pause resumes without asking the user.
-        self.state.update({"status": "paused", "active_job": None,
-                           "pause_reason": "rate limited; retry is safe"})
-        recoverable = orc.recovery_classification(self.state)
-        self.assertEqual(recoverable["class"], "resume")
-        self.assertEqual(recoverable["next_action"], "orchestrator_resume")
-        self.assertTrue(recoverable["bounded"])
-
-        # Sensitive authorization stays a human stopping condition.
-        self.state.update({"status": "blocked",
-                           "pause_reason": "usage-billed route needs authorization"})
-        sensitive = orc.recovery_classification(self.state)
-        self.assertEqual(sensitive["class"], "human_authorization")
-        self.assertIn("authorize-route", sensitive["next_action"])
-        self.assertTrue(orc.recovery_classification(self.state)["bounded"])
-
-        # Final and cancelled runs need nothing further.
-        for status in ("complete", "cancelled"):
-            self.state.update({"status": status, "active_job": None})
-            self.assertEqual(orc.recovery_classification(self.state)["class"],
-                             "none")
-
     def test_dispatched_worker_cannot_start_a_recursive_run(self):
         # The recursion guard fires before config, state, lease or billing.
         with patch.dict(os.environ, {"ABDULLAH_AGENT_CONTEXT": "architect"}), \

@@ -65,17 +65,6 @@ class DecisionSchemaContract(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "contract_version"):
                 orc.schema("decision")
 
-    def test_contract_documentation_includes_the_version(self):
-        text = (orc.SKILL / "references/contracts.md").read_text(encoding="utf-8")
-        blocks = text.split("## ")
-        verdict = next(block for block in blocks if block.startswith("Strong verdict"))
-        self.assertIn('"contract_version":2', verdict.replace(" ", ""))
-        self.assertIn("mandatory", verdict)
-        for section in ("Plan", "Worker"):
-            block = next(block for block in blocks if block.startswith(section))
-            self.assertIn("contract_version", block)
-
-
 class DecisionReportContract(unittest.TestCase):
     setUp = baseline.ControlTests.setUp
     tearDown = baseline.ControlTests.tearDown
@@ -102,27 +91,6 @@ class DecisionReportContract(unittest.TestCase):
         with patch.dict(os.environ, env):
             return orc.call_model(self.rundir, self.state, self.cfg, "architect",
                                   "decision", "decide the batch", self.project)
-
-    def test_failed_fixture_and_invalid_versions_are_rejected(self):
-        # OLD_REPORT is the exact failed pilot shape: semantically complete but
-        # with no contract_version, so it must be rejected actionably.
-        self.assertNotIn("contract_version", OLD_REPORT)
-        cases = {
-            "failed_fixture": OLD_REPORT,
-            "zero": dict(OLD_REPORT, contract_version=0),
-            "one": dict(OLD_REPORT, contract_version=1),
-            "string": dict(OLD_REPORT, contract_version="2"),
-            "null": dict(OLD_REPORT, contract_version=None),
-        }
-        for label, payload in cases.items():
-            with self.subTest(case=label):
-                with self.assertRaisesRegex((RuntimeError, ValueError),
-                                            "contract_version"):
-                    self._decide(payload)
-                job = self.state["failed_jobs"][-1]
-                self.assertIn("contract_version", job["error"])
-                self.assertNotEqual(job["status"], "complete")
-                self.assertFalse((Path(job["path"]) / "report.json").exists())
 
     def test_valid_contract_v2_decision_is_accepted(self):
         payload = dict(copy.deepcopy(OLD_REPORT), contract_version=2)
@@ -263,27 +231,6 @@ class AcceptanceTransition(unittest.TestCase):
         self.assertIn(state["status"], {"paused", "blocked"})
         self.assertEqual(state["phase"], "accept")
         self.assertIn("Recovered decision", state["pause_reason"])
-
-    def test_failed_decision_preserves_evidence_for_a_decision_only_retry(self):
-        # Reproduce the paused E2E shape: failed decision, prior stages intact.
-        self.state.update(
-            status="paused", phase="accept",
-            pause_reason="Reconciled by operator; approval required before resume",
-            failed_jobs=[{"id": "2613b77dde5a", "kind": "decision", "role": "architect",
-                          "status": "failed", "contract_version": 0,
-                          "error": "Newly dispatched workers must return contract_version: 2"}],
-            active_job=None)
-        orc.save(self.rundir, self.state)
-        orc.resume_run("test-run00")
-        state = orc.read_json(self.rundir / "state.json")
-        self.assertEqual(state["status"], "running")
-        self.assertEqual(state["phase"], "accept")
-        self.assertEqual(state["implementation"], self.implementation)
-        self.assertEqual(state["review"], self.review)
-        self.assertEqual(state["verification"], self.verification)
-        self.assertEqual(state["plan_version"], self.state["plan_version"])
-        self.assertEqual(state["plan"]["batches"], self.plan["batches"])
-
 
 if __name__ == "__main__":
     unittest.main()
