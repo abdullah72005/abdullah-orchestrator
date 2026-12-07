@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import signal
 import sys
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_orchestrator as baseline
@@ -160,11 +160,11 @@ class CrashSurvivalTests(CrashHarness, unittest.TestCase):
         marker = str(self.slow_marker)
         code = (
             "import pathlib, time\n"
-            "p = pathlib.Path(%r)\n"
+            f"p = pathlib.Path({marker!r})\n"
             "if not p.exists():\n"
             "    p.write_text('1')\n"
             "    time.sleep(60)\n"
-            "# B04SLOWCHECK\n" % marker)
+            f"# B04SLOWCHECK\n")
         return [sys.executable, "-c", code]
 
     def _start(self, *, hold=None, checks=None, slow_version=False):
@@ -256,9 +256,10 @@ class CrashSurvivalTests(CrashHarness, unittest.TestCase):
                 host="codex", skip_doctor=True, interactive=True,
                 automatic=True)
         self.run_id = started["run_id"]
-        with patch.object(orc, "stage_run", side_effect=KeyError("b04 boom")):
-            with self.assertRaises(KeyError):
-                orc._serve_owned(self.run_id)
+        with patch.object(orc, "stage_run",
+                          side_effect=KeyError("b04 boom")), \
+                self.assertRaises(KeyError):
+            orc._serve_owned(self.run_id)
         state = orc.read_json(self.runs / self.run_id / "state.json")
         self.assertEqual(state["status"], "blocked")
         self.assertIn("Continuation owner stopped on an unexpected error",
@@ -286,9 +287,9 @@ class ReconcileBoundTests(unittest.TestCase):
         return plan
 
     def _dead_check(self, index):
-        return {"id": "check-%d" % index, "argv": ["true"],
-                "candidate_hash": "a" * 64, "check_token": "tok-%d" % index,
-                "log": str(self.root / ("check-%d.log" % index)),
+        return {"id": f"check-{index}", "argv": ["true"],
+                "candidate_hash": "a" * 64, "check_token": f"tok-{index}",
+                "log": str(self.root / f"check-{index}.log"),
                 "started_at": orc.now(), "pid": 99999999,
                 "pid_start": 1, "pgid": 99999999, "sid": 99999999,
                 "boot_id": orc._boot_identity()}

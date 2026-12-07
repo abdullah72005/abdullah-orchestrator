@@ -29,12 +29,12 @@ import argparse
 import concurrent.futures
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -112,7 +112,7 @@ def _steps(job, temp_root):
              [python, "-m", "unittest", "-v",
               "test_v125_fallback_authority"], {**env, **hermetic}),
         ]
-    raise ValueError("unknown CI job: %s" % job)
+    raise ValueError(f"unknown CI job: {job}")
 
 
 def _parse_counts(output):
@@ -144,16 +144,17 @@ def _run_job(job, temp_root, output_dir, verbose):
             env.pop("PYTHONPATH", None)
             env.update(extra)
             started = time.monotonic()
-            log.write("\n$ %s\n" % " ".join(command))
+            log.write("\n$ " + " ".join(command) + "\n")
             log.flush()
             proc = subprocess.run(command, cwd=str(ROOT), env=env,
-                                  stdout=log, stderr=subprocess.STDOUT)
+                                  stdout=log, stderr=subprocess.STDOUT,
+                                  check=False)
             elapsed = round(time.monotonic() - started, 2)
             steps.append({"label": label, "returncode": proc.returncode,
                           "elapsed_seconds": elapsed})
             if verbose:
-                print("[%s] %s: exit %s in %ss"
-                      % (job, label, proc.returncode, elapsed), flush=True)
+                print(f"[{job}] {label}: exit {proc.returncode} in {elapsed}s",
+                      flush=True)
             if proc.returncode != 0:
                 ok = False
                 break
@@ -184,10 +185,10 @@ def main(argv=None):
     temp_root = output_dir / "state"
     temp_root.mkdir(parents=True, exist_ok=True)
     print("Abdullah Orchestrator CI-equivalent gate")
-    print("root: %s" % ROOT)
-    print("python: %s" % sys.executable)
-    print("jobs: %s" % ", ".join(jobs))
-    print("logs: %s" % output_dir)
+    print(f"root: {ROOT}")
+    print(f"python: {sys.executable}")
+    print(f"jobs: {', '.join(jobs)}")
+    print(f"logs: {output_dir}")
     started = time.monotonic()
     workers = max(1, min(int(args.parallel_jobs), len(jobs)))
     if workers == 1:
@@ -199,19 +200,18 @@ def main(argv=None):
                                    args.verbose) for job in jobs]
             results = [future.result() for future in futures]
     elapsed = round(time.monotonic() - started, 2)
-    print("\n%-20s %6s %6s %8s %7s  %s"
-          % ("job", "tests", "fail", "errors", "skips", "result"))
+    print(f"\n{'job':<20} {'tests':>6} {'fail':>6} {'errors':>8} {'skips':>7}  result")
     total_tests = total_failures = total_errors = 0
     for result in results:
         total_tests += result["tests"] or 0
         total_failures += result["failures"] or 0
         total_errors += result["errors"] or 0
-        print("%-20s %6s %6s %8s %7s  %s"
-              % (result["job"], result["tests"], result["failures"],
-                 result["errors"], result["skips"],
-                 "ok" if result["ok"] else "FAILED"))
+        print(f"{result['job']:<20} {result['tests']!s:>6} "
+              f"{result['failures']!s:>6} {result['errors']!s:>8} "
+              f"{result['skips']!s:>7}  "
+              f"{'ok' if result['ok'] else 'FAILED'}")
         if result["failures"] is None or result["errors"] is None:
-            print("  counts unavailable; see %s" % result["log"])
+            print(f"  counts unavailable; see {result['log']}")
     report = {"ok": all(result["ok"] for result in results),
               "elapsed_seconds": elapsed, "jobs": results,
               "totals": {"tests": total_tests, "failures": total_failures,
@@ -219,8 +219,7 @@ def main(argv=None):
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json).write_text(json.dumps(report, indent=2) + "\n")
-    print("\nrequired jobs: %s in %ss"
-          % ("PASS" if report["ok"] else "FAIL", elapsed))
+    print(f"\nrequired jobs: {'PASS' if report['ok'] else 'FAIL'} in {elapsed}s")
     return 0 if report["ok"] else 1
 
 
